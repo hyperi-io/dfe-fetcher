@@ -16,6 +16,9 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+// A build at the x86-64-v3 floor refuses an older CPU with a message instead of SIGILL.
+scalo::require_cpu_floor!();
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -923,10 +926,8 @@ mod tests {
     fn register_metrics_fills_the_manifest_catalogue() {
         let manager =
             scalo::metrics::MetricsManager::with_config(scalo::metrics::MetricsConfig::offline(""));
-        assert!(
-            manager.registry().manifest().metrics.is_empty(),
-            "a fresh manager starts with no catalogue"
-        );
+        // A fresh manager already lists the series scalo's own modules write.
+        let listed_before = manager.registry().manifest().metrics.len();
 
         App::parse_from(["dfe-fetcher"]).register_metrics(&manager);
 
@@ -937,6 +938,10 @@ mod tests {
             .into_iter()
             .map(|d| d.name)
             .collect();
+        assert!(
+            names.len() > listed_before,
+            "register_metrics added nothing to the catalogue"
+        );
         for expected in ["records_received_total", "transport_sent_total"] {
             assert!(
                 names.iter().any(|n| n == expected),

@@ -51,7 +51,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
 use reqsign::aws::{
@@ -67,6 +67,7 @@ use scalo::auth::{
 use scalo::http_client::{RequestSigner, SignError, Unsigned};
 use serde_json::Value;
 use tokio::sync::OnceCell;
+use tokio::time::Instant;
 
 use dfe_fetcher_core::error::{Error, Result};
 use dfe_fetcher_core::secret::{ResolveSecret, Secret as SecretCell};
