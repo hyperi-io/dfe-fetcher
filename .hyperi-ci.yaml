@@ -59,6 +59,8 @@ build:
     targets:
       - x86_64-unknown-linux-gnu
       - aarch64-unknown-linux-gnu
+    # Three coverage jobs on the database feature set swap a 15.6 GiB runner, so plan two.
+    memory_per_job_gib: 6
 
 release:
   enabled: true
@@ -67,4 +69,4 @@ release:
   helm:
     enabled: true
     contract: emit
-    library: "2.14.40"
+    library: "2.14.48"

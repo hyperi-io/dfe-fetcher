@@ -247,7 +247,7 @@ properties:
         enabled: true
         path: /var/spool/dfe/dlq
         rotation: hourly
-        max_age_days: 30
+        max_age_days: null
         compress_rotated:
           codec: gzip
         max_bytes: null
@@ -6679,7 +6679,7 @@ $defs:
           enabled: true
           path: /var/spool/scalo/dlq
           rotation: hourly
-          max_age_days: 30
+          max_age_days: null
           compress_rotated:
             codec: gzip
           max_bytes: null
@@ -6738,11 +6738,16 @@ $defs:
         $ref: "#/$defs/RotationPeriod"
         default: hourly
       max_age_days:
-        description: Auto-cleanup files older than this many days.
-        type: integer
+        description: |-
+          Delete rotated files older than this many days, at each rotation.
+          Unset: 30, or no age limit under `naming: numbered`, which refuses a
+          set value since its names carry no date.
+        type:
+        - integer
+        - "null"
         format: uint32
         minimum: 0
-        default: 30
+        default: null
       compress_rotated:
         description: |-
           Codec for rotated files past the six newest: `none`, `gzip` or `zstd`.
@@ -7157,13 +7162,6 @@ $defs:
           pin_sha256: []
           server_name: null
           key_share: profile
-      ssl_skip_verify:
-        description: |-
-          Skip SSL certificate verification.
-
-          Automatically enabled for `devtest` profile.
-        type: boolean
-        default: false
       allow_insecure_transport:
         description: |-
           Deliberately permit an unencrypted transport (`plaintext` /
@@ -7825,6 +7823,16 @@ $defs:
         - string
         - "null"
         default: null
+      listen_tls:
+        description: |-
+          TLS for `listen`: the [`ServerTlsConfig`](crate::tls::ServerTlsConfig)
+          every listener reads, with its profile, certificate, key, client CAs,
+          `client_auth` and reload. Unset, `listen` serves plaintext. It needs
+          `listen`.
+        anyOf:
+        - $ref: "#/$defs/ServerTlsConfig"
+        - type: "null"
+        default: null
       endpoint:
         description: |-
           Client endpoint URI (e.g., "http://loader:6000"). When set, the
@@ -7875,6 +7883,58 @@ $defs:
         format: uint
         minimum: 0
         default: 16777216
+      max_queued_bytes:
+        description: |-
+          Payload bytes the receive queue holds before a push is refused with
+          `ResourceExhausted`, or `Unavailable` for a Vector push, which senders
+          retry. A push into an empty queue is always taken. `0` turns it off.
+          Default 64 MiB.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 67108864
+      max_concurrent_streams:
+        description: |-
+          Streams one client connection may have open at once. Each open stream
+          can reserve up to `max_message_size` before its body arrives. `0`
+          leaves the HTTP/2 default. Default 64.
+        type: integer
+        format: uint32
+        minimum: 0
+        default: 64
+      max_requests_per_connection:
+        description: |-
+          Requests the server works on at once per connection. `0` is no limit.
+          Default 64.
+        type: integer
+        format: uint
+        minimum: 0
+        default: 64
+      http2_keepalive_interval_ms:
+        description: |-
+          How often the server PINGs an idle connection, in milliseconds. `0`
+          turns the PING off. Default 60 s.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 60000
+      http2_keepalive_timeout_ms:
+        description: |-
+          How long a PING may go unanswered before the server closes the
+          connection, in milliseconds. Default 20 s.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 20000
+      request_timeout_ms:
+        description: |-
+          A deadline on each received request, in milliseconds, past which the
+          server answers `Cancelled`. Keep it above an armed receiver's
+          `max_hold_ms`. `0` (default) sets none.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 0
       compression:
         description: |-
           Codec the client sends requests with: `none` (default), `gzip` or
@@ -7944,6 +8004,103 @@ $defs:
           enabled: true
           max_batch_bytes: 65536
           in_flight: 4
+  ServerTlsConfig:
+    description: |-
+      The `tls:` section every TLS server reads: a profile, and where its
+      certificate, key and client CA come from.
+
+      The certificate and key each take a `*_file` path or a `*_secret` spec,
+      never both, and the client CA takes `ca_files` or `ca_secret`. A spec is
+      anything `scalo::secrets::resolve` reads (`vault:`, `file:`, `aws:`,
+      `env:`) and needs the `secrets` feature.
+
+      ```yaml
+      tls:
+        profile: strong
+        cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert
+        key_file: /etc/tls/tls.key        # or key_secret
+        ca_files: /etc/tls/ca.crt         # or a list, or ca_secret
+        client_auth: none                 # none | optional | required
+        reload_interval_secs: 30
+        handshake_timeout_ms: 10000
+      ```
+    type: object
+    properties:
+      profile:
+        description: "`strong` (default), `commercial` or `cnsa2`."
+        $ref: "#/$defs/CryptoProfile"
+        default: strong
+      cert_file:
+        description: PEM certificate chain, leaf first.
+        type:
+        - string
+        - "null"
+        default: null
+      cert_secret:
+        description: Secret spec for the PEM certificate chain.
+        type:
+        - string
+        - "null"
+        default: null
+      key_file:
+        description: PEM private key.
+        type:
+        - string
+        - "null"
+        default: null
+      key_secret:
+        description: Secret spec for the PEM private key.
+        type:
+        - string
+        - "null"
+        default: null
+      ca_files:
+        description: PEM CA files client certificates must chain to. One path or a list.
+        anyOf:
+        - type: string
+        - type: array
+          items:
+            type: string
+        default: []
+      ca_secret:
+        description: Secret spec for the PEM CA bundle.
+        type:
+        - string
+        - "null"
+        default: null
+      client_auth:
+        description: Whether clients are asked for a certificate. Default `none`.
+        $ref: "#/$defs/ClientAuth"
+        default: none
+      reload_interval_secs:
+        description: |-
+          How often the sources are re-read, in seconds. `0` turns reload off.
+          Default 30.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 30
+      handshake_timeout_ms:
+        description: |-
+          How long a client has to finish its handshake, in milliseconds.
+          Default 10,000.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 10000
+    additionalProperties: false
+  ClientAuth:
+    description: Whether a server asks clients for a certificate.
+    oneOf:
+    - description: No client certificate is asked for.
+      type: string
+      const: none
+    - description: A client certificate is checked against the CA when one is presented.
+      type: string
+      const: optional
+    - description: Every client presents a certificate that chains to the CA.
+      type: string
+      const: required
   CoalesceConfig:
     description: |-
       How `send_batch` joins small blocks for one endpoint into one `RouteBatch`
@@ -8104,7 +8261,7 @@ $defs:
       Base configuration for scaling pressure calculation.
 
       Lives in the app's config cascade so thresholds are env-var overridable
-      (e.g., `DFE_LOADER__SCALING__MEMORY_GATE_THRESHOLD=0.9`).
+      (e.g., `EVENT_LOADER__SCALING__MEMORY_GATE_THRESHOLD=0.9`).
 
       Component weights and saturation points are app-specific -- defined in
       each app's config and passed to [`super::ScalingPressure::new`] via

@@ -355,9 +355,10 @@ pub(crate) fn github() -> Capability {
         ])
         .child(
             service("audit_log", "Org or enterprise audit-log stream.").field(
-                FieldSpec::enumeration("include", ["all", "web", "git"])
+                // A free-form service knob has no schema option, so the drift check refuses enum_values on it.
+                FieldSpec::string("include")
                     .default_value("all")
-                    .description("Which event families to include."),
+                    .description("Which event families to include: all, web or git."),
             ),
         )
 }
@@ -492,6 +493,7 @@ pub(crate) fn duo() -> Capability {
             FieldSpec::string("integration_key").description("Admin API integration key (ikey)."),
             FieldSpec::secret("secret_key").description("Admin API secret key (skey)."),
             FieldSpec::enumeration("signature_version", ["v5", "v2"])
+                .schema_path("sources.duo.connections[].signature_version")
                 .default_value("v5")
                 .description("Signing version the tenant verifies; v2 is the legacy scheme."),
             credential_secret(),
@@ -547,9 +549,10 @@ pub(crate) fn salesforce() -> Capability {
                         .description("EventType values to include (default all)."),
                 )
                 .field(
-                    FieldSpec::enumeration("interval", ["Hourly", "Daily"])
+                    // A free-form service knob has no schema option, so the drift check refuses enum_values on it.
+                    FieldSpec::string("interval")
                         .default_value("Daily")
-                        .description("Log-file cadence."),
+                        .description("Log-file cadence: Hourly or Daily."),
                 ),
         ])
 }
