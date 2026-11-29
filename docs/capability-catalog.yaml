@@ -355,7 +355,11 @@
       type: string
       required: false
       default: all
-      description: "Which event families to include: all, web or git."
+      description: Which event families to include.
+      suggested_values:
+      - all
+      - web
+      - git
 - kind: source
   name: okta
   description: "Okta System Log events for one tenant. Accepted auth modes: api_key, bearer, oauth2_client_credentials."
@@ -891,4 +895,7 @@
       type: string
       required: false
       default: Daily
-      description: "Log-file cadence: Hourly or Daily."
+      description: Log-file cadence.
+      suggested_values:
+      - Hourly
+      - Daily
