@@ -352,14 +352,10 @@
     description: Org or enterprise audit-log stream.
     fields:
     - name: include
-      type: enum
+      type: string
       required: false
       default: all
-      description: Which event families to include.
-      enum_values:
-      - all
-      - web
-      - git
+      description: "Which event families to include: all, web or git."
 - kind: source
   name: okta
   description: "Okta System Log events for one tenant. Accepted auth modes: api_key, bearer, oauth2_client_credentials."
@@ -642,6 +638,7 @@
     enum_values:
     - v5
     - v2
+    schema_path: sources.duo.connections[].signature_version
   - name: credential_secret
     type: string
     required: false
@@ -891,10 +888,7 @@
       required: false
       description: EventType values to include (default all).
     - name: interval
-      type: enum
+      type: string
       required: false
       default: Daily
-      description: Log-file cadence.
-      enum_values:
-      - Hourly
-      - Daily
+      description: "Log-file cadence: Hourly or Daily."

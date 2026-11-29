@@ -285,16 +285,14 @@ impl VectorReceiver {
                 let give_up = deadline
                     .checked_sub(HOLD_RELEASE_MARGIN)
                     .unwrap_or(deadline);
-                tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(give_up),
-                    self.sink.emit(records),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(Error::Backpressured(
-                        "the push's hold budget ran out before its events were delivered".into(),
-                    ))
-                })
+                tokio::time::timeout_at(give_up, self.sink.emit(records))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(Error::Backpressured(
+                            "the push's hold budget ran out before its events were delivered"
+                                .into(),
+                        ))
+                    })
             }
             None => self.sink.emit(records).await,
         };

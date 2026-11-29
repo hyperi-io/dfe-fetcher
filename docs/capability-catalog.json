@@ -499,15 +499,10 @@
         "fields": [
           {
             "name": "include",
-            "type": "enum",
+            "type": "string",
             "required": false,
             "default": "all",
-            "description": "Which event families to include.",
-            "enum_values": [
-              "all",
-              "web",
-              "git"
-            ]
+            "description": "Which event families to include: all, web or git."
           }
         ]
       }
@@ -896,7 +891,8 @@
         "enum_values": [
           "v5",
           "v2"
-        ]
+        ],
+        "schema_path": "sources.duo.connections[].signature_version"
       },
       {
         "name": "credential_secret",
@@ -1231,14 +1227,10 @@
           },
           {
             "name": "interval",
-            "type": "enum",
+            "type": "string",
             "required": false,
             "default": "Daily",
-            "description": "Log-file cadence.",
-            "enum_values": [
-              "Hourly",
-              "Daily"
-            ]
+            "description": "Log-file cadence: Hourly or Daily."
           }
         ]
       }
