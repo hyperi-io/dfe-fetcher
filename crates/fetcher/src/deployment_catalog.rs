@@ -355,10 +355,11 @@ pub(crate) fn github() -> Capability {
         ])
         .child(
             service("audit_log", "Org or enterprise audit-log stream.").field(
-                // A free-form service knob has no schema option, so the drift check refuses enum_values on it.
+                // A free-form service knob has no schema option, so its values are suggestions, not enum_values.
                 FieldSpec::string("include")
+                    .suggested_values(["all", "web", "git"])
                     .default_value("all")
-                    .description("Which event families to include: all, web or git."),
+                    .description("Which event families to include."),
             ),
         )
 }
@@ -549,10 +550,11 @@ pub(crate) fn salesforce() -> Capability {
                         .description("EventType values to include (default all)."),
                 )
                 .field(
-                    // A free-form service knob has no schema option, so the drift check refuses enum_values on it.
+                    // A free-form service knob has no schema option, so its values are suggestions, not enum_values.
                     FieldSpec::string("interval")
+                        .suggested_values(["Hourly", "Daily"])
                         .default_value("Daily")
-                        .description("Log-file cadence: Hourly or Daily."),
+                        .description("Log-file cadence."),
                 ),
         ])
 }
