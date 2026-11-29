@@ -502,7 +502,12 @@
             "type": "string",
             "required": false,
             "default": "all",
-            "description": "Which event families to include: all, web or git."
+            "description": "Which event families to include.",
+            "suggested_values": [
+              "all",
+              "web",
+              "git"
+            ]
           }
         ]
       }
@@ -1230,7 +1235,11 @@
             "type": "string",
             "required": false,
             "default": "Daily",
-            "description": "Log-file cadence: Hourly or Daily."
+            "description": "Log-file cadence.",
+            "suggested_values": [
+              "Hourly",
+              "Daily"
+            ]
           }
         ]
       }
