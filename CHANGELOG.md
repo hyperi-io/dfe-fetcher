@@ -3,6 +3,14 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.4.62](https://github.com/hyperi-io/dfe-fetcher/compare/v1.4.61...v1.4.62) (2026-12-01)
+
+### What's Changed
+* fix(docs): set the house diagram frontmatter and name caption elements by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/346
+* fix: rebuild on scalo 2.14.48 by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/347
+* fix: rebuild on scalo 2.14.49 by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/348
+* fix: rebuild on scalo 2.14.52 by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/349
+
 ## [1.4.61](https://github.com/hyperi-io/dfe-fetcher/compare/v1.4.60...v1.4.61) (2026-11-28)
 
 ### What's Changed
