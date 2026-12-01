@@ -1126,6 +1126,15 @@ impl<'de> Deserialize<'de> for WindowFormat {
             "epoch_secs" => Ok(WindowFormat::EpochSecs),
             "epoch_millis" => Ok(WindowFormat::EpochMillis),
             other => match other.strip_prefix("strftime:") {
+                // chrono panics writing a pattern it cannot read, so one is refused here.
+                Some(pattern)
+                    if chrono::format::StrftimeItems::new(pattern)
+                        .any(|item| matches!(item, chrono::format::Item::Error)) =>
+                {
+                    Err(serde::de::Error::custom(format!(
+                        "window.format `strftime:{pattern}` is not a strftime pattern"
+                    )))
+                }
                 Some(pattern) if !pattern.is_empty() => {
                     Ok(WindowFormat::Strftime(pattern.to_owned()))
                 }
@@ -5323,15 +5332,18 @@ endpoints:
             let yaml = GITHUB.replace("strftime:%Y-%m-%dT%H:%M:%S+00:00", text);
             assert_eq!(parse(&yaml).window.format, expected, "{text}");
         }
-        let yaml = GITHUB.replace("strftime:%Y-%m-%dT%H:%M:%S+00:00", "iso");
-        assert!(
-            scalo::yaml::from_str::<RestProfile>(
-                &yaml,
-                "profile.yaml",
-                scalo::yaml::Profile::Config
-            )
-            .is_err()
-        );
+        for refused in ["iso", "strftime:%Y-%Q", "strftime:%"] {
+            let yaml = GITHUB.replace("strftime:%Y-%m-%dT%H:%M:%S+00:00", refused);
+            assert!(
+                scalo::yaml::from_str::<RestProfile>(
+                    &yaml,
+                    "profile.yaml",
+                    scalo::yaml::Profile::Config
+                )
+                .is_err(),
+                "{refused}"
+            );
+        }
         assert_eq!(
             parse_duration("24h").unwrap(),
             std::time::Duration::from_hours(24)

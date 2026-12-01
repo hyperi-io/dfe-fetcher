@@ -26,6 +26,7 @@ use dfe_fetcher_core::batch::{Outbound, Tenancy};
 use dfe_fetcher_core::frame::scan::trim_range;
 use dfe_fetcher_core::frame::split_array;
 use scalo::dlq::{Dlq, DlqConfig, DlqEntry};
+use scalo::grippo::json::{Edit, KeyIndex, Park, Spliced, Text};
 use scalo::logger::security;
 use scalo::transport::KafkaConfig as ScaloKafkaConfig;
 use scalo::transport::ack::EffectiveGuarantee;
@@ -83,52 +84,6 @@ fn may_carry_reserved_key(raw: &[u8]) -> bool {
         || RESERVED_KEY_FINDERS.iter().any(|f| f.find(raw).is_some())
 }
 
-/// Park a reserved key's incoming value beside the fetcher's own.
-///
-/// `<key>_original` is the first choice; when the payload already carries that
-/// name too the parked value goes to the next free `<key>_original_<n>`, so a
-/// replayed record cannot overwrite the original it was enriched with first.
-fn park_original(
-    map: &mut serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    value: serde_json::Value,
-) {
-    let preferred = format!("{key}_original");
-    if !map.contains_key(&preferred) {
-        map.insert(preferred, value);
-        return;
-    }
-
-    // The probe is bounded by map.len(), so one buffer is reused rather than a
-    // String allocated per candidate.
-    let mut parked = String::with_capacity(preferred.len() + 5);
-    let mut digits = itoa::Buffer::new();
-    let mut n = 2u32;
-    loop {
-        parked.clear();
-        parked.push_str(&preferred);
-        parked.push('_');
-        parked.push_str(digits.format(n));
-        if !map.contains_key(&parked) {
-            break;
-        }
-        n += 1;
-    }
-    {
-        use std::sync::atomic::AtomicU64;
-        static PARK_DEBOUNCE: AtomicU64 = AtomicU64::new(0);
-        if scalo::logger::log_debounced(&PARK_DEBOUNCE, 5_000) {
-            warn!(
-                reserved_key = key,
-                parked_as = parked.as_str(),
-                "Reserved key collided with an existing _original, parked under a numbered name \
-                 (debounced, max 1/5s)"
-            );
-        }
-    }
-    map.insert(parked, value);
-}
-
 /// Render a string as a quoted JSON string literal, escaping included.
 ///
 /// The append path interpolates the source names into JSON text, so serde has
@@ -176,27 +131,33 @@ impl<'a> Stamp<'a> {
 
 /// Rebuild a record that already carries one or more [`RESERVED_KEYS`].
 ///
-/// Every reserved key the payload brought is renamed to `<key>_original` and
-/// the fetcher's value takes the name, so each key appears exactly once.
-/// Returns `None` when the payload does not parse as a JSON object.
+/// Each reserved key takes the fetcher's value in place, and every value the
+/// payload brought under it is parked as `<key>_original` (then `_2`, `_3`),
+/// so each key appears once and nothing the record carried is lost. Every
+/// other member keeps its bytes. Returns `None` when the payload is not a JSON
+/// object `serde_json` would read.
 fn rewrite_reserved_keys(raw: &[u8], now_ms: u64, stamp: &Stamp<'_>) -> Option<Bytes> {
-    let serde_json::Value::Object(mut map) = serde_json::from_slice(raw).ok()? else {
-        return None;
+    let mut index = KeyIndex::new();
+    let mut members = index.read(raw).ok()?;
+    members.check().ok()?;
+    let mut digits = itoa::Buffer::new();
+    let now = Text::json(digits.format(now_ms)).ok()?;
+    // In RESERVED_KEYS order.
+    let values = [
+        now,
+        now,
+        Text::string(stamp.dfe_source),
+        Text::string(stamp.source),
+        Text::string(stamp.org),
+    ];
+    let edits: [Edit<'_>; 5] =
+        std::array::from_fn(|i| Edit::set(RESERVED_KEYS[i], values[i], Park::Always("_original")));
+    let mut out = Vec::with_capacity(raw.len() + 160);
+    let unchanged = match members.splice(&edits, &mut out).ok()? {
+        Spliced::Written(_) => None,
+        Spliced::Unchanged(same) => Some(same),
     };
-
-    for key in RESERVED_KEYS {
-        if let Some(existing) = map.remove(key) {
-            park_original(&mut map, key, existing);
-        }
-    }
-
-    map.insert("_timestamp_fetcher".to_string(), now_ms.into());
-    map.insert("_timestamp_received".to_string(), now_ms.into());
-    map.insert("_source".to_string(), stamp.dfe_source.into());
-    map.insert("_source_fetcher".to_string(), stamp.source.into());
-    map.insert("_org_id".to_string(), stamp.org.into());
-
-    serde_json::to_vec(&map).ok().map(Bytes::from)
+    Some(unchanged.map_or_else(|| Bytes::from(out), Bytes::copy_from_slice))
 }
 
 /// Stamp one JSON object whose closing brace is `raw[insert_pos]`.
@@ -1077,6 +1038,9 @@ impl Orchestrator {
         }
     }
 }
+
+#[cfg(test)]
+mod rewrite_equivalence;
 
 #[cfg(test)]
 mod tests {
@@ -2085,33 +2049,60 @@ mod tests {
     }
 
     #[test]
-    fn test_park_original_walks_past_every_taken_name() {
-        let mut map = serde_json::Map::new();
-        map.insert("_source_original".to_string(), "a".into());
-        map.insert("_source_original_2".to_string(), "b".into());
-        map.insert("_source_original_3".to_string(), "c".into());
+    fn test_rewrite_parks_past_every_taken_name() {
+        let stamp = Stamp::new("ingest", "ingest.source", "org-1");
+        let mut raw = String::from(r#"{"_source":"d","_source_original":"a""#);
+        for n in 2..=2_000u32 {
+            raw.push_str(&format!(r#","_source_original_{n}":{n}"#));
+        }
+        raw.push('}');
+        let rewritten = rewrite_reserved_keys(raw.as_bytes(), 1, &stamp).unwrap();
 
-        park_original(&mut map, "_source", "d".into());
-
-        assert_eq!(map["_source_original"], "a");
-        assert_eq!(map["_source_original_4"], "d");
+        let parsed: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(parsed["_source"], "ingest");
+        assert_eq!(parsed["_source_original"], "a");
+        assert_eq!(parsed["_source_original_2000"], 2_000);
+        assert_eq!(parsed["_source_original_2001"], "d");
     }
 
+    /// A reserved key sent twice keeps both values, and a number outside
+    /// what an f64 holds keeps every digit: the record's own bytes are not
+    /// parsed and written back.
     #[test]
-    fn test_park_original_with_many_taken_names_parks_at_the_first_free_slot() {
-        // The walk reuses one buffer, so a long run of taken names must still
-        // land on the first free slot rather than skipping or reusing one.
-        let mut map = serde_json::Map::new();
-        map.insert("_source_original".to_string(), "a".into());
-        for n in 2..=2_000u32 {
-            map.insert(format!("_source_original_{n}"), n.into());
+    fn test_rewrite_keeps_every_value_and_digit_the_record_brought() {
+        let stamp = Stamp::new("ingest", "ingest.source", "org-1");
+        let raw =
+            br#"{"_source":"a","id":123456789012345678901234567890,"_source":"b","note":"x\/y"}"#;
+        let rewritten = rewrite_reserved_keys(raw, 1, &stamp).unwrap();
+        let text = std::str::from_utf8(&rewritten).unwrap();
+
+        assert!(text.contains("123456789012345678901234567890"), "{text}");
+        assert!(text.contains(r#""note":"x\/y""#), "{text}");
+        let parsed: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(parsed["_source"], "ingest");
+        assert_eq!(parsed["_source_original"], "a");
+        assert_eq!(parsed["_source_original_2"], "b");
+        assert_eq!(key_occurrences(&rewritten, "_source"), 1);
+    }
+
+    /// What `serde_json` refuses the rewrite refuses too, so the record is
+    /// dead-lettered as fetched rather than sent half-read.
+    #[test]
+    fn test_rewrite_refuses_what_serde_json_refuses() {
+        let stamp = Stamp::new("ingest", "ingest.source", "org-1");
+        for raw in [
+            &br#"{"_source":tru}"#[..],
+            br#"{"_source":"a"} x"#,
+            br#"{"_source":"\ud800"}"#,
+            br#"{"_source":1e400}"#,
+            br#"[{"_source":1}]"#,
+        ] {
+            assert!(
+                rewrite_reserved_keys(raw, 1, &stamp).is_none(),
+                "{}",
+                String::from_utf8_lossy(raw)
+            );
         }
-
-        park_original(&mut map, "_source", "parked".into());
-
-        assert_eq!(map["_source_original"], "a");
-        assert_eq!(map["_source_original_2000"], 2_000);
-        assert_eq!(map["_source_original_2001"], "parked");
     }
 
     #[test]

@@ -262,7 +262,8 @@ fn raw_at(page: &Bytes, pointer: &str, absent: WhenAbsent) -> Result<Option<(usi
         let trimmed = trim_line(current);
         let next: Option<&RawValue> = match trimmed.first() {
             Some(b'{') => {
-                let map: std::collections::HashMap<&str, &RawValue> =
+                // Owned keys: a borrowed one cannot hold a key spelled with an escape.
+                let map: std::collections::HashMap<String, &RawValue> =
                     serde_json::from_slice(trimmed)
                         .map_err(|e| Error::Decode(format!("json_at `{pointer}`: {e}")))?;
                 map.get(segment.as_str()).copied()
@@ -445,6 +446,21 @@ mod tests {
         let nested = json_at("/data/items");
         let page = Bytes::from_static(br#"{"data":{"items":[1,2]}}"#);
         assert_eq!(nested.frame_page(&page).unwrap().len(), 2);
+    }
+
+    /// A key spelled with an escape, at the pointer or beside it, is the key it
+    /// decodes to, so the page frames rather than failing to read.
+    #[tokio::test]
+    async fn json_at_reads_a_page_whose_keys_carry_escapes() {
+        let d = json_at("/data/items");
+        for page in [
+            &br#"{"d\u0061ta":{"items":[1,2]}}"#[..],
+            br#"{"next\u005fkey":"k","data":{"items":[1,2]}}"#,
+            br#"{"data":{"it\/ems":0,"items":[1,2]}}"#,
+        ] {
+            let framed = d.frame_page(&Bytes::copy_from_slice(page)).unwrap();
+            assert_eq!(framed, ["1", "2"], "{}", String::from_utf8_lossy(page));
+        }
     }
 
     /// A pointer that leads nowhere fails the page, so a 2xx error body or a
