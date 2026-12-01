@@ -69,4 +69,4 @@ release:
   helm:
     enabled: true
     contract: emit
-    library: "2.14.49"
+    library: "2.14.61"

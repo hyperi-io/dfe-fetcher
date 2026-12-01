@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cel::Program;
+use scalo::grippo::json::{Edit, KeyIndex, Park, Spliced, Text};
 use scalo::rules::{
     CompileOptions, FieldSource, JsonPayload, MatchConfig, RuleConfig, RuleDiagnostic, RuleSet,
     RuleSetConfig, SetAction, TargetId,
@@ -263,10 +264,10 @@ impl RowRules {
 /// A key the row ALREADY carries is not appended a second time: two top-level
 /// keys of the same name make the loader's `ClickHouse` JSON column reject the
 /// whole record, and a rejected record is not dead-lettered -- it is lost. On
-/// a possible collision the row is parsed once and the value it arrived with
-/// is parked under `<key>_original` (the next free `<key>_original_<n>` when
-/// that name is taken too), so the added value takes the name and every key
-/// appears exactly once.
+/// a possible collision the row's top-level members are read once and each
+/// value it arrived with is parked under `<key>_original` (the next free
+/// `<key>_original_<n>` when that name is taken too), so the added value takes
+/// the name and every added key appears exactly once.
 #[must_use]
 pub fn splice_fields(payload: Bytes, fields: &[(String, Value)]) -> Bytes {
     if fields.is_empty() {
@@ -303,47 +304,40 @@ pub fn splice_fields(payload: Bytes, fields: &[(String, Value)]) -> Bytes {
     Bytes::from(out)
 }
 
-/// Whether `key` appears in `payload` as a quoted JSON name anywhere. A nested
-/// field or a string value matches too: a false positive costs the parse path,
-/// never correctness.
+/// Whether `key` may appear in `payload` as a JSON name: quoted as it is
+/// spelled anywhere, or any backslash, since a name spelled with an escape
+/// decodes to `key` without matching its bytes. A nested field or a string
+/// value matches too: a false positive costs the read path, never correctness.
 fn may_carry(payload: &[u8], key: &str) -> bool {
     let needle = format!("\"{key}\"");
-    memchr::memmem::find(payload, needle.as_bytes()).is_some()
+    memchr::memchr(b'\\', payload).is_some()
+        || memchr::memmem::find(payload, needle.as_bytes()).is_some()
 }
 
-/// Add `fields` to a parsed row so no key appears twice, parking each value the
-/// row arrived with. `None` when the bytes are not a JSON object after all.
+/// Add `fields` to the row so no key appears twice: each takes the added value
+/// in place, every value the row brought under it parked. Every other member
+/// keeps its bytes. `None` when the bytes are not a JSON object `serde_json`
+/// would read.
 fn add_without_duplicates(payload: &[u8], fields: &[(String, Value)]) -> Option<Bytes> {
-    let Value::Object(mut map) = serde_json::from_slice(payload).ok()? else {
-        return None;
+    let mut index = KeyIndex::new();
+    let mut members = index.read(payload).ok()?;
+    members.check().ok()?;
+    let values: Vec<String> = fields.iter().map(|(_, value)| value.to_string()).collect();
+    let edits = fields
+        .iter()
+        .zip(&values)
+        .map(|((key, _), value)| {
+            Text::json(value).map(|value| Edit::set(key, value, Park::Always("_original")))
+        })
+        .collect::<std::result::Result<Vec<Edit<'_>>, _>>()
+        .ok()?;
+    let mut out =
+        Vec::with_capacity(payload.len() + values.iter().map(String::len).sum::<usize>() + 64);
+    let unchanged = match members.splice(&edits, &mut out).ok()? {
+        Spliced::Written(_) => None,
+        Spliced::Unchanged(same) => Some(same),
     };
-    for (key, value) in fields {
-        if let Some(existing) = map.remove(key) {
-            park_original(&mut map, key, existing);
-        }
-        map.insert(key.clone(), value.clone());
-    }
-    serde_json::to_vec(&map).ok().map(Bytes::from)
-}
-
-/// Park the value the row arrived with beside the added one: `<key>_original`,
-/// or the next free `<key>_original_<n>` when that name is taken as well, so a
-/// row enriched twice never loses the value it came with.
-fn park_original(map: &mut Map<String, Value>, key: &str, value: Value) {
-    let preferred = format!("{key}_original");
-    if !map.contains_key(&preferred) {
-        map.insert(preferred, value);
-        return;
-    }
-    let mut n = 2u32;
-    loop {
-        let parked = format!("{preferred}_{n}");
-        if !map.contains_key(&parked) {
-            map.insert(parked, value);
-            return;
-        }
-        n += 1;
-    }
+    Some(unchanged.map_or_else(|| Bytes::from(out), Bytes::copy_from_slice))
 }
 
 /// The filter decision over a parsed object: a boolean as itself, a number by
