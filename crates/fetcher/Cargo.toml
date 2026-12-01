@@ -65,6 +65,7 @@ scalo = { workspace = true, features = [
     "cli-service",
     "top",
     "expression",
+    "grippo-json-keys",
     "scaling",
     "memory",
     "version-check",
@@ -152,4 +153,8 @@ full = ["jemalloc", "db-odbc", "db-clickhouse", "db-mongodb", "db-hana", "file-t
 
 [[bench]]
 name = "pipeline"
+harness = false
+
+[[bench]]
+name = "grippo_rows"
 harness = false

@@ -18,6 +18,7 @@
 
 pub mod scan;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -27,9 +28,11 @@ use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
 use futures_core::stream::BoxStream;
 
+use scalo::grippo::parse::{StreamConfig, StreamEvent, StreamFramer, StreamSplit};
+
 use crate::batch::Lease;
 use crate::error::{Error, Result};
-use scan::{ArrayScanner, Scan, next_newline, trim_line, trim_range};
+use scan::{next_newline, trim_range};
 
 /// A block of bytes accounted on the memory guard until dropped.
 pub struct LeasedBlock {
@@ -131,6 +134,84 @@ fn line_row(line: &Bytes, wrap: bool) -> Option<Bytes> {
     })
 }
 
+/// A grippo JSON array split whose elements come out as slices of the block
+/// that held them, or owned when one was joined across blocks.
+#[derive(Debug)]
+struct Split {
+    framer: StreamFramer,
+    /// Bytes fed so far.
+    fed: u64,
+    /// Whether a byte other than whitespace has been fed.
+    started: bool,
+    max: usize,
+}
+
+impl Split {
+    fn new(max: usize) -> Self {
+        let mut config = StreamConfig::default();
+        config.split = StreamSplit::JsonArray;
+        config.max_bytes = max;
+        Self {
+            framer: StreamFramer::new(config),
+            fed: 0,
+            started: false,
+            max,
+        }
+    }
+
+    /// Bytes of the open element: fed and not yet framed.
+    fn open(&self) -> usize {
+        usize::try_from(self.fed - self.framer.taken()).unwrap_or(usize::MAX)
+    }
+
+    /// Frame `chunk`, handing each row to `row`.
+    fn feed(&mut self, chunk: &Bytes, mut row: impl FnMut(Bytes)) -> Result<()> {
+        if !self.started {
+            self.started = chunk.iter().any(|b| !b.is_ascii_whitespace());
+        }
+        let mut events = Vec::new();
+        self.framer.push(chunk, &mut events);
+        self.fed += chunk.len() as u64;
+        for event in events {
+            row(self.record(Some(chunk), event)?);
+        }
+        // An oversize element being passed holds nothing, so fail now rather
+        // than read the rest of the body first.
+        if self.framer.mid_frame() && self.open() == 0 {
+            return Err(Error::OversizePage { max: self.max });
+        }
+        Ok(())
+    }
+
+    /// The elements still open at the end of the blocks.
+    fn finish(&mut self, mut row: impl FnMut(Bytes)) -> Result<()> {
+        let mut events = Vec::new();
+        self.framer.finish(&mut events);
+        for event in events {
+            row(self.record(None, event)?);
+        }
+        Ok(())
+    }
+
+    fn record(&self, chunk: Option<&Bytes>, event: StreamEvent<'_>) -> Result<Bytes> {
+        match event {
+            StreamEvent::Record(Cow::Borrowed(record)) => Ok(chunk.map_or_else(
+                || Bytes::copy_from_slice(record),
+                |chunk| chunk.slice_ref(record),
+            )),
+            StreamEvent::Record(Cow::Owned(record)) => Ok(Bytes::from(record)),
+            StreamEvent::Oversize { .. } => Err(Error::OversizePage { max: self.max }),
+            StreamEvent::Malformed { offset, reason } => Err(Error::Decode(format!(
+                "json_array: byte {offset}: {reason}"
+            ))),
+            StreamEvent::Cut { .. } => Err(Error::Decode(
+                "json_array: the body ended before the closing `]`".into(),
+            )),
+            other => Err(Error::Decode(format!("framing: {other:?}"))),
+        }
+    }
+}
+
 /// The non-blank lines of a complete buffer, as slices of it.
 #[must_use]
 pub fn split_lines(page: &Bytes, wrap: bool) -> Vec<Bytes> {
@@ -230,80 +311,43 @@ impl Framer for LineFramer {
 /// bound fails once the block that crosses it has been scanned.
 #[derive(Debug)]
 pub struct ArrayFramer {
-    buf: BytesMut,
-    scanner: ArrayScanner,
-    max: usize,
+    split: Split,
 }
 
 impl Default for ArrayFramer {
     fn default() -> Self {
         Self {
-            buf: BytesMut::new(),
-            scanner: ArrayScanner::default(),
-            max: usize::MAX,
+            split: Split::new(usize::MAX),
         }
     }
 }
 
 impl ArrayFramer {
-    /// Refuse an open element longer than `max` bytes.
+    /// Refuse an element longer than `max` bytes.
     #[must_use]
-    pub fn bounded(mut self, max: usize) -> Self {
-        self.max = max;
-        self
+    pub fn bounded(self, max: usize) -> Self {
+        Self {
+            split: Split::new(max),
+        }
     }
 
-    /// Bytes of the open element held right now.
+    /// Bytes of the open element seen so far.
     #[must_use]
     pub fn carried(&self) -> usize {
-        self.buf.len()
-    }
-
-    fn drain(&mut self, out: &mut Vec<Bytes>) -> Result<()> {
-        loop {
-            match self.scanner.scan(&self.buf)? {
-                Scan::Element { start, end } => {
-                    let element = self.buf.split_to(end).freeze().slice(start..);
-                    out.push(element);
-                }
-                Scan::NeedMore { keep_from } => {
-                    let _ = self.buf.split_to(keep_from);
-                    return Ok(());
-                }
-                Scan::Done { consumed } => {
-                    let _ = self.buf.split_to(consumed);
-                    return Ok(());
-                }
-            }
-        }
+        self.split.open()
     }
 }
 
 impl Framer for ArrayFramer {
     fn feed(&mut self, chunk: &Bytes, out: &mut Vec<Bytes>) -> Result<()> {
-        self.buf.extend_from_slice(chunk);
-        self.drain(out)?;
-        // What the scan could not close is one open element; a block that
-        // carries it past the bound fails here rather than growing the buffer.
-        if self.buf.len() > self.max {
-            return Err(Error::OversizePage { max: self.max });
-        }
-        Ok(())
+        self.split.feed(chunk, |element| out.push(element))
     }
 
     fn finish(&mut self, out: &mut Vec<Bytes>) -> Result<()> {
-        self.drain(out)?;
-        if !self.scanner.is_done() {
-            return Err(Error::Decode(
-                "json_array: body ended before the closing `]`".into(),
-            ));
+        if !self.split.started {
+            return Err(Error::Decode("json_array: the body is not an array".into()));
         }
-        if !trim_line(&self.buf).is_empty() {
-            return Err(Error::Decode(
-                "json_array: trailing content after `]`".into(),
-            ));
-        }
-        Ok(())
+        self.split.finish(|element| out.push(element))
     }
 }
 
@@ -313,29 +357,11 @@ impl Framer for ArrayFramer {
 ///
 /// Returns [`Error::Decode`] when the range is not a complete JSON array.
 pub fn split_array(page: &Bytes, start: usize, end: usize) -> Result<Vec<Bytes>> {
-    let mut scanner = ArrayScanner::new();
+    let mut framer = ArrayFramer::default();
     let mut rows = Vec::new();
-    let mut pos = start;
-    loop {
-        match scanner.scan(&page[pos..end])? {
-            Scan::Element { start: s, end: e } => {
-                rows.push(page.slice(pos + s..pos + e));
-                pos += e;
-            }
-            Scan::NeedMore { .. } => {
-                return Err(Error::Decode(
-                    "json_array: body ended before the closing `]`".into(),
-                ));
-            }
-            Scan::Done { consumed } => {
-                pos += consumed;
-                if pos < end {
-                    scanner.scan(&page[pos..end])?;
-                }
-                return Ok(rows);
-            }
-        }
-    }
+    framer.feed(&page.slice(start..end), &mut rows)?;
+    framer.finish(&mut rows)?;
+    Ok(rows)
 }
 
 /// Streams CSV records as JSON objects keyed by the header row (or `col_<n>`
