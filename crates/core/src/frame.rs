@@ -18,7 +18,6 @@
 
 pub mod scan;
 
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -28,7 +27,8 @@ use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
 use futures_core::stream::BoxStream;
 
-use scalo::grippo::parse::{StreamConfig, StreamEvent, StreamFramer, StreamSplit};
+use scalo::grippo::io::{Scanner, Step};
+use scalo::grippo::parse::{StreamConfig, StreamSplit};
 
 use crate::batch::Lease;
 use crate::error::{Error, Result};
@@ -134,13 +134,17 @@ fn line_row(line: &Bytes, wrap: bool) -> Option<Bytes> {
     })
 }
 
+/// Bytes of a block first joined to an open element. Each further join doubles
+/// the held bytes, so an element closing early in a big block copies little of it.
+const JOIN_STEP: usize = 4096;
+
 /// A grippo JSON array split whose elements come out as slices of the block
 /// that held them, or owned when one was joined across blocks.
 #[derive(Debug)]
 struct Split {
-    framer: StreamFramer,
-    /// Bytes fed so far.
-    fed: u64,
+    scanner: Scanner,
+    /// The open element: bytes fed and not yet framed.
+    held: Vec<u8>,
     /// Whether a byte other than whitespace has been fed.
     started: bool,
     max: usize,
@@ -152,8 +156,8 @@ impl Split {
         config.split = StreamSplit::JsonArray;
         config.max_bytes = max;
         Self {
-            framer: StreamFramer::new(config),
-            fed: 0,
+            scanner: Scanner::new(&config),
+            held: Vec::new(),
             started: false,
             max,
         }
@@ -161,7 +165,7 @@ impl Split {
 
     /// Bytes of the open element: fed and not yet framed.
     fn open(&self) -> usize {
-        usize::try_from(self.fed - self.framer.taken()).unwrap_or(usize::MAX)
+        self.held.len()
     }
 
     /// Frame `chunk`, handing each row to `row`.
@@ -169,42 +173,79 @@ impl Split {
         if !self.started {
             self.started = chunk.iter().any(|b| !b.is_ascii_whitespace());
         }
-        let mut events = Vec::new();
-        self.framer.push(chunk, &mut events);
-        self.fed += chunk.len() as u64;
-        for event in events {
-            row(self.record(Some(chunk), event)?);
+        let Some(from) = self.close_held(chunk, &mut row)? else {
+            return Ok(());
+        };
+        let mut rest = chunk.slice(from..);
+        loop {
+            let step = self.scanner.next(&rest, false);
+            if step == Step::Need {
+                self.held.extend_from_slice(&rest);
+                return Ok(());
+            }
+            if let Some(record) = self.record(&rest, &step)? {
+                row(rest.slice_ref(record));
+            }
+            rest = rest.slice(step.consume(&rest)..);
         }
-        // An oversize element being passed holds nothing, so fail now rather
-        // than read the rest of the body first.
-        if self.framer.mid_frame() && self.open() == 0 {
-            return Err(Error::OversizePage { max: self.max });
+    }
+
+    /// Join the front of `chunk` to the open element until a frame ends, and
+    /// return where the rest of `chunk` starts, or `None` while the element
+    /// runs past it.
+    fn close_held(&mut self, chunk: &Bytes, row: &mut impl FnMut(Bytes)) -> Result<Option<usize>> {
+        let mut joined = 0;
+        while !self.held.is_empty() {
+            let more = (chunk.len() - joined).min(self.held.len().max(JOIN_STEP));
+            self.held.extend_from_slice(&chunk[joined..joined + more]);
+            joined += more;
+            let step = self.scanner.next(&self.held, false);
+            if step == Step::Need {
+                if joined == chunk.len() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if let Some(record) = self.record(&self.held, &step)? {
+                row(Bytes::copy_from_slice(record));
+            }
+            let used = step.consume(&self.held);
+            let before = self.held.len() - joined;
+            if used >= before {
+                self.held.clear();
+                return Ok(Some(used - before));
+            }
+            self.held.drain(..used);
         }
-        Ok(())
+        Ok(Some(joined))
     }
 
     /// The elements still open at the end of the blocks.
     fn finish(&mut self, mut row: impl FnMut(Bytes)) -> Result<()> {
-        let mut events = Vec::new();
-        self.framer.finish(&mut events);
-        for event in events {
-            row(self.record(None, event)?);
+        let held = std::mem::take(&mut self.held);
+        let mut front = held.as_slice();
+        loop {
+            let step = self.scanner.next(front, true);
+            if step == Step::Need {
+                return Ok(());
+            }
+            if let Some(record) = self.record(front, &step)? {
+                row(Bytes::copy_from_slice(record));
+            }
+            front = &front[step.consume(front)..];
         }
-        Ok(())
     }
 
-    fn record(&self, chunk: Option<&Bytes>, event: StreamEvent<'_>) -> Result<Bytes> {
-        match event {
-            StreamEvent::Record(Cow::Borrowed(record)) => Ok(chunk.map_or_else(
-                || Bytes::copy_from_slice(record),
-                |chunk| chunk.slice_ref(record),
-            )),
-            StreamEvent::Record(Cow::Owned(record)) => Ok(Bytes::from(record)),
-            StreamEvent::Oversize { .. } => Err(Error::OversizePage { max: self.max }),
-            StreamEvent::Malformed { offset, reason } => Err(Error::Decode(format!(
+    /// The element `step` read from `buf`, when it read one.
+    fn record<'b>(&self, buf: &'b [u8], step: &Step) -> Result<Option<&'b [u8]>> {
+        match step {
+            Step::Record { record, .. } => Ok(Some(&buf[record.clone()])),
+            Step::Skip { .. } | Step::Need => Ok(None),
+            Step::Oversize { .. } => Err(Error::OversizePage { max: self.max }),
+            Step::Malformed { offset, reason, .. } => Err(Error::Decode(format!(
                 "json_array: byte {offset}: {reason}"
             ))),
-            StreamEvent::Cut { .. } => Err(Error::Decode(
+            Step::Cut { .. } => Err(Error::Decode(
                 "json_array: the body ended before the closing `]`".into(),
             )),
             other => Err(Error::Decode(format!("framing: {other:?}"))),

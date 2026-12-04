@@ -46,7 +46,7 @@ impl TemplateCtx {
         self.vars.get(name)
     }
 
-    fn cel(&self) -> Result<Context<'_>> {
+    fn cel(&self) -> Result<Context<'_, '_>> {
         scalo::expression::build_context(&self.vars)
             .map_err(|e| Error::Config(format!("template context: {e}")))
     }
