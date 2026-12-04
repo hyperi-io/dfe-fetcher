@@ -205,7 +205,7 @@ properties:
       sasl: null
       tls:
         enabled: false
-        profile: strong
+        profile: standard
         trust: native
         ca_paths: []
         client_cert_path: null
@@ -6341,7 +6341,7 @@ $defs:
         $ref: "#/$defs/KafkaTlsConfig"
         default:
           enabled: false
-          profile: strong
+          profile: standard
           trust: native
           ca_paths: []
           client_cert_path: null
@@ -6424,10 +6424,11 @@ $defs:
         default: false
       profile:
         description: |-
-          `strong` (default), `commercial` or `cnsa2`. Per-profile settings, such
-          as `allow_tls12`, live in the `tls.profiles` cascade section.
+          `standard` (default), `cnsa2` or `cnsa2-strict`. Per-profile
+          settings, such as `allow_tls12`, live in the `tls.profiles` cascade
+          section.
         $ref: "#/$defs/CryptoProfile"
-        default: strong
+        default: standard
       trust:
         description: "`native` (default), `platform` or `bundle`, as in [`TrustChoice`]."
         $ref: "#/$defs/TrustChoice"
@@ -6479,23 +6480,23 @@ $defs:
         $ref: "#/$defs/KeyShare"
         default: profile
   CryptoProfile:
-    description: A named TLS profile. `strong` is the default.
+    description: A named TLS profile. `standard` is the default.
     oneOf:
     - description: |-
-        TLS 1.3 only unless the profile sets `allow_tls12`, AES-256-GCM,
-        ChaCha20 and AES-128-GCM, hybrid post-quantum key exchange first.
+        TLS 1.3, and TLS 1.2 only with `allow_tls12`, AES-256-GCM, hybrid
+        post-quantum key exchange first with a classical fallback.
       type: string
-      const: strong
+      const: standard
     - description: |-
-        TLS 1.3 and 1.2, every ECDHE AEAD suite, hybrid post-quantum key
-        exchange first: the cheapest profile that is still current.
-      type: string
-      const: commercial
-    - description: |-
-        TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then P-384, ECDSA P-384 and
-        ML-DSA-87 signatures. The CNSA 2.0 shape.
+        TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then SecP384r1MLKEM1024 then
+        P-384, ECDSA P-384 and ML-DSA-87 signatures. The CNSA 2.0 shape.
       type: string
       const: cnsa2
+    - description: |-
+        TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 signatures, with
+        no classical fallback. The CNSA 2.0 TLS 1.3 profile.
+      type: string
+      const: cnsa2-strict
   TrustChoice:
     description: |-
       Which certificates a client accepts a server's certificate from.
@@ -7144,9 +7145,10 @@ $defs:
           [`ClientTlsConfig`](crate::tls_config::ClientTlsConfig) every transport
           reads, mapped onto librdkafka's properties, which owns the TLS stack.
 
-          `profile` sets the TLS 1.2 cipher list, and cnsa2 its groups and
-          signature schemes too. The version floor goes through the file
-          `OPENSSL_CONF` names, one per process (`docs/tls-profiles.md`).
+          `profile` sets the TLS 1.2 cipher list, the groups and the signature
+          schemes, which need librdkafka on OpenSSL 3.5 or later. The version
+          floor goes through the file `OPENSSL_CONF` names, one per process
+          (`docs/tls-profiles.md`).
           `trust: native` with CA files trusts the OS store and the files,
           `bundle` the files alone, and `platform` is the Windows certificate
           store, taken on Windows only. Pins, `server_name` and a classical
@@ -7154,7 +7156,7 @@ $defs:
           itself.
         $ref: "#/$defs/ClientTlsConfig"
         default:
-          profile: strong
+          profile: standard
           trust: native
           ca_paths: []
           client_cert_path: null
@@ -7388,10 +7390,11 @@ $defs:
     properties:
       profile:
         description: |-
-          `strong` (default), `commercial` or `cnsa2`. Per-profile settings, such
-          as `allow_tls12`, live in the `tls.profiles` cascade section.
+          `standard` (default), `cnsa2` or `cnsa2-strict`. Per-profile
+          settings, such as `allow_tls12`, live in the `tls.profiles` cascade
+          section.
         $ref: "#/$defs/CryptoProfile"
-        default: strong
+        default: standard
       trust:
         description: "`native` (default), `platform` or `bundle`, as in [`TrustChoice`]."
         $ref: "#/$defs/TrustChoice"
@@ -7827,12 +7830,22 @@ $defs:
         description: |-
           TLS for `listen`: the [`ServerTlsConfig`](crate::tls::ServerTlsConfig)
           every listener reads, with its profile, certificate, key, client CAs,
-          `client_auth` and reload. Unset, `listen` serves plaintext. It needs
-          `listen`.
+          `client_auth` and reload. Unset, `listen` serves plaintext, which
+          production refuses off loopback without `allow_insecure_transport`. It
+          needs `listen`.
         anyOf:
         - $ref: "#/$defs/ServerTlsConfig"
         - type: "null"
         default: null
+      allow_insecure_transport:
+        description: |-
+          Let `listen` serve plaintext in production. Default `false`: the build
+          refuses a production listener with no `listen_tls`, so data never
+          arrives in the clear by accident. A loopback `listen` (127.0.0.0/8,
+          `::1` or `localhost`) needs no opt-in. Set `true` only for an audited
+          case, such as mesh-encrypted in-cluster traffic.
+        type: boolean
+        default: false
       endpoint:
         description: |-
           Client endpoint URI (e.g., "http://loader:6000"). When set, the
@@ -7958,7 +7971,7 @@ $defs:
         description: |-
           Client TLS for an `https://` endpoint, the
           [`ClientTlsConfig`](crate::tls::ClientTlsConfig) every transport reads.
-          An `https://` endpoint with no section takes the defaults: `strong`,
+          An `https://` endpoint with no section takes the defaults: `standard`,
           the OS root store, the endpoint's host as the name. A section beside an
           `http://` endpoint is refused.
         anyOf:
@@ -8016,7 +8029,7 @@ $defs:
 
       ```yaml
       tls:
-        profile: strong
+        profile: standard
         cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert
         key_file: /etc/tls/tls.key        # or key_secret
         ca_files: /etc/tls/ca.crt         # or a list, or ca_secret
@@ -8027,9 +8040,9 @@ $defs:
     type: object
     properties:
       profile:
-        description: "`strong` (default), `commercial` or `cnsa2`."
+        description: "`standard` (default), `cnsa2` or `cnsa2-strict`."
         $ref: "#/$defs/CryptoProfile"
-        default: strong
+        default: standard
       cert_file:
         description: PEM certificate chain, leaf first.
         type:
