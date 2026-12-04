@@ -1789,51 +1789,63 @@ mod tests {
 
         // Named destinations with no default transport never build an output
         // manager with an empty default list, so `all` over none is never read.
-        // With no default broker or endpoint no manager is built: the pipeline
-        // stays ready and every send is refused as unconfigured.
+        // With no default broker or endpoint no manager is built: no output can
+        // hold the pipeline unready, every send is refused as unconfigured, and
+        // readiness is the memory guard's alone. `Orchestrator::new` builds a
+        // guard that reads the whole container's working set, so the limit is
+        // pinned (a limit of 1 byte is always under pressure) rather than left
+        // to the host the test runs on.
         let destinations =
             "  destinations:\n    loader:\n      grpc:\n        endpoint: http://127.0.0.1:1\n";
-        let parse = |yaml: String| {
+        let parse = |yaml: String, memory_limit: usize| {
             let (mut config, _) = Config::parse_yaml(&yaml, "fetcher.yaml").expect("config");
             config.dlq.enabled = false;
+            config.buffer.memory_limit = memory_limit;
             config.output.validate_routes().expect("accepted");
             config
         };
-        let orchestrator = Box::pin(crate::pipeline::Orchestrator::new(
-            parse(format!("output:\n{destinations}")),
-            Arc::new(crate::metrics::Metrics::new()),
-            tokio_util::sync::CancellationToken::new(),
-        ))
-        .await
-        .expect("orchestrator");
-        let state = orchestrator.state();
-        assert!(state.is_ready(), "destinations only");
-        assert!(matches!(
-            state
-                .send_all(
-                    "t",
-                    Bytes::from_static(br#"{"id":"r"}"#),
-                    &mut Taken::default()
-                )
-                .await,
-            Err(Error::Config(_))
-        ));
-        assert!(matches!(
-            state
-                .send_to(
-                    &["loader"],
-                    "t",
-                    Bytes::from_static(br#"{"id":"r"}"#),
-                    &mut Taken::default()
-                )
-                .await,
-            Err(Error::Config(_))
-        ));
+        for (memory_limit, pressured) in [(usize::MAX, false), (1, true)] {
+            let orchestrator = Box::pin(crate::pipeline::Orchestrator::new(
+                parse(format!("output:\n{destinations}"), memory_limit),
+                Arc::new(crate::metrics::Metrics::new()),
+                tokio_util::sync::CancellationToken::new(),
+            ))
+            .await
+            .expect("orchestrator");
+            let state = orchestrator.state();
+            assert!(state.output_healthy(), "destinations only");
+            assert_eq!(state.is_ready(), !pressured, "destinations only");
+            assert_eq!(state.probe_ready(), !pressured, "destinations only");
+            assert!(matches!(
+                state
+                    .send_all(
+                        "t",
+                        Bytes::from_static(br#"{"id":"r"}"#),
+                        &mut Taken::default()
+                    )
+                    .await,
+                Err(Error::Config(_))
+            ));
+            assert!(matches!(
+                state
+                    .send_to(
+                        &["loader"],
+                        "t",
+                        Bytes::from_static(br#"{"id":"r"}"#),
+                        &mut Taken::default()
+                    )
+                    .await,
+                Err(Error::Config(_))
+            ));
+        }
         // A default endpoint under an output type that names no transport fails startup.
         let refused = Box::pin(crate::pipeline::Orchestrator::new(
-            parse(format!(
-                "output:\n  type: none\n  grpc:\n    endpoint: http://127.0.0.1:1\n{destinations}"
-            )),
+            parse(
+                format!(
+                    "output:\n  type: none\n  grpc:\n    endpoint: http://127.0.0.1:1\n{destinations}"
+                ),
+                usize::MAX,
+            ),
             Arc::new(crate::metrics::Metrics::new()),
             tokio_util::sync::CancellationToken::new(),
         ))
