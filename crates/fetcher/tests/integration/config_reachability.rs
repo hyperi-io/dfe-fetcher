@@ -581,7 +581,7 @@ async fn a_librdkafka_override_sets_the_output_producers_record_ceiling() {
     };
     let kafka = resolve_kafka_config(&config.output, &config.kafka);
 
-    let producer = producer_client_config(&kafka, &[]);
+    let producer = producer_client_config(&kafka, &[]).expect("the producer config builds");
     assert_eq!(producer.get("message.max.bytes"), Some("8388608"));
     let batch: usize = producer
         .get("batch.size")
@@ -617,7 +617,7 @@ async fn a_librdkafka_override_sets_the_output_producers_record_ceiling() {
 fn without_an_override_the_producer_keeps_its_defaults() {
     let kafka = KafkaConfig::default();
     let scalo = build_scalo_kafka_config(&kafka);
-    let producer = producer_client_config(&scalo, &[]);
+    let producer = producer_client_config(&scalo, &[]).expect("the producer config builds");
     assert_eq!(
         producer.get("message.max.bytes"),
         Some(MESSAGE_MAX_BYTES.to_string().as_str())

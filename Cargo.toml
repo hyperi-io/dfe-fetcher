@@ -34,8 +34,8 @@ dfe-fetcher-rest = { path = "crates/rest" }
 dfe-fetcher-db = { path = "crates/db" }
 dfe-fetcher-file = { path = "crates/file" }
 
-# Moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.68, <3", default-features = false }
+# The grippo 0.4.0 branch of scalo, whose manifest has the 0.0.0 placeholder a `[patch]` can't match.
+scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "0e15a94fee8574e1b3cb78bfebf4cb22a7091791", default-features = false }
 # scalo's range, so the framework holds scalo's compiled `Program` type.
 cel = { version = ">=0.16.1, <0.17", features = ["json"] }
 # scalo's range, so its `SensitiveString` impl and our derives share one `JsonSchema` trait.

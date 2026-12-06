@@ -65,7 +65,7 @@ scalo = { workspace = true, features = [
     "cli-service",
     "top",
     "expression",
-    "grippo-json-keys",
+    "grippo-json",
     "scaling",
     "memory",
     "version-check",

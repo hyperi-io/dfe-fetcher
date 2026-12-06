@@ -721,6 +721,15 @@ dependencies = [
 
 [[package]]
 name = "bit-set"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
+dependencies = [
+ "bit-vec 0.8.0",
+]
+
+[[package]]
+name = "bit-set"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56d87354e4229f54a44f7bf2435906a4656dba36026ab6eaca629a2c436a691c"
@@ -733,6 +742,12 @@ name = "bit-vec"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "349f9b6a179ed607305526ca489b34ad0a41aed5f7980fa90eb03160b69598fb"
+
+[[package]]
+name = "bit-vec"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bit-vec"
@@ -2289,6 +2304,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fancy-regex"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2721,29 +2747,256 @@ dependencies = [
 
 [[package]]
 name = "grippo"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4573c7fb76ca327480149197e40bfa5bb3059624c44fe1505193cfe88a23eaf8"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "grippo-expr",
+ "grippo-formats",
+ "grippo-framing",
+ "grippo-grok",
+ "grippo-json",
+ "grippo-kernel",
+ "grippo-parser",
+ "grippo-plan",
+ "grippo-record",
+ "grippo-registry",
+ "grippo-scrub",
+ "grippo-strmatch",
+ "grippo-text",
+]
+
+[[package]]
+name = "grippo-core"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "memchr",
+ "schemars 1.2.3",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "grippo-expr"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "cel",
+ "grippo-core",
+ "grippo-json",
+ "grippo-record",
+ "grippo-strmatch",
+ "memchr",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "sonic-rs",
+]
+
+[[package]]
+name = "grippo-field"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "grippo-kernel",
+ "memchr",
+ "regex-syntax",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "grippo-formats"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "grippo-framing",
+ "grippo-kernel",
+ "grippo-parser",
+ "grippo-signature",
+ "memchr",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "grippo-framing"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "encoding_rs",
+ "grippo-core",
+ "grippo-parser",
+ "grippo-strmatch",
+ "memchr",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "grippo-grok"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "fancy-regex 0.20.2",
+ "grippo-core",
+ "grippo-field",
+ "grippo-grok-patterns",
+ "grippo-kernel",
+ "grippo-parser",
+ "grippo-strmatch",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "grippo-grok-patterns"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+
+[[package]]
+name = "grippo-json"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "memchr",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wide",
+]
+
+[[package]]
+name = "grippo-kernel"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+
+[[package]]
+name = "grippo-parser"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "grippo-signature",
+ "metrics",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "grippo-plan"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "grippo-framing",
+ "grippo-parser",
+ "grippo-signature",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "grippo-record"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-core",
+ "grippo-json",
+ "grippo-parser",
+ "grippo-plan",
+ "memchr",
+ "serde",
+ "serde_json",
+ "sonic-rs",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "grippo-registry"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "grippo-formats",
+ "grippo-parser",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "grippo-scrub"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
 dependencies = [
  "aho-corasick",
- "encoding_rs",
+ "grippo-core",
+ "grippo-parser",
+ "grippo-record",
+ "grippo-strmatch",
  "hmac",
  "iban_validate",
  "memchr",
- "metrics",
  "regex-automata",
  "regex-syntax",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "sha2 0.11.2",
- "sonic-rs",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
- "tracing",
  "unicode-security",
- "wide",
  "zeroize",
+]
+
+[[package]]
+name = "grippo-signature"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "aho-corasick",
+ "grippo-core",
+ "memchr",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "grippo-strmatch"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "aho-corasick",
+ "grippo-core",
+ "grippo-signature",
+ "memchr",
+ "metrics",
+ "regex-automata",
+ "regex-syntax",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "grippo-text"
+version = "0.1.0"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=4e91bc28#4e91bc28c45cb15a418e0ef84bcc2a51ad967dac"
+dependencies = [
+ "encoding_rs",
+ "grippo-core",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6492,9 +6745,8 @@ dependencies = [
 
 [[package]]
 name = "scalo"
-version = "2.14.68"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cc3dbad5ed67067f723b85647afa868237e603fa09dc38e5f2d59cbf1e12ba8"
+version = "0.0.0"
+source = "git+https://github.com/hyperi-io/scalo-rs?rev=0e15a94fee8574e1b3cb78bfebf4cb22a7091791#0e15a94fee8574e1b3cb78bfebf4cb22a7091791"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -7379,7 +7631,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bitflags 2.13.2",
- "fancy-regex",
+ "fancy-regex 0.11.0",
  "filedescriptor",
  "finl_unicode",
  "fixedbitset 0.4.2",
