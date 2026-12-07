@@ -1437,14 +1437,13 @@ pub struct SourcesConfig {
 
     /// Google Workspace Reports API source configuration.
     ///
-    /// **Alpha** - requires a Google Workspace service account with
-    /// domain-wide delegation and Admin-console scope grants.
+    /// Requires a Google Workspace service account with domain-wide
+    /// delegation and Admin-console scope grants.
     pub google_workspace: GoogleWorkspaceSourceConfig,
 
     /// GCP Pub/Sub pull source configuration.
     ///
-    /// **Alpha** - requires a tenant-side Log Sink, Pub/Sub topic and
-    /// subscription.
+    /// Requires a tenant-side Log Sink, Pub/Sub topic and subscription.
     pub gcp_pubsub: GcpPubsubSourceConfig,
 
     /// Object-store source family configuration (S3 / GCS / Azure Blob).
@@ -1456,8 +1455,7 @@ pub struct SourcesConfig {
     /// Salesforce audit source configuration (SetupAuditTrail,
     /// LoginHistory, EventLogFile).
     ///
-    /// **Alpha** - additionally pending a Salesforce connected app for live
-    /// testing.
+    /// Requires a Salesforce connected app and an integration user.
     pub salesforce: SalesforceSourceConfig,
 
     /// Declarative REST sources on the source framework, keyed by instance id.
@@ -3690,10 +3688,8 @@ impl Default for CratesIoSourceConfig {
 
 /// Google Workspace Reports API source configuration.
 ///
-/// **Alpha** (code-complete, not production-validated). The fetcher code is
-/// written against the documented Workspace Reports API. Live use requires a
-/// GCP service account with domain-wide delegation and the Admin-console
-/// scope grants for the Reports API.
+/// Live use requires a GCP service account with domain-wide delegation and
+/// the Admin-console scope grants for the Reports API.
 ///
 /// Pulls per-application audit/activity reports from
 /// `admin.googleapis.com/admin/reports/v1/activity/users/all/applications/<app>`.
@@ -3867,11 +3863,7 @@ pub struct GoogleWorkspaceService {
 
 /// Salesforce audit source configuration.
 ///
-/// **Alpha** (code-complete, not production-validated) and additionally
-/// pending a Salesforce connected app + integration user for live testing
-/// (same status as [`GoogleWorkspaceSourceConfig`] and
-/// [`GcpPubsubSourceConfig`]). The fetcher code is complete but cannot be
-/// live-tested until a connected app is provisioned in a HyperI Salesforce org.
+/// Live use requires a Salesforce connected app and an integration user.
 ///
 /// Pulls security/audit data from a Salesforce org via the REST API:
 /// - `setup_audit_trail` - admin config changes (SOQL, every org)
@@ -4090,8 +4082,7 @@ pub struct SalesforceService {
 
 /// GCP Pub/Sub pull source configuration.
 ///
-/// **Alpha** (code-complete, not production-validated). Live use requires,
-/// in the tenant's GCP project:
+/// Live use requires, in the tenant's GCP project:
 ///
 /// 1. A Cloud Logging Log Sink that routes the desired log entries
 ///    (audit, VPC flow, DNS query, custom workloads) into a Pub/Sub topic.
