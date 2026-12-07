@@ -374,7 +374,7 @@ impl RowSource for DbShape {
     }
 
     fn maturity(&self) -> SourceMaturity {
-        SourceMaturity::Alpha
+        SourceMaturity::Stable
     }
 
     fn units(&self) -> &[UnitSpec] {
@@ -475,7 +475,7 @@ stores:
         if Engine::Odbc.is_built() {
             let shape = built.expect("odbc is built");
             assert_eq!(shape.name(), "inv");
-            assert_eq!(shape.maturity(), SourceMaturity::Alpha);
+            assert_eq!(shape.maturity(), SourceMaturity::Stable);
             let units = shape.units();
             assert_eq!(units.len(), 2);
             assert_eq!(&*units[0].name, "hosts");

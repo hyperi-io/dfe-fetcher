@@ -579,7 +579,7 @@
           }
         },
         "google_workspace": {
-          "description": "Google Workspace Reports API source configuration.\n\n**Alpha** - requires a Google Workspace service account with\ndomain-wide delegation and Admin-console scope grants.",
+          "description": "Google Workspace Reports API source configuration.\n\nRequires a Google Workspace service account with domain-wide\ndelegation and Admin-console scope grants.",
           "$ref": "#/$defs/GoogleWorkspaceSourceConfig",
           "default": {
             "enabled": false,
@@ -589,7 +589,7 @@
           }
         },
         "gcp_pubsub": {
-          "description": "GCP Pub/Sub pull source configuration.\n\n**Alpha** - requires a tenant-side Log Sink, Pub/Sub topic and\nsubscription.",
+          "description": "GCP Pub/Sub pull source configuration.\n\nRequires a tenant-side Log Sink, Pub/Sub topic and subscription.",
           "$ref": "#/$defs/GcpPubsubSourceConfig",
           "default": {
             "enabled": false,
@@ -609,7 +609,7 @@
           }
         },
         "salesforce": {
-          "description": "Salesforce audit source configuration (SetupAuditTrail,\nLoginHistory, EventLogFile).\n\n**Alpha** - additionally pending a Salesforce connected app for live\ntesting.",
+          "description": "Salesforce audit source configuration (SetupAuditTrail,\nLoginHistory, EventLogFile).\n\nRequires a Salesforce connected app and an integration user.",
           "$ref": "#/$defs/SalesforceSourceConfig",
           "default": {
             "enabled": false,
@@ -2799,7 +2799,7 @@
       }
     },
     "GoogleWorkspaceSourceConfig": {
-      "description": "Google Workspace Reports API source configuration.\n\n**Alpha** (code-complete, not production-validated). The fetcher code is\nwritten against the documented Workspace Reports API. Live use requires a\nGCP service account with domain-wide delegation and the Admin-console\nscope grants for the Reports API.\n\nPulls per-application audit/activity reports from\n`admin.googleapis.com/admin/reports/v1/activity/users/all/applications/<app>`.\nAuth: OAuth2 service account using JWT-with-subject (RS256) - the SA\nimpersonates a designated Workspace admin email so the Reports API\nreturns data scoped to the tenant.",
+      "description": "Google Workspace Reports API source configuration.\n\nLive use requires a GCP service account with domain-wide delegation and\nthe Admin-console scope grants for the Reports API.\n\nPulls per-application audit/activity reports from\n`admin.googleapis.com/admin/reports/v1/activity/users/all/applications/<app>`.\nAuth: OAuth2 service account using JWT-with-subject (RS256) - the SA\nimpersonates a designated Workspace admin email so the Reports API\nreturns data scoped to the tenant.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -2976,7 +2976,7 @@
       ]
     },
     "GcpPubsubSourceConfig": {
-      "description": "GCP Pub/Sub pull source configuration.\n\n**Alpha** (code-complete, not production-validated). Live use requires,\nin the tenant's GCP project:\n\n1. A Cloud Logging Log Sink that routes the desired log entries\n   (audit, VPC flow, DNS query, custom workloads) into a Pub/Sub topic.\n2. A Pub/Sub subscription on that topic for the fetcher SA to pull\n   from.\n3. `roles/pubsub.subscriber` on the subscription, granted to the\n   fetcher's GCP SA.\n\nSubscriptions are read via the REST `:pull` endpoint (synchronous\npull); the fetcher acknowledges drained messages with `:acknowledge`\nafter they have been emitted to Kafka. The gRPC StreamingPull variant\nis intentionally not used - fetcher volumes do not justify the extra\ndependency surface (tonic + protobuf). If a tenant's subscription\never sustains volumes that REST pull cannot keep up with, revisit\nwith a v2 source.\n\nEach subscription is one entry under `subscriptions`. The fetcher\nemits one record per Pub/Sub message; `message.data` is base64\ndecoded and parsed as JSON if possible (typical for Log Sink\npayloads), otherwise emitted as a string.",
+      "description": "GCP Pub/Sub pull source configuration.\n\nLive use requires, in the tenant's GCP project:\n\n1. A Cloud Logging Log Sink that routes the desired log entries\n   (audit, VPC flow, DNS query, custom workloads) into a Pub/Sub topic.\n2. A Pub/Sub subscription on that topic for the fetcher SA to pull\n   from.\n3. `roles/pubsub.subscriber` on the subscription, granted to the\n   fetcher's GCP SA.\n\nSubscriptions are read via the REST `:pull` endpoint (synchronous\npull); the fetcher acknowledges drained messages with `:acknowledge`\nafter they have been emitted to Kafka. The gRPC StreamingPull variant\nis intentionally not used - fetcher volumes do not justify the extra\ndependency surface (tonic + protobuf). If a tenant's subscription\never sustains volumes that REST pull cannot keep up with, revisit\nwith a v2 source.\n\nEach subscription is one entry under `subscriptions`. The fetcher\nemits one record per Pub/Sub message; `message.data` is base64\ndecoded and parsed as JSON if possible (typical for Log Sink\npayloads), otherwise emitted as a string.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -3407,7 +3407,7 @@
       ]
     },
     "SalesforceSourceConfig": {
-      "description": "Salesforce audit source configuration.\n\n**Alpha** (code-complete, not production-validated) and additionally\npending a Salesforce connected app + integration user for live testing\n(same status as [`GoogleWorkspaceSourceConfig`] and\n[`GcpPubsubSourceConfig`]). The fetcher code is complete but cannot be\nlive-tested until a connected app is provisioned in a HyperI Salesforce org.\n\nPulls security/audit data from a Salesforce org via the REST API:\n- `setup_audit_trail` - admin config changes (SOQL, every org)\n- `login_history` - login events (SOQL, every org)\n- `event_log_file` - runtime events as downloadable CSV log files\n  (7 event types free with 1-day retention; 70+ with the Event\n  Monitoring / Shield add-on)\n\nAuth is OAuth2 against `<login_url>/services/oauth2/token`, via one of\ntwo server-to-server flows selected by which fields are set:\n- **JWT bearer** (Salesforce-recommended): set `client_id` (connected\n  app consumer key), `username` (integration user), and one of\n  `private_key` / `private_key_secret` (RSA private key PEM). An RS256\n  JWT is signed and exchanged for a token.\n- **client credentials**: set `client_id` + one of `client_secret` /\n  `credential_secret`. Requires the connected app to have the client-\n  credentials flow enabled with a run-as user.\n\nThe token response carries an `instance_url` which is used for all\nsubsequent API calls (not `login_url`). `instance_url_override` pins it\nfor testing or custom-domain deployments.",
+      "description": "Salesforce audit source configuration.\n\nLive use requires a Salesforce connected app and an integration user.\n\nPulls security/audit data from a Salesforce org via the REST API:\n- `setup_audit_trail` - admin config changes (SOQL, every org)\n- `login_history` - login events (SOQL, every org)\n- `event_log_file` - runtime events as downloadable CSV log files\n  (7 event types free with 1-day retention; 70+ with the Event\n  Monitoring / Shield add-on)\n\nAuth is OAuth2 against `<login_url>/services/oauth2/token`, via one of\ntwo server-to-server flows selected by which fields are set:\n- **JWT bearer** (Salesforce-recommended): set `client_id` (connected\n  app consumer key), `username` (integration user), and one of\n  `private_key` / `private_key_secret` (RSA private key PEM). An RS256\n  JWT is signed and exchanged for a token.\n- **client credentials**: set `client_id` + one of `client_secret` /\n  `credential_secret`. Requires the connected app to have the client-\n  credentials flow enabled with a run-as user.\n\nThe token response carries an `instance_url` which is used for all\nsubsequent API calls (not `login_url`). `instance_url_override` pins it\nfor testing or custom-domain deployments.",
       "type": "object",
       "properties": {
         "enabled": {

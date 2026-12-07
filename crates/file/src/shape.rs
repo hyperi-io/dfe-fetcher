@@ -196,7 +196,7 @@ impl RowSource for FileShape {
     }
 
     fn maturity(&self) -> SourceMaturity {
-        SourceMaturity::Alpha
+        SourceMaturity::Stable
     }
 
     fn units(&self) -> &[UnitSpec] {
@@ -258,7 +258,7 @@ units:
         if crate::tail_is_built() {
             let shape = built.expect("tail is built");
             assert_eq!(shape.name(), "exp");
-            assert_eq!(shape.maturity(), SourceMaturity::Alpha);
+            assert_eq!(shape.maturity(), SourceMaturity::Stable);
             let units = shape.units();
             assert_eq!(units.len(), 2);
             assert_eq!(&*units[0].name, "assets");
