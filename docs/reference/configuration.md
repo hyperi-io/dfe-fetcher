@@ -106,12 +106,21 @@ Validation binds every profile, database and file instance, so a bad field fails
 
 ## REST client TLS
 
-`rest_client.tls` is scalo's client TLS section, read by the one HTTP client every REST source and credential exchange shares. `ca_paths` adds a private CA to the OS roots, and `trust: bundle` trusts those files alone, which breaks every public API the sources reach. The URL's host is the name checked, so `server_name` is refused. A change needs a restart.
+`rest_client.tls` is scalo's client TLS section, read by the one HTTP client every REST source and credential exchange shares. The URL's host is the name checked, so `server_name` is refused. A change needs a restart.
+
+The profile is `cnsa2`. While the client trusts only the stock OS roots and names no exception, it takes the `public-rest` exception (`signatures: public_pki`, `groups: x25519`), because public APIs serve RSA or P-256 chains and some offer only X25519 or P-256 key exchange. scalo logs the exception at startup. `cnsa2-strict` takes no exception.
+
+A private CA drops that default, because the client then reaches a private endpoint too. That is `ca_paths`, or `SSL_CERT_FILE` or `SSL_CERT_DIR` replacing the OS roots. A config whose sources still reach public APIs names the exception itself, as below. `trust: bundle` trusts the files alone, which breaks every public API the sources reach.
 
 ```yaml
 rest_client:
   tls:
     ca_paths: [/etc/dfe/ca/private-ca.pem]
+    exception:
+      name: public-rest
+      reason: the sources reach public APIs on RSA or P-256 chains beside the private CA's
+      signatures: public_pki
+      groups: x25519
 ```
 
 ## Kafka in production

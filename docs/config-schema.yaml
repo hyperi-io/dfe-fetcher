@@ -207,7 +207,8 @@ properties:
       sasl: null
       tls:
         enabled: false
-        profile: standard
+        profile: cnsa2
+        exception: null
         trust: native
         ca_paths: []
         client_cert_path: null
@@ -369,7 +370,8 @@ properties:
     $ref: "#/$defs/RestClientConfig"
     default:
       tls:
-        profile: standard
+        profile: cnsa2
+        exception: null
         trust: native
         ca_paths: []
         client_cert_path: null
@@ -6354,7 +6356,8 @@ $defs:
         $ref: "#/$defs/KafkaTlsConfig"
         default:
           enabled: false
-          profile: standard
+          profile: cnsa2
+          exception: null
           trust: native
           ca_paths: []
           client_cert_path: null
@@ -6443,12 +6446,18 @@ $defs:
         type: boolean
         default: false
       profile:
-        description: |-
-          `standard` (default), `cnsa2` or `cnsa2-strict`. Per-profile
-          settings, such as `allow_tls12`, live in the `tls.profiles` cascade
-          section.
+        description: "`cnsa2` (default) or `cnsa2-strict`."
         $ref: "#/$defs/CryptoProfile"
-        default: standard
+        default: cnsa2
+      exception:
+        description: |-
+          What this connection adds to `cnsa2` for a peer that can't meet it,
+          with the reason, as in [`TlsException`]. Kafka takes groups, signatures
+          and TLS 1.2 suites, never TLS 1.3 suites.
+        anyOf:
+        - $ref: "#/$defs/TlsException"
+        - type: "null"
+        default: null
       trust:
         description: "`native` (default), `platform` or `bundle`, as in [`TrustChoice`]."
         $ref: "#/$defs/TrustChoice"
@@ -6500,23 +6509,77 @@ $defs:
         $ref: "#/$defs/KeyShare"
         default: profile
   CryptoProfile:
-    description: A named TLS profile. `standard` is the default.
+    description: The TLS profile.
     oneOf:
     - description: |-
-        TLS 1.3, and TLS 1.2 only with `allow_tls12`, AES-256-GCM, hybrid
-        post-quantum key exchange first with a classical fallback.
-      type: string
-      const: standard
-    - description: |-
         TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then SecP384r1MLKEM1024 then
-        P-384, ECDSA P-384 and ML-DSA-87 signatures. The CNSA 2.0 shape.
+        P-384, ECDSA P-384 and ML-DSA-87 signatures. CNSA 2.0 post-quantum key
+        exchange with a classical fallback.
       type: string
       const: cnsa2
     - description: |-
-        TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 signatures, with
-        no classical fallback. The CNSA 2.0 TLS 1.3 profile.
+        TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 alone: the IETF
+        CNSA 2.0 TLS profile, draft-becker-cnsa2-tls-profile. Takes no
+        exception.
       type: string
       const: cnsa2-strict
+  TlsException:
+    description: |-
+      A [`TlsException`] as config writes it. Each axis takes a list, or one
+      string of comma-separated names, which is how an env var sets it.
+    type: object
+    properties:
+      name:
+        description: |-
+          Labels the exception's handshakes on `tls_handshakes_total`: letters,
+          digits, `.`, `_` and `-`, at most 63, and not `none`.
+        type: string
+        default: ""
+      reason:
+        description: Why this peer can't do the profile, logged once at startup.
+        type: string
+        default: ""
+      versions:
+        description: Versions to add, such as `tls12`.
+        anyOf:
+        - type: string
+        - type: array
+          items:
+            type:
+            - string
+            - integer
+        default: []
+      ciphers:
+        description: Cipher suites to add.
+        anyOf:
+        - type: string
+        - type: array
+          items:
+            type:
+            - string
+            - integer
+        default: []
+      groups:
+        description: Key-exchange groups to add.
+        anyOf:
+        - type: string
+        - type: array
+          items:
+            type:
+            - string
+            - integer
+        default: []
+      signatures:
+        description: Signature schemes to add, such as `public_pki`.
+        anyOf:
+        - type: string
+        - type: array
+          items:
+            type:
+            - string
+            - integer
+        default: []
+    additionalProperties: false
   TrustChoice:
     description: |-
       Which certificates a client accepts a server's certificate from.
@@ -6546,7 +6609,7 @@ $defs:
   KeyShare:
     description: Which key share a client sends first.
     oneOf:
-    - description: "The profile's order: a post-quantum group first where it has one."
+    - description: "The profile's order: a post-quantum group first."
       type: string
       const: profile
     - description: |-
@@ -7166,9 +7229,9 @@ $defs:
           reads, mapped onto librdkafka's properties, which owns the TLS stack.
 
           `profile` sets the TLS 1.2 cipher list, the groups and the signature
-          schemes, which need librdkafka on OpenSSL 3.5 or later. The version
-          floor goes through the file `OPENSSL_CONF` names, one per process
-          (`docs/tls-profiles.md`).
+          schemes, which need librdkafka on OpenSSL 3.5 or later, and
+          `exception` widens all three. The version floor goes through the file
+          `OPENSSL_CONF` names, one per process (`docs/tls-kafka.md`).
           `trust: native` with CA files trusts the OS store and the files,
           `bundle` the files alone, and `platform` is the Windows certificate
           store, taken on Windows only. Pins, `server_name` and a classical
@@ -7176,7 +7239,8 @@ $defs:
           itself.
         $ref: "#/$defs/ClientTlsConfig"
         default:
-          profile: standard
+          profile: cnsa2
+          exception: null
           trust: native
           ca_paths: []
           client_cert_path: null
@@ -7409,12 +7473,18 @@ $defs:
     type: object
     properties:
       profile:
-        description: |-
-          `standard` (default), `cnsa2` or `cnsa2-strict`. Per-profile
-          settings, such as `allow_tls12`, live in the `tls.profiles` cascade
-          section.
+        description: "`cnsa2` (default) or `cnsa2-strict`."
         $ref: "#/$defs/CryptoProfile"
-        default: standard
+        default: cnsa2
+      exception:
+        description: |-
+          What this connection adds to `cnsa2` for a peer that can't meet it,
+          with the reason, as in [`TlsException`]. Kafka takes groups, signatures
+          and TLS 1.2 suites, never TLS 1.3 suites.
+        anyOf:
+        - $ref: "#/$defs/TlsException"
+        - type: "null"
+        default: null
       trust:
         description: "`native` (default), `platform` or `bundle`, as in [`TrustChoice`]."
         $ref: "#/$defs/TrustChoice"
@@ -7991,7 +8061,7 @@ $defs:
         description: |-
           Client TLS for an `https://` endpoint, the
           [`ClientTlsConfig`](crate::tls::ClientTlsConfig) every transport reads.
-          An `https://` endpoint with no section takes the defaults: `standard`,
+          An `https://` endpoint with no section takes the defaults: `cnsa2`,
           the OS root store, the endpoint's host as the name. A section beside an
           `http://` endpoint is refused.
         anyOf:
@@ -8049,7 +8119,7 @@ $defs:
 
       ```yaml
       tls:
-        profile: standard
+        profile: cnsa2
         cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert
         key_file: /etc/tls/tls.key        # or key_secret
         ca_files: /etc/tls/ca.crt         # or a list, or ca_secret
@@ -8060,9 +8130,17 @@ $defs:
     type: object
     properties:
       profile:
-        description: "`standard` (default), `cnsa2` or `cnsa2-strict`."
+        description: "`cnsa2` (default) or `cnsa2-strict`."
         $ref: "#/$defs/CryptoProfile"
-        default: standard
+        default: cnsa2
+      exception:
+        description: |-
+          What this listener adds to `cnsa2` for clients that can't meet it,
+          with the reason, as in [`TlsException`].
+        anyOf:
+        - $ref: "#/$defs/TlsException"
+        - type: "null"
+        default: null
       cert_file:
         description: PEM certificate chain, leaf first.
         type:
@@ -8398,11 +8476,15 @@ $defs:
       tls:
         description: |-
           scalo's client TLS section: the profile, the trust store and CA files,
-          and a client certificate. `server_name` is refused: the URL's host is
-          the name checked.
+          a client certificate and an exception. With only the stock OS roots
+          trusted (no CA file, no `SSL_CERT_FILE` or `SSL_CERT_DIR`) and no
+          exception named, the client takes `public-rest`
+          (`signatures: public_pki`, `groups: x25519`). `server_name` is refused:
+          the URL's host is the name checked.
         $ref: "#/$defs/ClientTlsConfig"
         default:
-          profile: standard
+          profile: cnsa2
+          exception: null
           trust: native
           ca_paths: []
           client_cert_path: null
