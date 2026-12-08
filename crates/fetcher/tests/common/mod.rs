@@ -879,8 +879,10 @@ pub fn builtin_shape(
         &profile,
         &built.instance,
         &built.connection_id,
-        dfe_fetcher_rest::http_client().expect("http client"),
-        &dfe_fetcher_rest::exchange_client().expect("exchange client"),
+        dfe_fetcher_rest::http_client(&scalo::tls::ClientTlsConfig::default())
+            .expect("http client"),
+        &dfe_fetcher_rest::exchange_client(&scalo::tls::ClientTlsConfig::default())
+            .expect("exchange client"),
     )
     .unwrap_or_else(|e| panic!("bind {}: {e}", built.connection_id))
 }

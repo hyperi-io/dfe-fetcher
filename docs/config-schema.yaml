@@ -36,6 +36,8 @@ description: |-
   - `scheduler.max_concurrent_fetches` -- semaphore created at startup
   - `dlq.*` -- DLQ created at startup
   - `buffer.*` -- memory guard created at startup
+  - `rest_client.*` -- the REST client and credential exchange client are
+    built at startup
 type: object
 properties:
   scheduler:
@@ -361,6 +363,19 @@ properties:
     default:
       mssql:
         accept_eula: false
+  rest_client:
+    description: The HTTP client every REST source and credential exchange sends through.
+    $ref: "#/$defs/RestClientConfig"
+    default:
+      tls:
+        profile: standard
+        trust: native
+        ca_paths: []
+        client_cert_path: null
+        client_key_path: null
+        pin_sha256: []
+        server_name: null
+        key_share: profile
 $defs:
   SchedulerConfig:
     description: Scheduler configuration for fetch timing.
@@ -3307,6 +3322,12 @@ $defs:
         - $ref: "#/$defs/AccumulateConfig"
         - type: "null"
         default: null
+      allow_insecure_transport:
+        description: |-
+          Let an instance under auth mode `none` reach a plain `http://` URL off
+          loopback in production. Default `false`: production refuses it at bind.
+        type: boolean
+        default: false
     additionalProperties: false
   ProfileRef:
     description: A shipped profile by name, or a one-off profile written inline.
@@ -8361,4 +8382,24 @@ $defs:
           instance with dialect `mssql` is refused at load.
         type: boolean
         default: false
+    additionalProperties: false
+  RestClientConfig:
+    description: The REST client, `rest_client` in the cascade.
+    type: object
+    properties:
+      tls:
+        description: |-
+          scalo's client TLS section: the profile, the trust store and CA files,
+          and a client certificate. `server_name` is refused: the URL's host is
+          the name checked.
+        $ref: "#/$defs/ClientTlsConfig"
+        default:
+          profile: standard
+          trust: native
+          ca_paths: []
+          client_cert_path: null
+          client_key_path: null
+          pin_sha256: []
+          server_name: null
+          key_share: profile
     additionalProperties: false

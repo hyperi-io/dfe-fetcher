@@ -91,6 +91,8 @@ metrics = ">=0.24.6, <0.25"
 
 tempfile = "3.27.0"
 metrics-util = { version = "0.20.4", features = ["debugging"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 # `deny`, not `forbid`: the integration tests allow `unsafe_code` around `std::env::set_var`.
 [workspace.lints.rust]

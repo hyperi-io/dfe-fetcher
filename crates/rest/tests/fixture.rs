@@ -40,7 +40,7 @@ fn instance(fixture: &common::Fixture, yaml: &str) -> RestInstance {
 
 /// The client a credential exchange posts through, as the app builds it.
 fn exchange() -> std::sync::Arc<dfe_fetcher_rest::ExchangeClient> {
-    dfe_fetcher_rest::exchange_client().unwrap()
+    dfe_fetcher_rest::exchange_client(&scalo::tls::ClientTlsConfig::default()).unwrap()
 }
 
 fn shape(fixture: &common::Fixture, profile_yaml: &str, instance_yaml: &str) -> RestShape {
@@ -126,6 +126,7 @@ async fn a_streamed_body_is_bounded_per_read_not_in_total() {
     let client = dfe_fetcher_rest::request::http_client_with(
         std::time::Duration::from_secs(1),
         std::time::Duration::from_secs(1),
+        &scalo::tls::ClientTlsConfig::default(),
     )
     .unwrap();
     let s = shape_with_client(&fx, &p, BEARER_INSTANCE, client);
@@ -205,7 +206,7 @@ async fn a_redirect_off_the_origin_is_not_followed_and_the_key_stays_home() {
         &fx,
         &p,
         "profile: x\ntopic: t\nauth: { mode: api_key, key: the-key }\n",
-        dfe_fetcher_rest::request::http_client().unwrap(),
+        dfe_fetcher_rest::request::http_client(&scalo::tls::ClientTlsConfig::default()).unwrap(),
     );
     let err = fetch(&s, "away", None)
         .await
@@ -253,7 +254,7 @@ async fn a_transport_failure_never_carries_the_query_key() {
         &profile(p),
         &inst,
         "conn",
-        dfe_fetcher_rest::request::http_client().unwrap(),
+        dfe_fetcher_rest::request::http_client(&scalo::tls::ClientTlsConfig::default()).unwrap(),
         &exchange(),
     )
     .expect("bind");

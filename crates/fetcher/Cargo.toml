@@ -70,6 +70,7 @@ scalo = { workspace = true, features = [
     "memory",
     "version-check",
     "worker-pool",
+    "tls",
 ] }
 
 tokio = { workspace = true, features = ["full"] }

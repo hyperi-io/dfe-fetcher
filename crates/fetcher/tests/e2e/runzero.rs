@@ -143,8 +143,10 @@ fn shape(profile: &RestProfile, inst: &RestInstance, connection_id: &str) -> Res
         profile,
         inst,
         connection_id,
-        dfe_fetcher_rest::http_client().expect("http client"),
-        &dfe_fetcher_rest::exchange_client().expect("exchange client"),
+        dfe_fetcher_rest::http_client(&scalo::tls::ClientTlsConfig::default())
+            .expect("http client"),
+        &dfe_fetcher_rest::exchange_client(&scalo::tls::ClientTlsConfig::default())
+            .expect("exchange client"),
     )
     .unwrap_or_else(|e| panic!("bind {connection_id}: {e}"))
 }
@@ -156,7 +158,7 @@ async fn export_line_count(store: &str) -> usize {
     let mut bearer = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
         .expect("token is a header value");
     bearer.set_sensitive(true);
-    let body = dfe_fetcher_rest::http_client()
+    let body = dfe_fetcher_rest::http_client(&scalo::tls::ClientTlsConfig::default())
         .expect("http client")
         .get(format!(
             "{}/export/org/{store}.jsonl",

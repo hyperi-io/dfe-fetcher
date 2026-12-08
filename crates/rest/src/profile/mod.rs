@@ -3725,6 +3725,9 @@ pub struct RestInstance {
     /// apply when unset. A key left out takes the built-in default, not the
     /// deployment's value.
     pub accumulate: Option<AccumulateConfig>,
+    /// Let an instance under auth mode `none` reach a plain `http://` URL off
+    /// loopback in production. Default `false`: production refuses it at bind.
+    pub allow_insecure_transport: bool,
 }
 
 impl Default for RestInstance {
@@ -3741,6 +3744,7 @@ impl Default for RestInstance {
             units: BTreeMap::new(),
             window: InstanceWindow::default(),
             accumulate: None,
+            allow_insecure_transport: false,
         }
     }
 }

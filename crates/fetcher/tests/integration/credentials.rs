@@ -63,7 +63,7 @@ async fn test_credential_resolve_optional() {
 
 #[test]
 fn test_http_client_factory() {
-    let client = dfe_fetcher_rest::http_client();
+    let client = dfe_fetcher_rest::http_client(&scalo::tls::ClientTlsConfig::default());
     assert!(client.is_ok());
 }
 

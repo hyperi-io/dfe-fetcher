@@ -2599,7 +2599,7 @@ mod tests {
     const NEVER_PRINTED: &str = "s3cr3t-do-not-print";
 
     fn exchange() -> Arc<ExchangeClient> {
-        crate::request::exchange_client().unwrap()
+        crate::request::exchange_client(&scalo::tls::ClientTlsConfig::default()).unwrap()
     }
 
     /// The mode over an instance context with nothing in it, which is what a

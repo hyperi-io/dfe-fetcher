@@ -104,6 +104,16 @@ The file is the one `--config` names, and there is no `DFE_FETCHER_CONFIG` varia
 
 Validation binds every profile, database and file instance, so a bad field fails the load with its path rather than the first tick. Outside the profile grammar a key the config does not know is skipped and logged once the logger is up. A key inside a section logs at WARN, because a misspelt key does nothing. A top-level key logs at INFO, because it may be a section the scalo runtime reads.
 
+## REST client TLS
+
+`rest_client.tls` is scalo's client TLS section, read by the one HTTP client every REST source and credential exchange shares. `ca_paths` adds a private CA to the OS roots, and `trust: bundle` trusts those files alone, which breaks every public API the sources reach. The URL's host is the name checked, so `server_name` is refused. A change needs a restart.
+
+```yaml
+rest_client:
+  tls:
+    ca_paths: [/etc/dfe/ca/private-ca.pem]
+```
+
 ## What reloads
 
 The file is polled for a change at least every 5 s. A reload that does not validate is refused and the running config kept.
