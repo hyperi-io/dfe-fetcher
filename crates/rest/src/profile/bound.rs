@@ -374,18 +374,48 @@ pub fn render_body(body: &Value, ctx: &TemplateCtx) -> Result<Value> {
     BodyTemplate::compile(body)?.render(ctx)
 }
 
-/// Refuse a plaintext `url` at `field` when the unit signs its requests: under
-/// any auth mode but `none` the credential goes to every origin it may call.
-fn refuse_plaintext(mode: AuthKind, field: &str, url: &str) -> Result<()> {
-    if mode == AuthKind::None {
-        return Ok(());
+/// What a unit's plaintext URLs are held to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plaintext {
+    /// Any URL.
+    Permitted,
+    /// https, or http on loopback: under any auth mode but `none` the
+    /// credential goes to every origin the unit may call.
+    Signed(AuthKind),
+    /// https, or http on loopback: production refuses rows in the clear unless
+    /// the instance sets `allow_insecure_transport`.
+    Production,
+}
+
+impl Plaintext {
+    /// The rule for `instance`, in production when `is_production`.
+    fn of(instance: &RestInstance, is_production: bool) -> Self {
+        if instance.auth.mode != AuthKind::None {
+            Self::Signed(instance.auth.mode)
+        } else if is_production && !instance.allow_insecure_transport {
+            Self::Production
+        } else {
+            Self::Permitted
+        }
     }
-    match crate::auth::credential_url_issue(url) {
-        Some(issue) => Err(Error::Config(format!(
+}
+
+/// Refuse a plaintext `url` at `field` that `plaintext` does not permit.
+fn refuse_plaintext(plaintext: Plaintext, field: &str, url: &str) -> Result<()> {
+    let issue = crate::auth::credential_url_issue(url);
+    match (plaintext, issue) {
+        (Plaintext::Permitted, _) | (_, None) => Ok(()),
+        (Plaintext::Signed(mode), Some(issue)) => Err(Error::Config(format!(
             "{field} {issue}, under auth mode `{}`",
             mode.as_str()
         ))),
-        None => Ok(()),
+        // A URL that does not parse is refused where its origin is permitted.
+        (Plaintext::Production, Some(_)) if reqwest::Url::parse(url).is_err() => Ok(()),
+        (Plaintext::Production, Some(_)) => Err(Error::Config(format!(
+            "{field} must be https, or http on a loopback address, in production: a plaintext \
+             hop hands the rows to anyone on the path -- set allow_insecure_transport on the \
+             instance to opt in"
+        ))),
     }
 }
 
@@ -400,7 +430,7 @@ fn permit_allow_hosts(
     field: &str,
     entries: &[String],
     ctx: &TemplateCtx,
-    mode: AuthKind,
+    plaintext: Plaintext,
 ) -> Result<()> {
     for (i, entry) in entries.iter().enumerate() {
         let at = format!("{field}[{i}]");
@@ -418,7 +448,7 @@ fn permit_allow_hosts(
                 "{at}: `{rendered}` is a wildcard; allow_hosts names exact hosts"
             )));
         }
-        refuse_plaintext(mode, &format!("{at}:"), rendered)?;
+        refuse_plaintext(plaintext, &format!("{at}:"), rendered)?;
         if !origins.permit(rendered) {
             return Err(Error::Config(format!(
                 "{at}: `{rendered}` is not an absolute URL naming a host, \
@@ -437,6 +467,7 @@ fn bind_endpoint(
     endpoint: &EndpointSpec,
     name: &str,
     ctx: &TemplateCtx,
+    plaintext: Plaintext,
 ) -> Result<BoundEndpoint> {
     let at = |f: &str| format!("endpoints[{name}].{f}");
     // The context reaching here is the instance's, so its `base_url` is the
@@ -487,12 +518,11 @@ fn bind_endpoint(
             )));
         }
         let rendered = rendered.trim_end_matches('/').to_owned();
-        refuse_plaintext(instance.auth.mode, &format!("{field}:"), &rendered)?;
+        refuse_plaintext(plaintext, &format!("{field}:"), &rendered)?;
         ctx.set("base_url", Value::String(rendered.clone()));
         rendered
     };
     let ctx = ctx;
-    let mode = instance.auth.mode;
     let mut origins = OriginSet::new();
     origins.permit(&base_url);
     origins.permit(&instance_base_url);
@@ -501,14 +531,14 @@ fn bind_endpoint(
         "allow_hosts",
         &profile.allow_hosts,
         &ctx,
-        mode,
+        plaintext,
     )?;
     permit_allow_hosts(
         &mut origins,
         &at("allow_hosts"),
         &endpoint.allow_hosts,
         &ctx,
-        mode,
+        plaintext,
     )?;
     let mut unit = UnitSpec::new(name, shape, &topic);
     unit.row_key.clone_from(&endpoint.row_key);
@@ -897,7 +927,8 @@ pub fn bind(
         ));
     }
     let base_url = base_url.trim_end_matches('/').to_owned();
-    refuse_plaintext(instance.auth.mode, "base_url:", &base_url)?;
+    let plaintext = Plaintext::of(instance, scalo::env::is_production());
+    refuse_plaintext(plaintext, "base_url:", &base_url)?;
     ctx.set("base_url", Value::String(base_url.clone()));
     let mut origins = OriginSet::new();
     origins.permit(&base_url);
@@ -906,7 +937,7 @@ pub fn bind(
         "allow_hosts",
         &profile.allow_hosts,
         &ctx,
-        instance.auth.mode,
+        plaintext,
     )?;
 
     let mut headers = TemplateMap::new();
@@ -947,6 +978,7 @@ pub fn bind(
             endpoint,
             &endpoint.unit,
             &ctx,
+            plaintext,
         )?);
     }
     // The instance's own units: each runs a profile endpoint once more
@@ -967,7 +999,9 @@ pub fn bind(
                     "units.{name}.endpoint: the profile has no endpoint `{template}`"
                 ))
             })?;
-        endpoints.push(bind_endpoint(profile, instance, endpoint, name, &ctx)?);
+        endpoints.push(bind_endpoint(
+            profile, instance, endpoint, name, &ctx, plaintext,
+        )?);
     }
     refuse_per_unit_credentials(&profile.auth, instance.auth.mode, &ctx, &endpoints)?;
     let units = endpoints.iter().map(|e| e.unit.clone()).collect();
@@ -1010,5 +1044,44 @@ impl BoundProfile {
     #[must_use]
     pub fn unit_names(&self) -> Vec<Arc<str>> {
         self.units.iter().map(|u| Arc::clone(&u.name)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AuthKind, Plaintext, RestInstance, refuse_plaintext};
+
+    fn instance(mode: AuthKind, allow_insecure_transport: bool) -> RestInstance {
+        let mut instance = RestInstance {
+            allow_insecure_transport,
+            ..RestInstance::default()
+        };
+        instance.auth.mode = mode;
+        instance
+    }
+
+    #[test]
+    fn plaintext_is_refused_off_loopback_in_production_only() {
+        let refused = |mode, opt_in, production, url| {
+            let plaintext = Plaintext::of(&instance(mode, opt_in), production);
+            refuse_plaintext(plaintext, "base_url", url).is_err()
+        };
+        let (none, bearer) = (AuthKind::None, AuthKind::Bearer);
+        let remote = "http://api.example.com/v1";
+
+        assert!(refused(none, false, true, remote));
+        assert!(!refused(none, false, false, remote));
+        assert!(!refused(none, true, true, remote));
+        assert!(!refused(none, false, true, "https://api.example.com/v1"));
+        for loopback in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(!refused(none, false, true, loopback), "{loopback}");
+        }
+        // A credential is held to https whatever the environment and opt-in.
+        assert!(refused(bearer, true, false, remote));
+        assert!(!refused(bearer, false, false, "http://127.0.0.1:8080/v1"));
     }
 }

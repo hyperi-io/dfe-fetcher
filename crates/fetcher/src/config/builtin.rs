@@ -131,6 +131,7 @@ fn instance(common: Common<'_>, auth: InstanceAuth, vars: BTreeMap<String, Value
         units,
         window: InstanceWindow::default(),
         accumulate: None,
+        allow_insecure_transport: false,
     }
 }
 
@@ -817,6 +818,7 @@ impl ObjectStoreSourceConfig {
                 units,
                 window: InstanceWindow::default(),
                 accumulate: None,
+                allow_insecure_transport: false,
             },
         }])
     }
@@ -1031,6 +1033,7 @@ impl GcpPubsubSourceConfig {
                 units,
                 window: InstanceWindow::default(),
                 accumulate: None,
+                allow_insecure_transport: false,
             },
         }])
     }

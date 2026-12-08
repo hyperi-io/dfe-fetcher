@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use scalo::backoff::{Backoff, hinted_delay, parse_retry_after};
 use scalo::http_client::{HttpClientConfig, RequestSigner};
+use scalo::tls::ClientTlsConfig;
 
 use dfe_fetcher_core::error::{Error, Result};
 use dfe_fetcher_core::metric_names;
@@ -75,15 +76,17 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Build the shared client every REST shape sends through: a connect
 /// timeout, an idle read timeout instead of a total one (a store dumped as
 /// one streamed body takes as long as it takes, gated by the driver), the
-/// fetcher's `User-Agent` (the workspace version is the app's), TLS via
-/// rustls, gzip and brotli decoded. A unit whose decoder reads the page
-/// whole may put a total bound on its own requests with `timeout_secs`.
+/// fetcher's `User-Agent` (the workspace version is the app's), TLS on
+/// scalo's client config `tls` names, gzip and brotli decoded. A unit whose
+/// decoder reads the page whole may put a total bound on its own requests
+/// with `timeout_secs`.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Source`] when the TLS backend cannot be initialised.
-pub fn http_client() -> Result<HttpClient> {
-    http_client_with(CONNECT_TIMEOUT, READ_TIMEOUT)
+/// Returns [`Error::Source`] when `tls` can't be built: a CA or certificate
+/// file that can't be read, or a trust store with nothing in it.
+pub fn http_client(tls: &ClientTlsConfig) -> Result<HttpClient> {
+    http_client_with(CONNECT_TIMEOUT, READ_TIMEOUT, tls)
 }
 
 /// [`http_client`] with its two timeouts chosen by the caller.
@@ -101,9 +104,26 @@ pub fn http_client() -> Result<HttpClient> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Source`] when the TLS backend cannot be initialised.
-pub fn http_client_with(connect: Duration, read: Duration) -> Result<HttpClient> {
+/// Returns [`Error::Source`] when `tls` can't be built.
+pub fn http_client_with(
+    connect: Duration,
+    read: Duration,
+    tls: &ClientTlsConfig,
+) -> Result<HttpClient> {
+    if tls.server_name.is_some() {
+        return Err(Error::Source(
+            "rest_client.tls.server_name is not taken: the URL's host is the name checked".into(),
+        ));
+    }
+    let mut tls = tls
+        .client_tls()
+        .and_then(|tls| scalo::tls::build_client_tls(&tls))
+        .map(Arc::unwrap_or_clone)
+        .map_err(|e| Error::Source(format!("rest_client.tls: {e}")))?;
+    // reqwest offers no ALPN on a preconfigured config, so h2 is asked for here.
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
         .user_agent(concat!("dfe-fetcher/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(connect)
         .read_timeout(read)
@@ -143,8 +163,8 @@ pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// # Errors
 ///
-/// Returns [`Error::Source`] when the TLS backend cannot be initialised.
-pub fn exchange_client() -> Result<Arc<ExchangeClient>> {
+/// Returns [`Error::Source`] when `tls` can't be built.
+pub fn exchange_client(tls: &ClientTlsConfig) -> Result<Arc<ExchangeClient>> {
     let config = HttpClientConfig {
         timeout_secs: EXCHANGE_TIMEOUT.as_secs(),
         connect_timeout_secs: CONNECT_TIMEOUT.as_secs(),
@@ -156,7 +176,7 @@ pub fn exchange_client() -> Result<Arc<ExchangeClient>> {
         max_retry_interval_ms: 0,
         retry_non_idempotent: false,
         user_agent: Some(concat!("dfe-fetcher/", env!("CARGO_PKG_VERSION")).to_owned()),
-        tls: scalo::tls::ClientTlsConfig::default(),
+        tls: tls.clone(),
     };
     ExchangeClient::with_redirect_policy(config, reqwest::redirect::Policy::none())
         .map(Arc::new)
@@ -452,8 +472,145 @@ mod tests {
 
     #[test]
     fn the_shared_client_builds_on_this_platform() {
-        assert!(http_client().is_ok());
-        assert!(exchange_client().is_ok());
+        assert!(http_client(&ClientTlsConfig::default()).is_ok());
+        assert!(exchange_client(&ClientTlsConfig::default()).is_ok());
+    }
+
+    /// A P-384 CA in a PEM file, and a P-384 leaf for 127.0.0.1 it signed.
+    struct P384Chain {
+        ca_file: tempfile::NamedTempFile,
+        leaf: rustls::pki_types::CertificateDer<'static>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+    }
+
+    fn p384_chain() -> P384Chain {
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+        let mut ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut ca_file, ca.pem().as_bytes()).unwrap();
+        P384Chain {
+            ca_file,
+            leaf: leaf.der().clone(),
+            key: rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+        }
+    }
+
+    /// An HTTPS server on scalo's `profile` that answers one request with 200,
+    /// returning the group it agreed, or `None` when the handshake failed.
+    fn profile_tls_server(
+        profile: scalo::tls::CryptoProfile,
+        chain: &P384Chain,
+    ) -> (
+        std::net::SocketAddr,
+        std::thread::JoinHandle<Option<rustls::NamedGroup>>,
+    ) {
+        let settings = scalo::tls::ProfileSettings::new(
+            profile,
+            &scalo::tls::TlsProfiles::default(),
+            scalo::tls::KeyShare::default(),
+        );
+        let tls = Arc::new(
+            rustls::ServerConfig::builder_with_provider(settings.provider())
+                .with_protocol_versions(settings.versions())
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![chain.leaf.clone()], chain.key.clone_key())
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut conn = rustls::ServerConnection::new(tls).unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).ok()?;
+            }
+            let group = conn
+                .negotiated_key_exchange_group()
+                .map(rustls::crypto::SupportedKxGroup::name);
+            let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = std::io::Read::read(&mut stream, &mut chunk).ok()?;
+                if n == 0 {
+                    return None;
+                }
+                request.extend_from_slice(&chunk[..n]);
+            }
+            std::io::Write::write_all(
+                &mut stream,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .ok()?;
+            group
+        });
+        (addr, server)
+    }
+
+    /// The client takes its profile from `rest_client.tls`: the group it agrees
+    /// follows the client's profile.
+    #[tokio::test]
+    async fn the_client_handshakes_on_its_configured_profile() {
+        let cases = [
+            ("standard", "standard", rustls::NamedGroup::X25519MLKEM768),
+            ("cnsa2", "standard", rustls::NamedGroup::MLKEM1024),
+            ("cnsa2", "cnsa2", rustls::NamedGroup::MLKEM1024),
+        ];
+        for (client_profile, server_profile, agreed) in cases {
+            let chain = p384_chain();
+            let (addr, server) = profile_tls_server(server_profile.parse().unwrap(), &chain);
+            let tls = ClientTlsConfig {
+                profile: client_profile.parse().unwrap(),
+                trust: scalo::tls::TrustChoice::Bundle,
+                ca_paths: vec![chain.ca_file.path().to_path_buf()],
+                ..ClientTlsConfig::default()
+            };
+            let client = http_client(&tls).unwrap();
+
+            let sent = tokio::time::timeout(
+                Duration::from_secs(20),
+                client.get(format!("https://{addr}/")).send(),
+            )
+            .await
+            .expect("the request ran past 20 s");
+            let server_saw = tokio::task::spawn_blocking(move || server.join().unwrap())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                server_saw,
+                Some(agreed),
+                "{client_profile} -> {server_profile}"
+            );
+            assert!(sent.is_ok(), "{sent:?}");
+        }
+    }
+
+    #[test]
+    fn a_ca_file_that_cannot_be_read_fails_the_build() {
+        let tls = ClientTlsConfig {
+            trust: scalo::tls::TrustChoice::Bundle,
+            ca_paths: vec!["/nonexistent/ca.pem".into()],
+            ..ClientTlsConfig::default()
+        };
+
+        let Err(e) = http_client(&tls) else {
+            panic!("a missing CA file built a client")
+        };
+
+        let text = e.to_string();
+        assert!(text.contains("rest_client.tls"), "{text}");
+        assert!(text.contains("/nonexistent/ca.pem"), "{text}");
     }
 
     /// The settings an exchange builds its own client from: the timeouts the
@@ -461,7 +618,7 @@ mod tests {
     /// token endpoint sees.
     #[test]
     fn the_exchange_client_carries_the_fetchers_identity_and_no_redirects() {
-        let client = exchange_client().unwrap();
+        let client = exchange_client(&ClientTlsConfig::default()).unwrap();
         let config = client.config();
         assert_eq!(config.connect_timeout_secs, CONNECT_TIMEOUT.as_secs());
         assert_eq!(config.timeout_secs, EXCHANGE_TIMEOUT.as_secs());

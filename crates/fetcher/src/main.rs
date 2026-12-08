@@ -678,10 +678,10 @@ async fn run_fetcher_service(
         // Framework drivers commit unit checkpoints to the same store the
         // scheduler keeps its window cursors in.
         checkpoints: cursor_store,
-        http_client: dfe_fetcher_rest::http_client()?,
+        http_client: dfe_fetcher_rest::http_client(&config.rest_client.tls)?,
         // One exchange client for the whole process: every instance's
         // credential mode posts its token exchange through it.
-        exchange_client: dfe_fetcher_rest::exchange_client()?,
+        exchange_client: dfe_fetcher_rest::exchange_client(&config.rest_client.tls)?,
     };
     let ready_state = Arc::clone(&pipeline_state);
     let sources = scheduler.start_sources(

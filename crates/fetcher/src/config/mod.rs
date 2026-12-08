@@ -91,6 +91,8 @@ pub const ENV_PREFIX: &str = "DFE_FETCHER";
 /// - `scheduler.max_concurrent_fetches` -- semaphore created at startup
 /// - `dlq.*` -- DLQ created at startup
 /// - `buffer.*` -- memory guard created at startup
+/// - `rest_client.*` -- the REST client and credential exchange client are
+///   built at startup
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Config {
@@ -182,6 +184,10 @@ pub struct Config {
     #[serde(default)]
     pub odbc: OdbcConfig,
 
+    /// The HTTP client every REST source and credential exchange sends through.
+    #[serde(default)]
+    pub rest_client: RestClientConfig,
+
     /// Path to the config file (set by loader, not deserialized).
     #[serde(skip)]
     pub config_path: Option<String>,
@@ -261,6 +267,16 @@ pub struct OdbcConfig {
     pub mssql: MssqlOdbcConfig,
 }
 
+/// The REST client, `rest_client` in the cascade.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RestClientConfig {
+    /// scalo's client TLS section: the profile, the trust store and CA files,
+    /// and a client certificate. `server_name` is refused: the URL's host is
+    /// the name checked.
+    pub tls: scalo::tls::ClientTlsConfig,
+}
+
 /// Microsoft ODBC Driver for SQL Server, `odbc.mssql` in the cascade.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -323,6 +339,7 @@ impl Default for Config {
             oversize: OversizePolicy::default(),
             self_regulation: SelfRegulationConfig::default(),
             odbc: OdbcConfig::default(),
+            rest_client: RestClientConfig::default(),
             config_path: None,
             unknown_keys: Vec::new(),
         }
@@ -497,6 +514,7 @@ impl Config {
         registry::register("oversize", &self.oversize);
         registry::register("self_regulation", &self.self_regulation);
         registry::register("odbc", &self.odbc);
+        registry::register("rest_client", &self.rest_client);
     }
 
     /// Validate the configuration.

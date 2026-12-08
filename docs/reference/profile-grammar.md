@@ -543,6 +543,11 @@ about](#what-a-signature-may-be-about)).
   secret is a field of the form that is posted. A self-hosted deployment reached
   over plain http stops fetching, which is deliberate. `session_login.url` is
   held to the same rule, for the same reason: it posts the password.
+- Under auth mode `none` in production (`APP_ENV=production`), every base and
+  endpoint URL is held to the same rule: https, or plain http on a loopback
+  address. The rows are the payload there. `allow_insecure_transport: true` on
+  the instance opts it out, for traffic a service mesh already encrypts.
+  Development allows plain http.
 - `gce_metadata.url` is exempt from that rule -- every cloud serves its metadata
   over plaintext -- and is held to its host instead: a loopback or link-local
   address, or a documented metadata host name.
@@ -726,6 +731,7 @@ An instance (`sources.rest.<id>`, or a typed block mapped at load) has:
 | `units` | Per-unit narrowing, keyed by unit name (below). |
 | `window` | `delay` and `overlap` for this instance, over the profile's. How long a system takes to make a record visible is a property of the system, so the instance sets it. |
 | `accumulate` | Batch bounds for this instance. The deployment's when unset. |
+| `allow_insecure_transport` | `false` by default. Lets an instance under auth mode `none` reach a plain `http://` URL off loopback when `APP_ENV` is `production`, which is otherwise refused at bind. |
 
 Every secret in `auth` is a credential spec (`vault:<mount>/data/<path>:<key>`,
 `env:VAR`, or a literal) resolved when first used:

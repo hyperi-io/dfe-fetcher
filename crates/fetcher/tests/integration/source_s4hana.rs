@@ -203,8 +203,10 @@ fn bind_shape(yaml: &str) -> Result<RestShape, Error> {
         &profile,
         &instance,
         "s4",
-        dfe_fetcher_rest::http_client().expect("http client"),
-        &dfe_fetcher_rest::exchange_client().expect("exchange client"),
+        dfe_fetcher_rest::http_client(&scalo::tls::ClientTlsConfig::default())
+            .expect("http client"),
+        &dfe_fetcher_rest::exchange_client(&scalo::tls::ClientTlsConfig::default())
+            .expect("exchange client"),
     )?;
     Ok(shape)
 }
