@@ -642,6 +642,7 @@ pub fn build_scalo_kafka_config(legacy: &LegacyKafkaConfig) -> ScaloKafkaConfig 
     let mut config = ScaloKafkaConfig {
         brokers: legacy.brokers.clone(),
         client_id: legacy.client_id.clone(),
+        allow_insecure_transport: legacy.allow_insecure_transport,
         ..ScaloKafkaConfig::default()
     };
 
@@ -1231,6 +1232,60 @@ mod tests {
             }
             Err(other) => panic!("expected Ok or Error::Transport, got {other:?}"),
         }
+    }
+
+    /// Production refuses the plaintext legacy producer unless
+    /// `kafka.allow_insecure_transport` opts in, and SASL PLAIN over plaintext
+    /// stays refused in every environment, with or without it.
+    #[tokio::test]
+    #[allow(
+        unsafe_code,
+        reason = "sets APP_ENV, and nextest runs each test in a process of its own"
+    )]
+    async fn production_starts_a_plaintext_producer_only_with_the_opt_in() {
+        let output = OutputConfig {
+            output_type: "kafka".to_string(),
+            kafka: None,
+            ..Default::default()
+        };
+        let plaintext = |allow_insecure_transport| KafkaConfig {
+            brokers: vec!["not-a-real-broker:19092".to_string()],
+            allow_insecure_transport,
+            ..KafkaConfig::default()
+        };
+        let plain = |allow_insecure_transport| KafkaConfig {
+            sasl: Some(SaslConfig {
+                enabled: true,
+                mechanism: "PLAIN".to_string(),
+                username: "admin".to_string(),
+                password: "secret".into(),
+            }),
+            ..plaintext(allow_insecure_transport)
+        };
+        for allow_insecure_transport in [false, true] {
+            let refusal = build_scalo_kafka_config(&plain(allow_insecure_transport))
+                .validate(false)
+                .expect_err("PLAIN over sasl_plaintext outside production");
+            assert!(refusal.contains("SASL PLAIN requires"), "{refusal}");
+        }
+
+        unsafe { std::env::set_var("APP_ENV", "production") };
+        let refused = OutputManager::new(&output, &plaintext(false)).await;
+        let opted_in = OutputManager::new(&output, &plaintext(true)).await;
+        let plain_opted_in = OutputManager::new(&output, &plain(true)).await;
+        unsafe { std::env::remove_var("APP_ENV") };
+
+        let error = refused
+            .err()
+            .expect("production refuses a plaintext producer")
+            .to_string();
+        assert!(error.contains("allow_insecure_transport"), "{error}");
+        opted_in.expect("the opt-in starts").close_all().await;
+        let error = plain_opted_in
+            .err()
+            .expect("the opt-in never covers PLAIN over plaintext")
+            .to_string();
+        assert!(error.contains("SASL PLAIN requires"), "{error}");
     }
 
     // -- build_scalo_kafka_config: SASL-disabled & edge cases --

@@ -146,6 +146,7 @@ fn test_output_legacy_kafka_config_mapping() {
             },
             ..KafkaTlsConfig::default()
         },
+        allow_insecure_transport: true,
         producer: ProducerConfig {
             batch_size: Some(1_000_000),
             batch_messages: Some(5000),
@@ -181,6 +182,7 @@ fn test_output_legacy_kafka_config_mapping() {
         scalo.tls.ca_paths,
         [std::path::PathBuf::from("/etc/ssl/ca.pem")]
     );
+    assert!(scalo.allow_insecure_transport);
 
     // Producer overrides
     assert_eq!(

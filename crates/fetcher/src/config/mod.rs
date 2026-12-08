@@ -1304,6 +1304,9 @@ impl ApplyFlatEnv for Config {
         if let Some(v) = flat_env::flat_env_string(prefix, "KAFKA_SECURITY_PROTOCOL") {
             self.kafka.tls.enabled = v.to_uppercase().contains("SSL");
         }
+        if let Some(v) = flat_env::flat_env_bool(prefix, "KAFKA_ALLOW_INSECURE_TRANSPORT") {
+            self.kafka.allow_insecure_transport = v;
+        }
         if let Some(v) = flat_env::flat_env_string(prefix, "KAFKA_SASL_USER") {
             let sasl = self.kafka.sasl.get_or_insert_with(SaslConfig::default);
             sasl.username = v;
@@ -4887,6 +4890,11 @@ pub struct KafkaConfig {
     /// TLS configuration.
     pub tls: KafkaTlsConfig,
 
+    /// Let production produce over `plaintext` or `sasl_plaintext`, for
+    /// in-cluster traffic a mesh already encrypts. Default `false`. SASL PLAIN
+    /// still needs TLS.
+    pub allow_insecure_transport: bool,
+
     /// Producer-specific settings.
     pub producer: ProducerConfig,
 
@@ -4907,6 +4915,7 @@ impl Default for KafkaConfig {
             topic_suffix: "_land".to_string(),
             sasl: None,
             tls: KafkaTlsConfig::default(),
+            allow_insecure_transport: false,
             producer: ProducerConfig::default(),
             librdkafka_overrides: HashMap::new(),
         }
@@ -6991,6 +7000,19 @@ sources:
                     !cfg.kafka.tls.enabled,
                     "TLS should remain disabled for PLAINTEXT"
                 );
+            },
+        );
+    }
+
+    #[test]
+    fn test_env_override_kafka_allow_insecure_transport() {
+        assert!(!Config::default().kafka.allow_insecure_transport);
+        with_env(
+            &[("DFE_FETCHER_KAFKA_ALLOW_INSECURE_TRANSPORT", "true")],
+            || {
+                let mut cfg = Config::default();
+                cfg.apply_flat_env("DFE_FETCHER");
+                assert!(cfg.kafka.allow_insecure_transport);
             },
         );
     }

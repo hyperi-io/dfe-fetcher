@@ -114,6 +114,10 @@ rest_client:
     ca_paths: [/etc/dfe/ca/private-ca.pem]
 ```
 
+## Kafka in production
+
+In production (`APP_ENV=production`) a `plaintext` or `sasl_plaintext` producer stops startup unless `kafka.allow_insecure_transport` is `true` (default `false`, flat env `DFE_FETCHER_KAFKA_ALLOW_INSECURE_TRANSPORT`), for in-cluster traffic a mesh already encrypts. `output.kafka` is scalo's own Kafka section and takes the same key when it replaces `kafka`. SASL PLAIN needs TLS in every environment.
+
 ## What reloads
 
 The file is polled for a change at least every 5 s. A reload that does not validate is refused and the running config kept.

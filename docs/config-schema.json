@@ -211,6 +211,7 @@
           "server_name": null,
           "key_share": "profile"
         },
+        "allow_insecure_transport": false,
         "producer": {
           "batch_size": null,
           "batch_messages": null,
@@ -7283,6 +7284,11 @@
             "server_name": null,
             "key_share": "profile"
           }
+        },
+        "allow_insecure_transport": {
+          "description": "Let production produce over `plaintext` or `sasl_plaintext`, for\nin-cluster traffic a mesh already encrypts. Default `false`. SASL PLAIN\nstill needs TLS.",
+          "type": "boolean",
+          "default": false
         },
         "producer": {
           "description": "Producer-specific settings.",
