@@ -28,7 +28,6 @@ dfe-fetcher-core = { workspace = true }
 async-compression = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
-cel = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
@@ -47,7 +46,8 @@ sha1 = { workspace = true }
 sha2 = { workspace = true }
 reqwest = { workspace = true, features = ["charset", "http2", "system-proxy", "json", "form", "rustls", "gzip", "brotli", "stream"] }
 # config-schema carries the secret marker into the app's config schema.
-scalo = { workspace = true, features = ["expression", "secrets", "secrets-vault", "http", "auth", "config-schema", "tls"] }
+# grippo-expr: the variables a template reads.
+scalo = { workspace = true, features = ["expression", "grippo-expr", "secrets", "secrets-vault", "http", "auth", "config-schema", "tls"] }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }

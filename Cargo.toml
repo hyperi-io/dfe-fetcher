@@ -35,9 +35,7 @@ dfe-fetcher-db = { path = "crates/db" }
 dfe-fetcher-file = { path = "crates/file" }
 
 # Moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.73, <3", default-features = false }
-# scalo's range, so the framework holds scalo's compiled `Program` type.
-cel = { version = ">=0.16.1, <0.17", features = ["json"] }
+scalo = { version = ">=2.14.74, <3", default-features = false }
 # scalo's range, so its `SensitiveString` impl and our derives share one `JsonSchema` trait.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order"] }
 
@@ -50,35 +48,36 @@ async-trait = "0.1.92"
 
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
-bytes = "1.12.1"
+bytes = "1.12.2"
 
 # One reqwest line for the REST path, reqsign and scalo. Members pick its features.
 reqwest = { version = "0.13.5", default-features = false }
-async-compression = { version = "0.4.52", features = ["tokio", "gzip"] }
-url = "2.5.8"
+async-compression = { version = "0.4.54", features = ["tokio", "gzip"] }
+url = "2.5.9"
 axum = "0.8.9"
 
 chrono = { version = "0.4.45", features = ["serde"] }
-uuid = "1.29.2"
-smallvec = "1.16.5"
+uuid = "1.29.3"
+smallvec = "1.16.6"
 thiserror = "2.0.21"
 itoa = "1.0.19"
-memchr = "2.8.3"
+memchr = "2.8.4"
 base64 = "0.23.1"
 # hmac, sha1 and sha2 move together: `SimpleHmac<Sha256>` compiles only on one digest line.
 hmac = "0.13.0"
 sha1 = "0.11.0"
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 hex = "0.4.3"
 percent-encoding = "2.3.2"
 # aws-lc-rs: the crypto backend rustls already brings in.
 jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 # Test-only RSA key generation.
 aws-lc-rs = "1.19.0"
-reqsign = { version = "0.20.7", default-features = false, features = ["aws", "default-context"] }
-http = "1.5.0"
+# default-crypto: the hash and HMAC backend `default_context()` binds for signing.
+reqsign = { version = "0.21.0", default-features = false, features = ["aws", "default-context", "default-crypto"] }
+http = "1.6.0"
 # scalo's opentelemetry minor: a newer one puts a second otel stack in the graph.
-opentelemetry-proto = { version = "0.33", features = ["gen-tonic-messages", "metrics"] }
+opentelemetry-proto = { version = "0.33.1", features = ["gen-tonic-messages", "metrics"] }
 prost = "0.14.6"
 quick-xml = "0.42.0"
 csv-core = "0.1.13"
@@ -91,8 +90,8 @@ metrics = ">=0.24.6, <0.25"
 
 tempfile = "3.27.0"
 metrics-util = { version = "0.20.4", features = ["debugging"] }
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
-rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 # `deny`, not `forbid`: the integration tests allow `unsafe_code` around `std::env::set_var`.
 [workspace.lints.rust]

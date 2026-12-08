@@ -17,7 +17,7 @@
 
 use std::fmt::Write as _;
 
-use cel::{Context, Program};
+use scalo::expression::Expression;
 use serde_json::{Map, Value};
 
 use dfe_fetcher_core::error::{Error, Result};
@@ -45,18 +45,16 @@ impl TemplateCtx {
     pub fn get(&self, name: &str) -> Option<&Value> {
         self.vars.get(name)
     }
-
-    fn cel(&self) -> Result<Context<'_, '_>> {
-        scalo::expression::build_context(&self.vars)
-            .map_err(|e| Error::Config(format!("template context: {e}")))
-    }
 }
 
 /// One compiled `{{ expr }}`, kept with its source for error messages.
 #[derive(Debug)]
 struct Expr {
     source: String,
-    program: Program,
+    /// Boxed, so a template part or a pager is not sized to a compiled expression.
+    expression: Box<Expression>,
+    /// The top-level variables the expression reads.
+    roots: Vec<String>,
 }
 
 impl Expr {
@@ -67,16 +65,25 @@ impl Expr {
                 "template has an empty `{{ }}` expression".into(),
             ));
         }
-        let program = scalo::expression::compile(source)
-            .map_err(|e| Error::Config(format!("template expression `{source}` rejected: {e}")))?;
+        let rejected = |e: &dyn std::fmt::Display| {
+            Error::Config(format!("template expression `{source}` rejected: {e}"))
+        };
+        let expression = scalo::expression::compile(source).map_err(|e| rejected(&e))?;
+        let roots = scalo::grippo::expr::names(source)
+            .map_err(|e| rejected(&e))?
+            .fields
+            .iter()
+            .map(|path| root(&path.to_string()).to_owned())
+            .collect();
         Ok(Self {
             source: source.to_owned(),
-            program,
+            expression: Box::new(expression),
+            roots,
         })
     }
 
-    fn eval(&self, ctx: &TemplateCtx) -> Result<cel::Value> {
-        self.program.execute(&ctx.cel()?).map_err(|e| {
+    fn eval(&self, ctx: &TemplateCtx) -> Result<Value> {
+        self.expression.evaluate(&ctx.vars).map_err(|e| {
             Error::Config(format!(
                 "template expression `{}` failed to evaluate: {e}",
                 self.source
@@ -85,8 +92,13 @@ impl Expr {
     }
 
     fn references(&self, var: &str) -> bool {
-        self.program.references().has_variable(var)
+        self.roots.iter().any(|root| root == var)
     }
+}
+
+/// The top-level name a field path starts with, as grippo writes the path.
+fn root(path: &str) -> &str {
+    path.split(['.', '[']).next().unwrap_or(path)
 }
 
 #[derive(Debug)]
@@ -165,7 +177,7 @@ impl Template {
         for part in &self.parts {
             match part {
                 Part::Literal(s) => out.push_str(s),
-                Part::Expr(e) => write_value(&mut out, &e.eval(ctx)?)?,
+                Part::Expr(e) => write_value(&mut out, &e.eval(ctx)?),
             }
         }
         Ok(out)
@@ -181,41 +193,30 @@ impl Template {
     /// has no JSON form.
     pub fn render_value(&self, ctx: &TemplateCtx) -> Result<Value> {
         match self.parts.as_slice() {
-            [Part::Expr(e)] => e
-                .eval(ctx)?
-                .json()
-                .map_err(|e| Error::Config(format!("template value is not renderable: {e}"))),
+            [Part::Expr(e)] => e.eval(ctx),
             _ => self.render(ctx).map(Value::String),
         }
     }
 }
 
-/// Append a CEL value as request text: strings verbatim, scalars as written,
-/// null as nothing, lists and maps as JSON.
-fn write_value(out: &mut String, value: &cel::Value) -> Result<()> {
+/// Append a value as request text: strings verbatim, scalars as written, null
+/// as nothing, lists and maps as JSON.
+fn write_value(out: &mut String, value: &Value) {
     match value {
-        cel::Value::String(s) => out.push_str(s),
-        cel::Value::Null => {}
-        cel::Value::Int(n) => {
-            let _ = write!(out, "{n}");
+        Value::String(s) => out.push_str(s),
+        Value::Null => {}
+        Value::Number(n) => {
+            // A float is written as Rust writes it, so 1.0 is `1`, not JSON's `1.0`.
+            let _ = match n.as_f64().filter(|_| n.is_f64()) {
+                Some(f) => write!(out, "{f}"),
+                None => write!(out, "{n}"),
+            };
         }
-        cel::Value::UInt(n) => {
-            let _ = write!(out, "{n}");
-        }
-        cel::Value::Float(f) => {
-            let _ = write!(out, "{f}");
-        }
-        cel::Value::Bool(b) => {
+        Value::Bool(b) => {
             let _ = write!(out, "{b}");
         }
-        other => {
-            let json = other
-                .json()
-                .map_err(|e| Error::Config(format!("template value is not renderable: {e}")))?;
-            out.push_str(&json.to_string());
-        }
+        other => out.push_str(&other.to_string()),
     }
-    Ok(())
 }
 
 /// A compiled CEL predicate over a response (`stop_when`, `fail_when`).
@@ -255,9 +256,9 @@ impl Predicate {
     /// not yield a boolean.
     pub fn eval(&self, ctx: &TemplateCtx) -> Result<bool> {
         match self.expr.eval(ctx)? {
-            cel::Value::Bool(b) => Ok(b),
+            Value::Bool(b) => Ok(b),
             other => Err(Error::Config(format!(
-                "predicate `{}` yielded {other:?}, not a boolean",
+                "predicate `{}` yielded {other}, not a boolean",
                 self.expr.source
             ))),
         }
@@ -331,6 +332,107 @@ mod tests {
         );
         ctx.set("page", json!({"token": "abc", "number": 3}));
         ctx
+    }
+
+    /// `ctx()` with `vals`, one value of each kind a template renders.
+    fn pinned_ctx() -> TemplateCtx {
+        let mut ctx = ctx();
+        ctx.set(
+            "vals",
+            json!({
+                "ratio": 2.5,
+                "whole": 1.0,
+                "tiny": 1e-7,
+                "big": 1e21,
+                "neg": -0.5,
+                "text": "a\"b\\c",
+                "accent": "caf\u{e9}",
+                "flag": true,
+                "none": null,
+                "ids": ["a", "b"],
+                "obj": {"k": 1}
+            }),
+        );
+        ctx
+    }
+
+    /// The text and the typed value each kind of value renders as. A request
+    /// carries this text, so the engine under a template must not change it.
+    #[test]
+    fn each_value_kind_renders_as_pinned() {
+        let ctx = pinned_ctx();
+        let mut wrong = Vec::new();
+        for (text, want) in [
+            ("{{ vals.ratio }}", "2.5"),
+            ("{{ vals.whole }}", "1"),
+            ("{{ vals.tiny }}", "0.0000001"),
+            ("{{ vals.big }}", "1000000000000000000000"),
+            ("{{ vals.neg }}", "-0.5"),
+            ("{{ vals.ratio * 2.0 }}", "5"),
+            ("{{ double(vars.page_size) / 3.0 }}", "33.333333333333336"),
+            ("{{ string(vals.ratio) }}", "2.5"),
+            ("{{ string(vals.whole) }}", "1"),
+            ("{{ window.start }}", "2026-01-01T00:00:00Z"),
+            (
+                "from={{ window.start }}&to={{ window.end }}",
+                "from=2026-01-01T00:00:00Z&to=2026-01-02T00:00:00Z",
+            ),
+            ("{{ vars.org }}", "acme"),
+            ("{{ vars.org + '-' + page.token }}", "acme-abc"),
+            ("{{ vals.text }}", "a\"b\\c"),
+            ("{{ vals.accent }}", "caf\u{e9}"),
+            ("{{ string(vars.page_size) }}", "100"),
+            ("{{ vars.page_size / 3 }}", "33"),
+            ("{{ vals.flag }}", "true"),
+            ("{{ vals.none }}", ""),
+            ("{{ has(vars.nope) }}", "false"),
+            ("{{ vals.ids }}", r#"["a","b"]"#),
+            ("{{ vals.obj }}", r#"{"k":1}"#),
+        ] {
+            let got = Template::compile(text).and_then(|t| t.render(&ctx));
+            if got.as_deref().ok() != Some(want) {
+                wrong.push(format!("render {text}: got {got:?}, pinned {want:?}"));
+            }
+        }
+        for (text, want) in [
+            ("{{ vals.ratio }}", json!(2.5)),
+            ("{{ vals.whole }}", json!(1.0)),
+            ("{{ vals.flag }}", json!(true)),
+            ("{{ vals.none }}", Value::Null),
+            ("{{ vals.obj }}", json!({"k": 1})),
+        ] {
+            let got = Template::compile(text).and_then(|t| t.render_value(&ctx));
+            if got.as_ref().ok() != Some(&want) {
+                wrong.push(format!("render_value {text}: got {got:?}, pinned {want}"));
+            }
+        }
+        // A missing field or a float with no JSON form is an error naming the expression.
+        for text in [
+            "{{ vars.nope }}",
+            "{{ nope }}",
+            "{{ vals.none.k }}",
+            "{{ vals.ratio / 0.0 }}",
+            "{{ -vals.ratio / 0.0 }}",
+            "{{ 0.0 / 0.0 }}",
+        ] {
+            let source = text.trim_start_matches("{{ ").trim_end_matches(" }}");
+            match Template::compile(text).and_then(|t| t.render(&ctx)) {
+                Err(Error::Config(why)) if why.contains(source) => {}
+                other => wrong.push(format!("render {text}: got {other:?}, pinned an error")),
+            }
+            match Template::compile(text).and_then(|t| t.render_value(&ctx)) {
+                Err(Error::Config(why)) if why.contains(source) => {}
+                other => {
+                    wrong.push(format!(
+                        "render_value {text}: got {other:?}, pinned an error"
+                    ));
+                }
+            }
+        }
+        if Template::compile("{{ timestamp(window.start) }}").is_ok() {
+            wrong.push("timestamp() compiled under the default profile".to_owned());
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

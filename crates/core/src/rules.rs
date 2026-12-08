@@ -25,13 +25,13 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cel::Program;
+use scalo::expression::Expression;
 use scalo::grippo::json::{Edit, KeyIndex, Park, Spliced, Text};
 use scalo::rules::{
     CompileOptions, FieldSource, JsonPayload, MatchConfig, RuleConfig, RuleDiagnostic, RuleSet,
     RuleSetConfig, SetAction, TargetId,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::error::{Error, Result};
 
@@ -156,7 +156,7 @@ pub fn check_routes(routes: &[Route]) -> Vec<RuleDiagnostic> {
 /// The compiled rules of one source: keep-filter, routes.
 #[derive(Debug)]
 pub struct RowRules {
-    filter: Option<Program>,
+    filter: Option<Expression>,
     routes: Option<Routes>,
 }
 
@@ -181,9 +181,9 @@ impl RowRules {
     pub fn compile(filter: Option<&str>, routes: Vec<Route>) -> Result<Self> {
         let filter = match filter.map(str::trim).filter(|f| !f.is_empty()) {
             Some(expr) => {
-                let program = scalo::expression::compile(expr)
+                let expression = scalo::expression::compile(expr)
                     .map_err(|e| Error::Filter(format!("filter `{expr}` rejected: {e}")))?;
-                Some(program)
+                Some(expression)
             }
             None => None,
         };
@@ -225,13 +225,13 @@ impl RowRules {
     /// the object's bytes before the filter and the routes see it.
     ///
     /// SHORTCUT: one full `serde_json::Value` parse per row whenever a filter
-    /// is configured, lifted to referenced-field extraction
-    /// (`program.references().variables()` + a slice getter) when a filtered
-    /// unit sustains more than ~20k rows/s.
+    /// is configured, which scalo writes back to JSON for the filter to read,
+    /// lifted to filtering the row's own bytes when a filtered unit sustains
+    /// more than ~20k rows/s.
     #[must_use]
     pub fn apply(&self, payload: Bytes, add_fields: &[(String, Value)]) -> Verdict {
         let payload = splice_fields(payload, add_fields);
-        let Some(program) = &self.filter else {
+        let Some(filter) = &self.filter else {
             // A payload past scalo's depth bound is read by no route.
             let route = self.routes.as_ref().and_then(|routes| {
                 JsonPayload::new(&payload).and_then(|record| routes.pick(&record))
@@ -245,7 +245,9 @@ impl RowRules {
                 route: None,
             };
         };
-        if !keep(program, map) {
+        // A true boolean or a non-zero number keeps the row. Anything else, and
+        // every evaluation error, drops it.
+        if !filter.holds(map) {
             return Verdict::Drop;
         }
         let route = self
@@ -338,21 +340,6 @@ fn add_without_duplicates(payload: &[u8], fields: &[(String, Value)]) -> Option<
         Spliced::Unchanged(same) => Some(same),
     };
     Some(unchanged.map_or_else(|| Bytes::from(out), Bytes::copy_from_slice))
-}
-
-/// The filter decision over a parsed object: a boolean as itself, a number by
-/// non-zero, anything else and every evaluation error as a drop.
-fn keep(program: &Program, map: &Map<String, Value>) -> bool {
-    let Ok(context) = scalo::expression::build_context(map) else {
-        return false;
-    };
-    match program.execute(&context) {
-        Ok(cel::Value::Bool(b)) => b,
-        Ok(cel::Value::Int(n)) => n != 0,
-        Ok(cel::Value::UInt(n)) => n != 0,
-        Ok(cel::Value::Float(f)) => f != 0.0,
-        _ => false,
-    }
 }
 
 #[cfg(test)]
