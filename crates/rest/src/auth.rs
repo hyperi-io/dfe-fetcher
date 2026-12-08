@@ -1668,7 +1668,7 @@ impl SigV4 {
             .body()
             .and_then(reqwest::Body::as_bytes)
             .unwrap_or_default();
-        let hash = reqsign::hash::hex_sha256(body);
+        let hash = hex_digest(SignatureDigest::Sha256, body);
         request.headers_mut().insert(
             "x-amz-content-sha256",
             HeaderValue::from_str(&hash)
@@ -3555,7 +3555,12 @@ mod tests {
     /// same mode signs a region-locked unit for its own region.
     #[tokio::test]
     async fn sigv4_signs_the_built_request_for_the_scope_the_context_renders() {
-        use reqsign::hash::{hex_hmac_sha256, hex_sha256, hmac_sha256};
+        fn hex_sha256(content: &[u8]) -> String {
+            hex_digest(SignatureDigest::Sha256, content)
+        }
+        fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+            hmac_bytes(SignatureDigest::Sha256, key, message).unwrap()
+        }
 
         let mut sigv4_spec = spec(&[AuthKind::SigV4]);
         sigv4_spec.sigv4.service = "{{ vars.service }}".into();
@@ -3628,7 +3633,7 @@ mod tests {
         let k_signing = hmac_sha256(&k_service, b"aws4_request");
         assert_eq!(
             signature,
-            hex_hmac_sha256(&k_signing, string_to_sign.as_bytes()),
+            hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())),
             "the signature the spec's derivation yields"
         );
 
@@ -3764,10 +3769,12 @@ mod tests {
             resolved: OnceCell::new(),
             assume_role: Some(AssumeRole {
                 role_arn: role.role_arn.clone(),
-                context: reqsign::Context::new().with_http_send(sts.clone()),
+                context: reqsign::Context::new()
+                    .with_http_send(sts.clone())
+                    .with_crypto(reqsign::RustCryptoProvider::new()),
                 session: OnceCell::new(),
             }),
-            context: reqsign::Context::new(),
+            context: reqsign::Context::new().with_crypto(reqsign::RustCryptoProvider::new()),
         }));
         let mut ctx = TemplateCtx::new();
         ctx.set("vars", serde_json::json!({"service": "cloudtrail"}));

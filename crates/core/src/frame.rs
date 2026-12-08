@@ -27,8 +27,7 @@ use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
 use futures_core::stream::BoxStream;
 
-use scalo::grippo::io::{Scanner, Step};
-use scalo::grippo::parse::{StreamConfig, StreamSplit};
+use scalo::grippo::framing::{ScanStep, Scanner, StreamConfig, StreamSplit};
 
 use crate::batch::Lease;
 use crate::error::{Error, Result};
@@ -179,7 +178,7 @@ impl Split {
         let mut rest = chunk.slice(from..);
         loop {
             let step = self.scanner.next(&rest, false);
-            if step == Step::Need {
+            if step == ScanStep::Need {
                 self.held.extend_from_slice(&rest);
                 return Ok(());
             }
@@ -200,7 +199,7 @@ impl Split {
             self.held.extend_from_slice(&chunk[joined..joined + more]);
             joined += more;
             let step = self.scanner.next(&self.held, false);
-            if step == Step::Need {
+            if step == ScanStep::Need {
                 if joined == chunk.len() {
                     return Ok(None);
                 }
@@ -226,7 +225,7 @@ impl Split {
         let mut front = held.as_slice();
         loop {
             let step = self.scanner.next(front, true);
-            if step == Step::Need {
+            if step == ScanStep::Need {
                 return Ok(());
             }
             if let Some(record) = self.record(front, &step)? {
@@ -237,15 +236,19 @@ impl Split {
     }
 
     /// The element `step` read from `buf`, when it read one.
-    fn record<'b>(&self, buf: &'b [u8], step: &Step) -> Result<Option<&'b [u8]>> {
+    fn record<'b>(&self, buf: &'b [u8], step: &ScanStep) -> Result<Option<&'b [u8]>> {
         match step {
-            Step::Record { record, .. } => Ok(Some(&buf[record.clone()])),
-            Step::Skip { .. } | Step::Need => Ok(None),
-            Step::Oversize { .. } => Err(Error::OversizePage { max: self.max }),
-            Step::Malformed { offset, reason, .. } => Err(Error::Decode(format!(
+            ScanStep::Record { record, .. } => Ok(Some(&buf[record.clone()])),
+            // grippo reports an oversize element where it ends: fail on its first skipped bytes.
+            ScanStep::Skip { .. } if self.scanner.discarding() => {
+                Err(Error::OversizePage { max: self.max })
+            }
+            ScanStep::Skip { .. } | ScanStep::Need => Ok(None),
+            ScanStep::Oversize { .. } => Err(Error::OversizePage { max: self.max }),
+            ScanStep::Malformed { offset, reason, .. } => Err(Error::Decode(format!(
                 "json_array: byte {offset}: {reason}"
             ))),
-            Step::Cut { .. } => Err(Error::Decode(
+            ScanStep::Cut { .. } => Err(Error::Decode(
                 "json_array: the body ended before the closing `]`".into(),
             )),
             other => Err(Error::Decode(format!("framing: {other:?}"))),

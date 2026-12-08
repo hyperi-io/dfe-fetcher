@@ -167,6 +167,10 @@ pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// Returns [`Error::Source`] when `tls` can't be built.
 pub fn exchange_client(tls: &ClientTlsConfig) -> Result<Arc<ExchangeClient>> {
+    #[allow(
+        clippy::needless_update,
+        reason = "a field scalo adds takes its default here"
+    )]
     let config = HttpClientConfig {
         timeout_secs: EXCHANGE_TIMEOUT.as_secs(),
         connect_timeout_secs: CONNECT_TIMEOUT.as_secs(),
@@ -179,6 +183,7 @@ pub fn exchange_client(tls: &ClientTlsConfig) -> Result<Arc<ExchangeClient>> {
         retry_non_idempotent: false,
         user_agent: Some(concat!("dfe-fetcher/", env!("CARGO_PKG_VERSION")).to_owned()),
         tls: rest_client_tls(tls),
+        ..Default::default()
     };
     ExchangeClient::with_redirect_policy(config, reqwest::redirect::Policy::none())
         .map(Arc::new)
