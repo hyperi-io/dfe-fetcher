@@ -2000,8 +2000,8 @@ pub enum AuthMode {
     Signature(Signature),
     /// OAuth2 JWT-bearer grant.
     JwtBearer(JwtBearer),
-    /// The GCE metadata server's token.
-    GceMetadata(GceMetadata),
+    /// The GCE metadata server's token. Boxed for the reason `SigV4` is.
+    GceMetadata(Box<GceMetadata>),
     /// AWS SigV4 signing. Boxed because its two rendered scope templates and
     /// its assumed-role session make it half again the size of any other arm,
     /// and every instance's mode is held at the size of the largest.
@@ -2259,7 +2259,7 @@ impl AuthMode {
                 if let Some(issue) = metadata_url_issue(&url) {
                     return Err(Error::Config(format!("auth.gce_metadata.url: {issue}")));
                 }
-                AuthMode::GceMetadata(GceMetadata {
+                AuthMode::GceMetadata(Box::new(GceMetadata {
                     source: cached(
                         MetadataServer::new(&http, url)
                             .map_err(acquisition_error)?
@@ -2270,7 +2270,7 @@ impl AuthMode {
                                 &[],
                             )),
                     ),
-                })
+                }))
             }
             AuthKind::SigV4 => {
                 let keys = match (

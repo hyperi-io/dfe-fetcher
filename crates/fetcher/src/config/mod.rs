@@ -272,8 +272,11 @@ pub struct OdbcConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct RestClientConfig {
     /// scalo's client TLS section: the profile, the trust store and CA files,
-    /// and a client certificate. `server_name` is refused: the URL's host is
-    /// the name checked.
+    /// a client certificate and an exception. With only the stock OS roots
+    /// trusted (no CA file, no `SSL_CERT_FILE` or `SSL_CERT_DIR`) and no
+    /// exception named, the client takes `public-rest`
+    /// (`signatures: public_pki`, `groups: x25519`). `server_name` is refused:
+    /// the URL's host is the name checked.
     pub tls: scalo::tls::ClientTlsConfig,
 }
 

@@ -30,6 +30,12 @@ async fn the_kafka_output_trusts_a_named_ca_and_one_from_ssl_cert_file() {
     if !require_docker() {
         return;
     }
+    // scalo refuses a Kafka TLS client without the OpenSSL floor file the image names.
+    let floor = tempfile::TempDir::new().expect("tempdir");
+    // nextest runs one process per test, so the variable leaks nowhere.
+    unsafe {
+        std::env::set_var("OPENSSL_CONF", floor.path().join("openssl.cnf"));
+    }
     let broker = match TlsBroker::start(&common::SUITE, scalo::test_name!()).await {
         Ok(broker) => broker,
         Err(e) => {

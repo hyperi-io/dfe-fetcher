@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use scalo::backoff::{Backoff, hinted_delay, parse_retry_after};
 use scalo::http_client::{HttpClientConfig, RequestSigner};
-use scalo::tls::ClientTlsConfig;
+use scalo::tls::{ClientTlsConfig, TlsException, TrustChoice};
 
 use dfe_fetcher_core::error::{Error, Result};
 use dfe_fetcher_core::metric_names;
@@ -77,7 +77,8 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// timeout, an idle read timeout instead of a total one (a store dumped as
 /// one streamed body takes as long as it takes, gated by the driver), the
 /// fetcher's `User-Agent` (the workspace version is the app's), TLS on
-/// scalo's client config `tls` names, gzip and brotli decoded. A unit whose
+/// scalo's client config `tls` names (with the `public-rest` exception when
+/// it trusts only the stock OS CA roots), gzip and brotli decoded. A unit whose
 /// decoder reads the page whole may put a total bound on its own requests
 /// with `timeout_secs`.
 ///
@@ -115,8 +116,9 @@ pub fn http_client_with(
             "rest_client.tls.server_name is not taken: the URL's host is the name checked".into(),
         ));
     }
-    let mut tls = tls
+    let mut tls = rest_client_tls(tls)
         .client_tls()
+        .map(|tls| tls.with_connection("rest_client"))
         .and_then(|tls| scalo::tls::build_client_tls(&tls))
         .map(Arc::unwrap_or_clone)
         .map_err(|e| Error::Source(format!("rest_client.tls: {e}")))?;
@@ -176,11 +178,48 @@ pub fn exchange_client(tls: &ClientTlsConfig) -> Result<Arc<ExchangeClient>> {
         max_retry_interval_ms: 0,
         retry_non_idempotent: false,
         user_agent: Some(concat!("dfe-fetcher/", env!("CARGO_PKG_VERSION")).to_owned()),
-        tls: tls.clone(),
+        tls: rest_client_tls(tls),
     };
     ExchangeClient::with_redirect_policy(config, reqwest::redirect::Policy::none())
         .map(Arc::new)
         .map_err(|e| Error::Source(format!("failed to build the exchange HTTP client: {e}")))
+}
+
+/// The exception a REST client trusting only the stock OS CA roots takes on
+/// `cnsa2`, since every server it can verify then has a public CA chain.
+fn public_rest_exception() -> TlsException {
+    TlsException::new(
+        "public-rest",
+        "public REST APIs serve RSA or P-256 CA chains, some on X25519 or P-256 key exchange only",
+    )
+    .signatures(["public_pki"])
+    .groups(["x25519"])
+}
+
+/// `tls` with [`public_rest_exception`] added when it names no exception, its
+/// profile takes one, and it trusts the stock OS CA roots and no CA file.
+fn rest_client_tls(tls: &ClientTlsConfig) -> ClientTlsConfig {
+    with_public_rest(tls, os_roots_replaced())
+}
+
+/// Whether `SSL_CERT_FILE` or `SSL_CERT_DIR` replaces the OS roots, which is
+/// one way a private CA reaches them.
+fn os_roots_replaced() -> bool {
+    ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// [`rest_client_tls`] with the OS roots' state given.
+fn with_public_rest(tls: &ClientTlsConfig, os_roots_replaced: bool) -> ClientTlsConfig {
+    let mut tls = tls.clone();
+    let public_roots_only = matches!(tls.trust, TrustChoice::Native | TrustChoice::Platform)
+        && tls.ca_paths.is_empty()
+        && !os_roots_replaced;
+    if public_roots_only && tls.exception.is_none() && tls.profile.takes_exceptions() {
+        tls.exception = Some(public_rest_exception());
+    }
+    tls
 }
 
 /// Follow a redirect only when it stays on the origin the request went to.
@@ -476,55 +515,85 @@ mod tests {
         assert!(exchange_client(&ClientTlsConfig::default()).is_ok());
     }
 
-    /// A P-384 CA in a PEM file, and a P-384 leaf for 127.0.0.1 it signed.
-    struct P384Chain {
+    /// A CA in a PEM file, and a leaf for 127.0.0.1 it signed, both on `alg`.
+    struct TestChain {
         ca_file: tempfile::NamedTempFile,
         leaf: rustls::pki_types::CertificateDer<'static>,
         key: rustls::pki_types::PrivateKeyDer<'static>,
     }
 
-    fn p384_chain() -> P384Chain {
-        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    fn test_chain(alg: &'static rcgen::SignatureAlgorithm) -> TestChain {
+        let ca_key = rcgen::KeyPair::generate_for(alg).unwrap();
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca = ca_params.self_signed(&ca_key).unwrap();
         let issuer = rcgen::Issuer::new(ca_params, ca_key);
-        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let leaf_key = rcgen::KeyPair::generate_for(alg).unwrap();
         let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
             .unwrap()
             .signed_by(&leaf_key, &issuer)
             .unwrap();
         let mut ca_file = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut ca_file, ca.pem().as_bytes()).unwrap();
-        P384Chain {
+        TestChain {
             ca_file,
             leaf: leaf.der().clone(),
             key: rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
         }
     }
 
-    /// An HTTPS server on scalo's `profile` that answers one request with 200,
-    /// returning the group it agreed, or `None` when the handshake failed.
-    fn profile_tls_server(
-        profile: scalo::tls::CryptoProfile,
-        chain: &P384Chain,
+    /// The servers the REST client is tried against.
+    #[derive(Debug, Clone, Copy)]
+    enum Server {
+        /// scalo's `cnsa2`, on a P-384 chain.
+        Cnsa2,
+        /// TLS 1.3 on X25519 and P-256 only, on a P-256 chain: a public API
+        /// `cnsa2` shares neither a group nor a signature with.
+        X25519OnP256,
+    }
+
+    impl Server {
+        /// The server's config, and the CA file a client trusts it by.
+        fn config(self) -> (rustls::ServerConfig, TestChain) {
+            let (provider, versions, chain) = match self {
+                Self::Cnsa2 => {
+                    let settings = scalo::tls::ProfileSettings::new(
+                        scalo::tls::CryptoProfile::Cnsa2,
+                        scalo::tls::KeyShare::default(),
+                    );
+                    let versions = settings.versions();
+                    let chain = test_chain(&rcgen::PKCS_ECDSA_P384_SHA384);
+                    (settings.provider(), versions, chain)
+                }
+                Self::X25519OnP256 => {
+                    use rustls::crypto::aws_lc_rs::kx_group;
+                    let provider = rustls::crypto::CryptoProvider {
+                        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1],
+                        ..rustls::crypto::aws_lc_rs::default_provider()
+                    };
+                    let chain = test_chain(&rcgen::PKCS_ECDSA_P256_SHA256);
+                    (Arc::new(provider), vec![&rustls::version::TLS13], chain)
+                }
+            };
+            let config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&versions)
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![chain.leaf.clone()], chain.key.clone_key())
+                .unwrap();
+            (config, chain)
+        }
+    }
+
+    /// An HTTPS server on `tls` that answers one request with 200, returning
+    /// the group it agreed, or `None` when the handshake failed.
+    fn tls_server(
+        tls: rustls::ServerConfig,
     ) -> (
         std::net::SocketAddr,
         std::thread::JoinHandle<Option<rustls::NamedGroup>>,
     ) {
-        let settings = scalo::tls::ProfileSettings::new(
-            profile,
-            &scalo::tls::TlsProfiles::default(),
-            scalo::tls::KeyShare::default(),
-        );
-        let tls = Arc::new(
-            rustls::ServerConfig::builder_with_provider(settings.provider())
-                .with_protocol_versions(settings.versions())
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![chain.leaf.clone()], chain.key.clone_key())
-                .unwrap(),
-        );
+        let tls = Arc::new(tls);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -557,21 +626,31 @@ mod tests {
         (addr, server)
     }
 
-    /// The client takes its profile from `rest_client.tls`: the group it agrees
-    /// follows the client's profile.
+    /// The client runs `rest_client.tls`: `cnsa2` agrees ML-KEM-1024 with a
+    /// `cnsa2` server, and reaches a server on X25519 and a P-256 chain only
+    /// through the `public-rest` exception.
     #[tokio::test]
-    async fn the_client_handshakes_on_its_configured_profile() {
+    async fn the_client_handshakes_on_cnsa2_and_its_exception() {
         let cases = [
-            ("standard", "standard", rustls::NamedGroup::X25519MLKEM768),
-            ("cnsa2", "standard", rustls::NamedGroup::MLKEM1024),
-            ("cnsa2", "cnsa2", rustls::NamedGroup::MLKEM1024),
+            (Server::Cnsa2, None, Some(rustls::NamedGroup::MLKEM1024)),
+            (
+                Server::Cnsa2,
+                Some(public_rest_exception()),
+                Some(rustls::NamedGroup::MLKEM1024),
+            ),
+            (Server::X25519OnP256, None, None),
+            (
+                Server::X25519OnP256,
+                Some(public_rest_exception()),
+                Some(rustls::NamedGroup::X25519),
+            ),
         ];
-        for (client_profile, server_profile, agreed) in cases {
-            let chain = p384_chain();
-            let (addr, server) = profile_tls_server(server_profile.parse().unwrap(), &chain);
+        for (server_kind, exception, agreed) in cases {
+            let (config, chain) = server_kind.config();
+            let (addr, server) = tls_server(config);
             let tls = ClientTlsConfig {
-                profile: client_profile.parse().unwrap(),
-                trust: scalo::tls::TrustChoice::Bundle,
+                exception: exception.clone(),
+                trust: TrustChoice::Bundle,
                 ca_paths: vec![chain.ca_file.path().to_path_buf()],
                 ..ClientTlsConfig::default()
             };
@@ -587,19 +666,89 @@ mod tests {
                 .await
                 .unwrap();
 
+            let named = exception.as_ref().map(TlsException::name);
+            assert_eq!(server_saw, agreed, "{server_kind:?}, exception {named:?}");
+            assert_eq!(sent.is_ok(), agreed.is_some(), "{server_kind:?}: {sent:?}");
+        }
+    }
+
+    /// The `public-rest` exception reaches a client that trusts the stock OS
+    /// CA roots alone, and never one with a CA file, replaced OS roots, its
+    /// own exception or `cnsa2-strict`.
+    #[test]
+    fn the_public_rest_exception_reaches_only_a_client_on_the_public_roots() {
+        let ca = || vec![std::path::PathBuf::from("/etc/tls/ca.pem")];
+        let operator = TlsException::new("operator-ca", "the operator's API signs with RSA")
+            .signatures(["public_pki"]);
+        let cases = [
+            (
+                "native",
+                ClientTlsConfig::default(),
+                false,
+                Some("public-rest"),
+            ),
+            (
+                "platform",
+                ClientTlsConfig {
+                    trust: TrustChoice::Platform,
+                    ..ClientTlsConfig::default()
+                },
+                false,
+                Some("public-rest"),
+            ),
+            ("replaced OS roots", ClientTlsConfig::default(), true, None),
+            (
+                "bundle",
+                ClientTlsConfig {
+                    trust: TrustChoice::Bundle,
+                    ca_paths: ca(),
+                    ..ClientTlsConfig::default()
+                },
+                false,
+                None,
+            ),
+            (
+                "native with a CA file",
+                ClientTlsConfig {
+                    ca_paths: ca(),
+                    ..ClientTlsConfig::default()
+                },
+                false,
+                None,
+            ),
+            (
+                "its own exception",
+                ClientTlsConfig {
+                    exception: Some(operator),
+                    ..ClientTlsConfig::default()
+                },
+                false,
+                Some("operator-ca"),
+            ),
+            (
+                "cnsa2-strict",
+                ClientTlsConfig {
+                    profile: "cnsa2-strict".parse().unwrap(),
+                    ..ClientTlsConfig::default()
+                },
+                false,
+                None,
+            ),
+        ];
+        for (case, tls, replaced, want) in cases {
+            let tls = with_public_rest(&tls, replaced);
             assert_eq!(
-                server_saw,
-                Some(agreed),
-                "{client_profile} -> {server_profile}"
+                tls.exception.as_ref().map(TlsException::name),
+                want,
+                "{case}"
             );
-            assert!(sent.is_ok(), "{sent:?}");
         }
     }
 
     #[test]
     fn a_ca_file_that_cannot_be_read_fails_the_build() {
         let tls = ClientTlsConfig {
-            trust: scalo::tls::TrustChoice::Bundle,
+            trust: TrustChoice::Bundle,
             ca_paths: vec!["/nonexistent/ca.pem".into()],
             ..ClientTlsConfig::default()
         };

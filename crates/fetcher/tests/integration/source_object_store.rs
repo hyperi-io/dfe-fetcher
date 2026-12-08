@@ -104,7 +104,9 @@ async fn run_checkpointed(
     config: Config,
     store: Arc<dyn dfe_fetcher_core::CursorStore>,
 ) -> (Result<(), String>, Vec<Landed>) {
-    let built = crate::builtin_run::built_instance(&config, "object_store").expect("maps");
+    // Boxed so this future stays under clippy's large_futures limit.
+    let built =
+        Box::new(crate::builtin_run::built_instance(&config, "object_store").expect("maps"));
     Box::pin(crate::builtin_run::run_checkpointed(
         config, &built, None, store,
     ))

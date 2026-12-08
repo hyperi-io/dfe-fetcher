@@ -209,6 +209,16 @@ impl ServiceApp for App {
         // deployment's explicit enabled: false always wins.
         scalo::version_check::VersionCheckConfig {
             api_url: "https://releases.hyperi.io/api/v1/check".into(),
+            tls: scalo::tls::ClientTlsConfig {
+                exception: Some(
+                    scalo::tls::TlsException::new(
+                        "releases",
+                        "the releases endpoint serves a public CA chain on ECDSA P-256",
+                    )
+                    .signatures(["public_pki"]),
+                ),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -973,6 +983,14 @@ mod tests {
         let resolved = resolved_version_check("{}\n", None);
         assert!(resolved.enabled, "phone-home is on unless opted out");
         assert_eq!(resolved.api_url, "https://releases.hyperi.io/api/v1/check");
+        let exception = resolved
+            .tls
+            .exception
+            .expect("the releases endpoint's public CA chain needs an exception on cnsa2");
+        assert_eq!(
+            exception.names(scalo::tls::ExceptionAxis::Signatures),
+            ["public_pki"]
+        );
     }
 
     /// A bus output with a broker, so the active half of the first test has a
