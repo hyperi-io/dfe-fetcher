@@ -36,5 +36,5 @@ pub mod request;
 pub mod shape;
 
 pub use profile::{RestInstance, RestProfile};
-pub use request::{ExchangeClient, HttpClient, exchange_client, http_client};
+pub use request::{ExchangeClient, ExchangeClients, HttpClient, exchange_clients, http_client};
 pub use shape::RestShape;

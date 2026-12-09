@@ -1384,7 +1384,7 @@ fn pubsub_shape(cfg: &GcpPubsubSourceConfig) -> dfe_fetcher_rest::shape::queue::
         &built.connection_id,
         dfe_fetcher_rest::http_client(&scalo::tls::ClientTlsConfig::default())
             .expect("http client"),
-        &dfe_fetcher_rest::exchange_client(&scalo::tls::ClientTlsConfig::default())
+        &dfe_fetcher_rest::exchange_clients(&scalo::tls::ClientTlsConfig::default())
             .expect("exchange client"),
     )
     .and_then(dfe_fetcher_rest::shape::queue::QueueShape::new)

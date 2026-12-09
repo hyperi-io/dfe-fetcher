@@ -78,7 +78,7 @@ use crate::profile::{
     SignatureEncoding, SignatureKeying, SignatureSpec, SignatureTarget, ValuePart,
     credential_value_parts,
 };
-use crate::request::ExchangeClient;
+use crate::request::{ExchangeClient, ExchangeClients};
 
 /// The form field of the JWT-bearer grant (RFC 7523).
 const JWT_BEARER_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
@@ -404,8 +404,7 @@ fn token_reading(fallback_secs: u64, early_refresh_secs: u64, expose: &[String])
 /// this budget before the first byte goes out. One 30-second request's worth is
 /// ample for a key read and an RS256 signature, so the mint is not given an
 /// allowance of its own.
-fn exchange_deadline(http: &ExchangeClient) -> Duration {
-    let config = http.config();
+fn exchange_deadline(config: &scalo::http_client::HttpClientConfig) -> Duration {
     Duration::from_secs(config.timeout_secs)
         .saturating_mul(config.max_retries.saturating_add(1))
         .saturating_add(
@@ -456,7 +455,7 @@ pub struct OAuth2Client {
     scope: Option<String>,
     reading: TokenReading,
     exposes: bool,
-    http: Arc<ExchangeClient>,
+    http: Arc<ExchangeClients>,
     source: OAuth2Source,
 }
 
@@ -522,8 +521,9 @@ impl OAuth2Client {
     /// The exchange, once the client secret has resolved.
     async fn exchange(&self, client_secret: &Secret) -> Acquired<Box<Cached<ClientCredentials>>> {
         let secret = SensitiveString::from(client_secret.value().await.map_err(unavailable)?);
+        let client = self.http.for_url(&self.token_url).map_err(unavailable)?;
         let mut exchange =
-            ClientCredentials::new(&self.http, self.token_url.as_str(), &self.client_id, secret)?
+            ClientCredentials::new(&client, self.token_url.as_str(), &self.client_id, secret)?
                 .with_reading(self.reading.clone());
         if let Some(scope) = &self.scope {
             exchange = exchange.with_scope(scope.as_str());
@@ -650,7 +650,7 @@ struct AssertionExchange {
     assertion: Arc<ClientAssertion>,
     scope: Option<String>,
     reading: TokenReading,
-    http: Arc<ExchangeClient>,
+    http: Arc<ExchangeClients>,
 }
 
 /// Hand-written because the exchange client has no `Debug`.
@@ -666,7 +666,11 @@ impl fmt::Debug for AssertionExchange {
 impl Exchange for AssertionExchange {
     async fn acquire(&self) -> Acquired<Credential> {
         let assertion = self.assertion.mint().await.map_err(unavailable)?;
-        let mut post = TokenPost::new(&self.http, self.assertion.token_url.as_str())?
+        let client = self
+            .http
+            .for_url(&self.assertion.token_url)
+            .map_err(unavailable)?;
+        let mut post = TokenPost::new(&client, self.assertion.token_url.as_str())?
             .with_form_field("grant_type", CLIENT_CREDENTIALS_GRANT)
             .with_form_field("client_assertion_type", CLIENT_ASSERTION_TYPE)
             .with_form_field("client_assertion", assertion);
@@ -677,7 +681,7 @@ impl Exchange for AssertionExchange {
     }
 
     fn timeout(&self) -> Duration {
-        exchange_deadline(&self.http)
+        exchange_deadline(&self.http.config())
     }
 }
 
@@ -713,7 +717,7 @@ struct JwtAssertion {
     ttl: Duration,
     source: JwtKeySource,
     key: OnceCell<JwtKey>,
-    http: Arc<ExchangeClient>,
+    http: Arc<ExchangeClients>,
     ctx: TemplateCtx,
 }
 
@@ -820,7 +824,8 @@ struct JwtExchange {
 impl Exchange for JwtExchange {
     async fn acquire(&self) -> Acquired<Credential> {
         let (url, assertion) = self.assertion.mint().await.map_err(unavailable)?;
-        TokenPost::new(&self.assertion.http, url)?
+        let client = self.assertion.http.for_url(&url).map_err(unavailable)?;
+        TokenPost::new(&client, url)?
             .with_form_field("grant_type", JWT_BEARER_GRANT)
             .with_form_field("assertion", assertion)
             .with_reading(self.reading.clone())
@@ -829,7 +834,7 @@ impl Exchange for JwtExchange {
     }
 
     fn timeout(&self) -> Duration {
-        exchange_deadline(&self.assertion.http)
+        exchange_deadline(&self.assertion.http.config())
     }
 }
 
@@ -1156,7 +1161,7 @@ impl Exchange for SessionExchange {
     }
 
     fn timeout(&self) -> Duration {
-        exchange_deadline(&self.http)
+        exchange_deadline(self.http.config())
     }
 }
 
@@ -1911,7 +1916,7 @@ fn build_credentials<R: ResolveSecret>(
 fn build_session_login(
     spec: &AuthSpec,
     identity: &InstanceAuth,
-    http: &ExchangeClient,
+    http: &ExchangeClients,
     ctx: &TemplateCtx,
 ) -> Result<SessionLogin> {
     let login = &spec.session_login;
@@ -1925,6 +1930,7 @@ fn build_session_login(
     if let Some(issue) = credential_url_issue(&url) {
         return Err(Error::Config(format!("auth.session_login.url: {issue}")));
     }
+    let client = http.for_url(&url)?;
     let username = identity
         .username
         .clone()
@@ -1974,7 +1980,7 @@ fn build_session_login(
             lifetime: Duration::from_secs(login.ttl_secs),
             reading: token_reading(login.ttl_secs, login.early_refresh_secs, &[]),
             http: ExchangeClient::with_redirect_policy(
-                http.config().clone(),
+                client.config().clone(),
                 reqwest::redirect::Policy::none(),
             )
             .map_err(|e| Error::Source(format!("session login client: {e}")))?,
@@ -2028,7 +2034,7 @@ impl AuthMode {
     pub fn build(
         spec: &AuthSpec,
         identity: &InstanceAuth,
-        http: Arc<ExchangeClient>,
+        http: Arc<ExchangeClients>,
         ctx: &TemplateCtx,
     ) -> Result<Self> {
         Self::build_scoped(spec, identity, http, ctx, None)
@@ -2045,7 +2051,7 @@ impl AuthMode {
     pub fn build_scoped(
         spec: &AuthSpec,
         identity: &InstanceAuth,
-        http: Arc<ExchangeClient>,
+        http: Arc<ExchangeClients>,
         ctx: &TemplateCtx,
         scope: Option<&str>,
     ) -> Result<Self> {
@@ -2259,9 +2265,10 @@ impl AuthMode {
                 if let Some(issue) = metadata_url_issue(&url) {
                     return Err(Error::Config(format!("auth.gce_metadata.url: {issue}")));
                 }
+                let client = http.for_url(&url)?;
                 AuthMode::GceMetadata(Box::new(GceMetadata {
                     source: cached(
-                        MetadataServer::new(&http, url)
+                        MetadataServer::new(&client, url)
                             .map_err(acquisition_error)?
                             .with_header(METADATA_FLAVOR, "Google")
                             .with_reading(token_reading(
@@ -2598,8 +2605,8 @@ mod tests {
     /// leaks one is visible whichever mode leaked it.
     const NEVER_PRINTED: &str = "s3cr3t-do-not-print";
 
-    fn exchange() -> Arc<ExchangeClient> {
-        crate::request::exchange_client(&scalo::tls::ClientTlsConfig::default()).unwrap()
+    fn exchange() -> Arc<ExchangeClients> {
+        crate::request::exchange_clients(&scalo::tls::ClientTlsConfig::default()).unwrap()
     }
 
     /// The mode over an instance context with nothing in it, which is what a
@@ -3971,7 +3978,7 @@ mod tests {
         let http = exchange();
         assert_eq!(http.config().max_retries, 0);
         assert_eq!(
-            exchange_deadline(&http),
+            exchange_deadline(&http.config()),
             Duration::from_secs(http.config().timeout_secs)
         );
 
@@ -3983,7 +3990,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            exchange_deadline(&retrying),
+            exchange_deadline(retrying.config()),
             Duration::from_secs(5 * 3) + Duration::from_secs(2),
             "three attempts and the two intervals between them"
         );
@@ -3997,7 +4004,7 @@ mod tests {
             ..scalo::http_client::HttpClientConfig::default()
         })
         .unwrap();
-        assert_eq!(exchange_deadline(&absurd), Duration::MAX);
+        assert_eq!(exchange_deadline(absurd.config()), Duration::MAX);
     }
 
     /// A metadata read is exempt from the https rule, so the host is what keeps

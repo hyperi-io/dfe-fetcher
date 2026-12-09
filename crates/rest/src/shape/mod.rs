@@ -52,7 +52,7 @@ use crate::profile::bound::{
 };
 use crate::profile::template::TemplateCtx;
 use crate::profile::{AuthKind, Method, RestInstance, RestProfile};
-use crate::request::{ExchangeClient, RequestExecutor, Sending};
+use crate::request::{ExchangeClients, RequestExecutor, Sending};
 use window::Step;
 
 /// The REST shape of one instance.
@@ -96,7 +96,7 @@ impl RestShape {
         instance: &RestInstance,
         connection_id: &str,
         client: reqwest::Client,
-        exchange: &Arc<ExchangeClient>,
+        exchange: &Arc<ExchangeClients>,
     ) -> Result<Self> {
         let bound = bind(profile, instance, connection_id)?;
         // A signing scheme that is a crypto exemption says so per connection,

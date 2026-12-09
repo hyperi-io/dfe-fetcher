@@ -169,7 +169,7 @@ fn driver_with(
         &built.instance,
         &built.connection_id,
         reqwest::Client::new(),
-        &dfe_fetcher_rest::exchange_client(&scalo::tls::ClientTlsConfig::default())
+        &dfe_fetcher_rest::exchange_clients(&scalo::tls::ClientTlsConfig::default())
             .map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
