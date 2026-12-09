@@ -145,7 +145,7 @@ fn shape(profile: &RestProfile, inst: &RestInstance, connection_id: &str) -> Res
         connection_id,
         dfe_fetcher_rest::http_client(&scalo::tls::ClientTlsConfig::default())
             .expect("http client"),
-        &dfe_fetcher_rest::exchange_client(&scalo::tls::ClientTlsConfig::default())
+        &dfe_fetcher_rest::exchange_clients(&scalo::tls::ClientTlsConfig::default())
             .expect("exchange client"),
     )
     .unwrap_or_else(|e| panic!("bind {connection_id}: {e}"))

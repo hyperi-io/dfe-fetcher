@@ -6592,9 +6592,9 @@ dependencies = [
 
 [[package]]
 name = "scalo"
-version = "2.14.74"
+version = "2.14.75"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40d9d9be41aa0b5085400e405d4c783a46cfa5252c17a2e6a1057a3487f0b780"
+checksum = "86f1dc61bc8189dad93f0f65e79e35c36c75cc39a41838d5becfba4dea3cca28"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -6675,7 +6675,7 @@ dependencies = [
  "uuid",
  "vaultrs",
  "windows",
- "windows-registry 0.100.0",
+ "windows-registry 0.101.0",
  "zeroize",
  "zstd",
 ]
@@ -8849,13 +8849,13 @@ dependencies = [
 
 [[package]]
 name = "windows-registry"
-version = "0.100.0"
+version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a14b75dbbc0f2bb1ebbf6dcb6dc0035ae17f10ec280045d10fa27ad8874903b2"
+checksum = "12fbe4d85e19fcacc2735a3585205c4fb144b6a434db14d4c17919f2caca2ae7"
 dependencies = [
- "windows-link 0.100.0",
- "windows-result 0.100.0",
- "windows-strings 0.100.0",
+ "windows-link 0.101.0",
+ "windows-result 0.101.0",
+ "windows-strings 0.101.0",
 ]
 
 [[package]]
@@ -8877,6 +8877,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-result"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a02baed928b12dbc90e3a37d1504af179d275e13427510f6bcded0607c9251a7"
+dependencies = [
+ "windows-link 0.101.0",
+]
+
+[[package]]
 name = "windows-strings"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8892,6 +8901,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a70b590c684f1d2854f74999896f7c0558f1bdde62f599088599e20ea1d2f60"
 dependencies = [
  "windows-link 0.100.0",
+]
+
+[[package]]
+name = "windows-strings"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3301e29c2a308301e0e84fe4242684b1310864f3e15aba65b4ae41f1a44f7f95"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]

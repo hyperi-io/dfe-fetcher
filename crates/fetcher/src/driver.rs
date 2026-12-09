@@ -54,7 +54,7 @@ use dfe_fetcher_core::{
 };
 use dfe_fetcher_db::DbShape;
 use dfe_fetcher_file::FileShape;
-use dfe_fetcher_rest::{ExchangeClient, HttpClient, RestShape};
+use dfe_fetcher_rest::{ExchangeClients, HttpClient, RestShape};
 
 use crate::config::{Config, SharedConfig};
 use crate::emit::{EmitReport, Emitter};
@@ -119,7 +119,7 @@ impl Shape {
         instance: &dfe_fetcher_rest::profile::RestInstance,
         connection_id: &str,
         client: HttpClient,
-        exchange: &Arc<ExchangeClient>,
+        exchange: &Arc<ExchangeClients>,
     ) -> dfe_fetcher_core::Result<Self> {
         let rest = RestShape::from_instance(profile, instance, connection_id, client, exchange)?;
         if profile.is_queue() {

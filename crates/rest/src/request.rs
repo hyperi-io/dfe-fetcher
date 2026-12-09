@@ -140,50 +140,117 @@ pub fn http_client_with(
 /// total bound rather than an idle read one.
 pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Build the settings every credential exchange posts under.
+/// The most origins [`ExchangeClients`] holds at once. A config names a handful,
+/// so reaching it means reloads have left stale origins behind, and they are dropped.
+const MAX_EXCHANGE_ORIGINS: usize = 128;
+
+/// The credential-exchange clients, one per token endpoint origin.
 ///
-/// The config is spelled out here rather than read from the cascade: the
-/// cascade's `http_client` section is scalo's own key and the fetcher declares
-/// no such block, so reading it would take its timeouts from a section no
-/// operator is told about.
+/// A client with a TLS exception reaches only the `origins` it is built with,
+/// and a token endpoint is rendered from secrets and per-endpoint vars at bind
+/// or mint time, so the set is not known when the process starts. A client is
+/// built on first use of an origin and reused after it.
 ///
-/// Every exchange builds its own client from this config, and scalo refuses
-/// redirects on the one it builds, because reqwest carries the body across a
-/// cross-origin hop and a token exchange's body is the client secret. The policy
-/// set here covers only the client this function returns, which sends nothing.
+/// Every client takes the settings [`ExchangeClients::config`] returns, spelled
+/// out here rather than read from the cascade: the cascade's `http_client`
+/// section is scalo's own key and the fetcher declares no such block, so reading
+/// it would take its timeouts from a section no operator is told about.
 ///
-/// It grants no retries. A credential exchange runs on scalo's own request
-/// loop, which takes its schedule from here, and the scheduler already retries
-/// a failed tick over the same window. A second schedule would only lengthen
-/// how long one mint can hold a mode's renewal gate, and post to a token
-/// endpoint more often. What a failed credential means is still the
-/// executor's call.
-///
-/// The zero is also what keeps a client assertion from being replayed, which is
-/// not visible from either end and is why raising it is not a free change: see
-/// the note on `max_retries` below.
+/// Redirects are refused, because reqwest carries the body across a cross-origin
+/// hop and a token exchange's body is the client secret. No retries are granted:
+/// the scheduler already retries a failed tick over the same window, and scalo
+/// posts a token request with an assertion minted once before its loop, which
+/// Okta refuses a second time (`jti`). Raising `max_retries` needs a mint per
+/// attempt first.
+pub struct ExchangeClients {
+    tls: ClientTlsConfig,
+    clients: std::sync::Mutex<std::collections::HashMap<String, Arc<ExchangeClient>>>,
+}
+
+impl ExchangeClients {
+    /// The settings every exchange client is built from, without `origins`.
+    fn base_config(tls: &ClientTlsConfig) -> HttpClientConfig {
+        #[allow(
+            clippy::needless_update,
+            reason = "a field scalo adds takes its default here"
+        )]
+        HttpClientConfig {
+            timeout_secs: EXCHANGE_TIMEOUT.as_secs(),
+            connect_timeout_secs: CONNECT_TIMEOUT.as_secs(),
+            max_retries: 0,
+            min_retry_interval_ms: 0,
+            max_retry_interval_ms: 0,
+            retry_non_idempotent: false,
+            user_agent: Some(concat!("dfe-fetcher/", env!("CARGO_PKG_VERSION")).to_owned()),
+            tls: rest_client_tls(tls),
+            ..Default::default()
+        }
+    }
+
+    /// The settings an exchange's acquisition deadline is computed from.
+    #[must_use]
+    pub fn config(&self) -> HttpClientConfig {
+        Self::base_config(&self.tls)
+    }
+
+    /// The client whose only origin is `url`'s, built on first use.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] when `url` is not an http or https URL, and
+    /// [`Error::Source`] when the client can't be built.
+    pub fn for_url(&self, url: &str) -> Result<Arc<ExchangeClient>> {
+        let origin = origin_of(url)?;
+        let mut clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(client) = clients.get(&origin) {
+            return Ok(Arc::clone(client));
+        }
+        let client = build_exchange_client(&self.tls, &origin)?;
+        if clients.len() >= MAX_EXCHANGE_ORIGINS {
+            clients.clear();
+        }
+        clients.insert(origin, Arc::clone(&client));
+        Ok(client)
+    }
+}
+
+impl std::fmt::Debug for ExchangeClients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExchangeClients").finish_non_exhaustive()
+    }
+}
+
+/// Build the exchange clients for `tls`.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Source`] when `tls` can't be built.
-pub fn exchange_client(tls: &ClientTlsConfig) -> Result<Arc<ExchangeClient>> {
-    #[allow(
-        clippy::needless_update,
-        reason = "a field scalo adds takes its default here"
-    )]
+pub fn exchange_clients(tls: &ClientTlsConfig) -> Result<Arc<ExchangeClients>> {
+    // A client for a token endpoint can't be built before the endpoint is
+    // known, so a TLS config that can't be built is caught on a stand-in origin.
+    build_exchange_client(tls, "https://localhost")?;
+    Ok(Arc::new(ExchangeClients {
+        tls: tls.clone(),
+        clients: std::sync::Mutex::default(),
+    }))
+}
+
+/// The scheme, host and port of `url`, written as scalo's `origins` take them.
+fn origin_of(url: &str) -> Result<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .filter(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some())
+        .map(|parsed| parsed.origin().ascii_serialization())
+        .ok_or_else(|| Error::Config("a token endpoint must be an http or https URL".into()))
+}
+
+fn build_exchange_client(tls: &ClientTlsConfig, origin: &str) -> Result<Arc<ExchangeClient>> {
     let config = HttpClientConfig {
-        timeout_secs: EXCHANGE_TIMEOUT.as_secs(),
-        connect_timeout_secs: CONNECT_TIMEOUT.as_secs(),
-        // Raising this fails the client assertion: scalo retries a token POST
-        // with the assertion minted once before its loop, and Okta refuses a
-        // `jti` it has seen. Retries here need a mint per attempt first.
-        max_retries: 0,
-        min_retry_interval_ms: 0,
-        max_retry_interval_ms: 0,
-        retry_non_idempotent: false,
-        user_agent: Some(concat!("dfe-fetcher/", env!("CARGO_PKG_VERSION")).to_owned()),
-        tls: rest_client_tls(tls),
-        ..Default::default()
+        origins: vec![origin.to_owned()],
+        ..ExchangeClients::base_config(tls)
     };
     ExchangeClient::with_redirect_policy(config, reqwest::redirect::Policy::none())
         .map(Arc::new)
@@ -517,7 +584,7 @@ mod tests {
     #[test]
     fn the_shared_client_builds_on_this_platform() {
         assert!(http_client(&ClientTlsConfig::default()).is_ok());
-        assert!(exchange_client(&ClientTlsConfig::default()).is_ok());
+        assert!(exchange_clients(&ClientTlsConfig::default()).is_ok());
     }
 
     /// A CA in a PEM file, and a leaf for 127.0.0.1 it signed, both on `alg`.
@@ -772,7 +839,8 @@ mod tests {
     /// token endpoint sees.
     #[test]
     fn the_exchange_client_carries_the_fetchers_identity_and_no_redirects() {
-        let client = exchange_client(&ClientTlsConfig::default()).unwrap();
+        let clients = exchange_clients(&ClientTlsConfig::default()).unwrap();
+        let client = clients.for_url("https://idp.example/oauth/token").unwrap();
         let config = client.config();
         assert_eq!(config.connect_timeout_secs, CONNECT_TIMEOUT.as_secs());
         assert_eq!(config.timeout_secs, EXCHANGE_TIMEOUT.as_secs());
@@ -781,6 +849,70 @@ mod tests {
             config.user_agent.as_deref(),
             Some(concat!("dfe-fetcher/", env!("CARGO_PKG_VERSION")))
         );
+        assert_eq!(clients.config().max_retries, 0);
+    }
+
+    /// A TLS config that takes an exception whatever the host's OS roots are.
+    fn excepted() -> ClientTlsConfig {
+        ClientTlsConfig {
+            exception: Some(public_rest_exception()),
+            ..ClientTlsConfig::default()
+        }
+    }
+
+    /// Every client carries the exception and names its endpoint's origin, so
+    /// scalo's rule that an exception needs origins holds for each build.
+    #[test]
+    fn each_exchange_client_reaches_only_its_token_endpoints_origin() {
+        let clients = exchange_clients(&excepted()).unwrap();
+        assert!(clients.config().tls.exception.is_some());
+        assert_eq!(clients.config().origins.len(), 0);
+
+        let okta = clients
+            .for_url("https://acme.okta.com/oauth2/v1/token?x=1")
+            .unwrap();
+        assert_eq!(okta.config().origins, ["https://acme.okta.com"]);
+        assert!(okta.config().tls.exception.is_some());
+        let local = clients.for_url("http://127.0.0.1:8080/token").unwrap();
+        assert_eq!(local.config().origins, ["http://127.0.0.1:8080"]);
+
+        let again = clients
+            .for_url("https://acme.okta.com/another/path")
+            .unwrap();
+        assert!(Arc::ptr_eq(&okta, &again), "one client per origin");
+        assert!(!Arc::ptr_eq(&okta, &local));
+    }
+
+    /// The base settings alone are what scalo refuses, so no path builds them
+    /// without an origin.
+    #[test]
+    fn an_exception_without_origins_is_never_built() {
+        let base = ExchangeClients::base_config(&excepted());
+        assert!(base.tls.exception.is_some());
+        let built = ExchangeClient::with_redirect_policy(base, reqwest::redirect::Policy::none());
+        assert!(built.is_err(), "scalo built an exception with no origins");
+
+        let clients = exchange_clients(&excepted()).unwrap();
+        for url in [
+            "",
+            "idp.example/token",
+            "ftp://idp.example/token",
+            "file:///token",
+        ] {
+            assert!(clients.for_url(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_exchange_cache_is_bounded() {
+        let clients = exchange_clients(&excepted()).unwrap();
+        for n in 0..=MAX_EXCHANGE_ORIGINS + 5 {
+            clients
+                .for_url(&format!("https://idp{n}.example/token"))
+                .unwrap();
+        }
+        let held = clients.clients.lock().unwrap().len();
+        assert!(held <= MAX_EXCHANGE_ORIGINS, "{held}");
     }
 
     /// A failed send is handed back typed and uncounted: the driver counts each

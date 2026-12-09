@@ -38,9 +38,18 @@ fn instance(fixture: &common::Fixture, yaml: &str) -> RestInstance {
     inst
 }
 
-/// The client a credential exchange posts through, as the app builds it.
-fn exchange() -> std::sync::Arc<dfe_fetcher_rest::ExchangeClient> {
-    dfe_fetcher_rest::exchange_client(&scalo::tls::ClientTlsConfig::default()).unwrap()
+/// The clients a credential exchange posts through, as the app builds them on
+/// a profile that takes a TLS exception, so every exchange runs on a client
+/// bound to its token endpoint's origin.
+fn exchange() -> std::sync::Arc<dfe_fetcher_rest::ExchangeClients> {
+    let tls = scalo::tls::ClientTlsConfig {
+        exception: Some(
+            scalo::tls::TlsException::new("public-rest", "a public token endpoint")
+                .groups(["x25519"]),
+        ),
+        ..scalo::tls::ClientTlsConfig::default()
+    };
+    dfe_fetcher_rest::exchange_clients(&tls).unwrap()
 }
 
 fn shape(fixture: &common::Fixture, profile_yaml: &str, instance_yaml: &str) -> RestShape {

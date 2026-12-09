@@ -2631,7 +2631,7 @@ mod tests {
             "counted",
             dfe_fetcher_rest::request::http_client(&scalo::tls::ClientTlsConfig::default())
                 .expect("client"),
-            &dfe_fetcher_rest::request::exchange_client(&scalo::tls::ClientTlsConfig::default())
+            &dfe_fetcher_rest::request::exchange_clients(&scalo::tls::ClientTlsConfig::default())
                 .expect("exchange client"),
         )
         .expect("shape");

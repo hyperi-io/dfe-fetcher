@@ -45,7 +45,7 @@ use dfe_fetcher::pipeline::{IntakeAcks, Orchestrator, PipelineState};
 use dfe_fetcher::scheduler::{Planned, Scheduler, SourceFactory, fingerprint};
 use dfe_fetcher_db::{DbInstance, DbShape};
 use dfe_fetcher_file::{FileInstance, FileShape};
-use dfe_fetcher_rest::{ExchangeClient, HttpClient, RestInstance};
+use dfe_fetcher_rest::{ExchangeClients, HttpClient, RestInstance};
 use scalo::governor::{MemoryPressureSource, PressureSource, UnifiedPressure};
 use scalo::memory::MemoryGuard;
 
@@ -380,7 +380,7 @@ struct DriverFactory {
     pressure: Option<Arc<UnifiedPressure>>,
     checkpoints: Option<Arc<dyn cursor::CursorStore>>,
     http_client: HttpClient,
-    exchange_client: Arc<ExchangeClient>,
+    exchange_clients: Arc<ExchangeClients>,
 }
 
 impl SourceFactory for DriverFactory {
@@ -415,7 +415,7 @@ impl SourceFactory for DriverFactory {
                     &instance,
                     id,
                     self.http_client.clone(),
-                    &self.exchange_client,
+                    &self.exchange_clients,
                 )?
             }
             SourceKind::Db(instance) => Shape::Db(Box::new(
@@ -689,9 +689,8 @@ async fn run_fetcher_service(
         // scheduler keeps its window cursors in.
         checkpoints: cursor_store,
         http_client: dfe_fetcher_rest::http_client(&config.rest_client.tls)?,
-        // One exchange client for the whole process: every instance's
-        // credential mode posts its token exchange through it.
-        exchange_client: dfe_fetcher_rest::exchange_client(&config.rest_client.tls)?,
+        // One client per token endpoint origin, built on first use.
+        exchange_clients: dfe_fetcher_rest::exchange_clients(&config.rest_client.tls)?,
     };
     let ready_state = Arc::clone(&pipeline_state);
     let sources = scheduler.start_sources(
