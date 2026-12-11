@@ -27,7 +27,10 @@ use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
 use futures_core::stream::BoxStream;
 
-use scalo::grippo::framing::{ScanStep, Scanner, StreamConfig, StreamSplit};
+use scalo::grippo::format::csv::{ColumnNames, CsvConfig, CsvReader, Quoting};
+use scalo::grippo::framing::{Frame, ScanStep, Scanner, StreamConfig, StreamSplit};
+use scalo::grippo::parse::{Fields, ParseError};
+use scalo::grippo::path::first_key;
 
 use crate::batch::Lease;
 use crate::error::{Error, Result};
@@ -409,23 +412,18 @@ pub fn split_array(page: &Bytes, start: usize, end: usize) -> Result<Vec<Bytes>>
 }
 
 /// Streams CSV records as JSON objects keyed by the header row (or `col_<n>`
-/// without one). Quoting, escaped quotes and newlines inside quotes follow
-/// RFC 4180 as `csv-core` reads them; a record split across blocks is carried
-/// by the parser itself; the open record is bounded by
-/// [`CsvFramer::bounded`], so a quote that never closes fails at the bound
-/// instead of growing the field buffers.
+/// without one), on grippo's CSV reader. Quoting, escaped quotes and newlines
+/// inside quotes read as `csv-core` reads them, a byte order mark at the start
+/// is dropped however the blocks split it, a record split across blocks is
+/// held by the reader, and the open record is bounded by
+/// [`CsvFramer::bounded`], so a quote that never closes fails at the bound.
 ///
 /// SHORTCUT: each record becomes a `serde_json::Map` before it is written,
 /// one allocation per field. Lift (write the object bytes straight from the
 /// field slices) when a CSV unit sustains more than ~20k rows/s.
 pub struct CsvFramer {
-    reader: csv_core::Reader,
+    reader: CsvReader,
     header: bool,
-    headers: Option<Vec<String>>,
-    fields: Vec<u8>,
-    fields_len: usize,
-    ends: Vec<usize>,
-    ends_len: usize,
     max: usize,
 }
 
@@ -433,7 +431,7 @@ impl std::fmt::Debug for CsvFramer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CsvFramer")
             .field("header", &self.header)
-            .field("headers", &self.headers)
+            .field("max", &self.max)
             .finish_non_exhaustive()
     }
 }
@@ -442,105 +440,75 @@ impl CsvFramer {
     /// A framer; with `header` the first record names the columns.
     #[must_use]
     pub fn new(header: bool) -> Self {
+        Self::build(header, usize::MAX)
+    }
+
+    /// Refuse an open record longer than `max` bytes, its delimiters and
+    /// quotes counted, so a record of empty fields is bounded too.
+    #[must_use]
+    pub fn bounded(self, max: usize) -> Self {
+        Self::build(self.header, max)
+    }
+
+    fn build(header: bool, max: usize) -> Self {
+        let mut config = CsvConfig::default();
+        config.header_row = header;
+        config.columns = ColumnNames::Col0;
+        config.quoting = Quoting::Lenient;
+        config.max_bytes = max.max(1);
+        let reader = CsvReader::new(config).unwrap_or_else(|e| {
+            unreachable!(
+                "invariant: a header row with no fixed header and a bound of 1 or more builds: {e}"
+            )
+        });
         Self {
-            reader: csv_core::Reader::new(),
+            reader,
             header,
-            headers: None,
-            fields: vec![0; 4096],
-            fields_len: 0,
-            ends: vec![0; 64],
-            ends_len: 0,
-            max: usize::MAX,
+            max,
         }
     }
 
-    /// Refuse an open record longer than `max` bytes. Each field end counts
-    /// as the delimiter that closed it, so a record of empty fields is bounded
-    /// too.
-    #[must_use]
-    pub fn bounded(mut self, max: usize) -> Self {
-        self.max = max;
-        self
-    }
-
-    /// Fail once the open record holds more than the bound.
-    fn fits(&self) -> Result<()> {
-        if self.fields_len.saturating_add(self.ends_len) > self.max {
-            return Err(Error::OversizePage { max: self.max });
+    /// Each record in `frames` as a JSON object row.
+    fn rows(&self, frames: &[Frame<'_>], out: &mut Vec<Bytes>) -> Result<()> {
+        let mut fields = Fields::new();
+        for frame in frames {
+            fields.clear();
+            self.reader
+                .parse(&frame.bytes, &mut fields)
+                .map_err(|e| self.refused(e))?;
+            let mut map = serde_json::Map::with_capacity(fields.len());
+            for (name, value) in fields.iter() {
+                let (key, _) = first_key(name);
+                let value = String::from_utf8_lossy(&value.bytes).into_owned();
+                map.insert(key.into_owned(), serde_json::Value::String(value));
+            }
+            out.push(Bytes::from(serde_json::Value::Object(map).to_string()));
         }
         Ok(())
     }
 
-    /// Turn the completed record in the field buffers into a row (or the
-    /// header) and reset them.
-    fn take_record(&mut self, out: &mut Vec<Bytes>) {
-        let mut start = 0;
-        let mut values = Vec::with_capacity(self.ends_len);
-        for &end in &self.ends[..self.ends_len] {
-            values.push(String::from_utf8_lossy(&self.fields[start..end]).into_owned());
-            start = end;
-        }
-        self.fields_len = 0;
-        self.ends_len = 0;
-        if self.header && self.headers.is_none() {
-            self.headers = Some(values);
-            return;
-        }
-        let mut map = serde_json::Map::with_capacity(values.len());
-        for (i, value) in values.into_iter().enumerate() {
-            let key = self
-                .headers
-                .as_ref()
-                .and_then(|h| h.get(i).cloned())
-                .unwrap_or_else(|| format!("col_{i}"));
-            map.insert(key, serde_json::Value::String(value));
-        }
-        out.push(Bytes::from(serde_json::Value::Object(map).to_string()));
-    }
-
-    /// Run the parser over `input` (empty means end of input) until it asks
-    /// for more.
-    fn drive(&mut self, input: &[u8], out: &mut Vec<Bytes>) -> Result<()> {
-        let mut pos = 0;
-        loop {
-            let (result, read, written, ended) = self.reader.read_record(
-                &input[pos..],
-                &mut self.fields[self.fields_len..],
-                &mut self.ends[self.ends_len..],
-            );
-            pos += read;
-            self.fields_len += written;
-            self.ends_len += ended;
-            match result {
-                csv_core::ReadRecordResult::InputEmpty | csv_core::ReadRecordResult::End => {
-                    return self.fits();
-                }
-                csv_core::ReadRecordResult::OutputFull => {
-                    self.fits()?;
-                    let grown = self.fields.len() * 2;
-                    self.fields.resize(grown, 0);
-                }
-                csv_core::ReadRecordResult::OutputEndsFull => {
-                    self.fits()?;
-                    let grown = self.ends.len() * 2;
-                    self.ends.resize(grown, 0);
-                }
-                csv_core::ReadRecordResult::Record => self.take_record(out),
-            }
+    /// The framework's error for a record the reader refused.
+    fn refused(&self, error: ParseError) -> Error {
+        match error {
+            ParseError::Limit { .. } => Error::OversizePage { max: self.max },
+            other => Error::Decode(format!("csv: {other}")),
         }
     }
 }
 
 impl Framer for CsvFramer {
     fn feed(&mut self, chunk: &Bytes, out: &mut Vec<Bytes>) -> Result<()> {
-        if !chunk.is_empty() {
-            self.drive(chunk, out)?;
-        }
-        Ok(())
+        let mut frames = Vec::new();
+        let read = self.reader.frame(chunk, &mut frames);
+        self.rows(&frames, out)?;
+        read.map_err(|e| self.refused(e))
     }
 
     fn finish(&mut self, out: &mut Vec<Bytes>) -> Result<()> {
-        self.drive(&[], out)
+        let mut frames = Vec::new();
+        let read = self.reader.finish(&mut frames);
+        self.rows(&frames, out)?;
+        read.map_err(|e| self.refused(e))
     }
 }
 
@@ -752,28 +720,67 @@ mod tests {
         panic!("three 40-byte chunks with no newline must trip a 64-byte bound");
     }
 
-    /// An open array element past the bound fails once the block crossing
-    /// it is scanned; the elements before it are out.
+    /// One case of a bound: its blocks, the rows framed before the failure,
+    /// and the block that fails, `None` when none does.
+    type BoundCase<'a> = (&'a str, Vec<&'a [u8]>, usize, Option<usize>);
+
+    /// Feed each case's blocks one at a time into a fresh framer bounded at
+    /// 64 bytes, and list every case whose rows or failing block differ.
+    fn bound_mismatches<F: Framer>(new: impl Fn() -> F, cases: Vec<BoundCase<'_>>) -> Vec<String> {
+        let mut bad = Vec::new();
+        for (case, blocks, rows, fails) in cases {
+            let mut framer = new();
+            let mut out = Vec::new();
+            let mut failed = None;
+            for (at, block) in blocks.iter().enumerate() {
+                if let Err(e) = framer.feed(&Bytes::copy_from_slice(block), &mut out) {
+                    failed = Some((at, e));
+                    break;
+                }
+            }
+            let ok = match &failed {
+                None => fails.is_none(),
+                Some((at, Error::OversizePage { max: 64 })) => fails == Some(*at),
+                Some(_) => false,
+            };
+            if !ok || out.len() != rows {
+                bad.push(format!(
+                    "{case}: {} rows and {failed:?}, want {rows} rows and a failure on block {fails:?}",
+                    out.len()
+                ));
+            }
+        }
+        bad
+    }
+
+    /// An array element past the bound fails on the block that takes it past,
+    /// after the elements before it. grippo reports an oversize element only
+    /// where it ends, so one that never ends would otherwise never fail.
     #[test]
-    fn an_array_element_longer_than_the_bound_fails_after_the_ones_before_it() {
-        let mut framer = ArrayFramer::default().bounded(64);
-        let mut out = Vec::new();
-        framer
-            .feed(&Bytes::from_static(b"[{\"a\":1},{\"blob\":\""), &mut out)
-            .unwrap();
-        assert_eq!(out.len(), 1);
-        let err = framer
-            .feed(&Bytes::from(vec![b'x'; 200]), &mut out)
-            .expect_err("an element of 200 bytes and counting");
-        assert!(matches!(err, Error::OversizePage { max: 64 }), "{err:?}");
-        assert_eq!(out.len(), 1, "no second element was framed");
-        assert!(
-            ArrayFramer::default()
-                .bounded(64)
-                .feed(&Bytes::from_static(b"[1,2,3]"), &mut Vec::new())
-                .is_ok(),
-            "small elements under a small bound are fine"
-        );
+    fn an_array_element_longer_than_the_bound_fails_on_the_block_that_passes_it() {
+        let head = &b"[{\"a\":1},{\"blob\":\""[..];
+        let blob = [head, &[b'x'; 200][..]].concat();
+        let ended = [&blob[..], b"\"}]"].concat();
+        let thirty = &[b'x'; 30][..];
+        let cases: Vec<BoundCase<'_>> = vec![
+            ("passes inside one block", vec![&blob[..]], 1, Some(0)),
+            (
+                "passes once joined",
+                vec![head, &[b'x'; 200][..]],
+                1,
+                Some(1),
+            ),
+            (
+                "passes over blocks under the bound",
+                vec![head, thirty, thirty, thirty],
+                1,
+                Some(2),
+            ),
+            ("ends in its block", vec![&ended[..]], 1, Some(0)),
+            ("small elements", vec![&b"[1,2,3]"[..]], 3, None),
+        ];
+        let bad = bound_mismatches(|| ArrayFramer::default().bounded(64), cases);
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     #[tokio::test]
@@ -838,6 +845,18 @@ mod tests {
         let second: serde_json::Value = serde_json::from_str(&got[1]).unwrap();
         assert_eq!(second["EVENT_TYPE"], "Logout");
         assert_eq!(second["MESSAGE"], "ok", "a final record without a newline");
+
+        let got = rows(
+            CsvFramer::new(true),
+            &[b"\xef\xbb", b"\xbfuser.name,x[0]\nada,1\n"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            got,
+            [r#"{"user.name":"ada","x[0]":"1"}"#],
+            "a byte order mark split across blocks is dropped, and header names are keys as written"
+        );
     }
 
     #[tokio::test]
@@ -862,29 +881,29 @@ mod tests {
     }
 
     /// The open CSV record is bounded like an open line: a quote that never
-    /// closes, or a record of empty fields that never ends, fails at the
-    /// bound instead of growing the field buffers; a record under it frames.
-    #[tokio::test]
-    async fn an_open_csv_record_past_the_bound_fails() {
+    /// closes, or a record of empty fields that never ends, fails on the block
+    /// that takes it past the bound, not when the body ends.
+    #[test]
+    fn an_open_csv_record_fails_on_the_block_that_passes_the_bound() {
         let open_quote = [&b"a,b\n1,\""[..], &[b'x'; 4096][..]].concat();
         let empty_fields = [&b"a\n"[..], &[b','; 4096][..]].concat();
-        for (case, body) in [("open quote", open_quote), ("empty fields", empty_fields)] {
-            let err = rows(CsvFramer::new(true).bounded(64), &[&body])
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(err, Error::OversizePage { max: 64 }),
-                "{case}: {err:?}"
-            );
-        }
+        let ended = [&b"a,b\n1,"[..], &[b'x'; 100][..], b"\n"].concat();
         let fits = [&b"a,b\n1,\""[..], &[b'x'; 40][..], b"\"\n"].concat();
-        assert_eq!(
-            rows(CsvFramer::new(true).bounded(64), &[&fits])
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        let forty = &[b'x'; 40][..];
+        let cases: Vec<BoundCase<'_>> = vec![
+            ("open quote", vec![&open_quote[..]], 0, Some(0)),
+            ("empty fields", vec![&empty_fields[..]], 0, Some(0)),
+            (
+                "open quote over blocks under the bound",
+                vec![&b"a,b\n1,2\n3,\""[..], forty, forty, forty],
+                1,
+                Some(2),
+            ),
+            ("ends in its block", vec![&ended[..]], 0, Some(0)),
+            ("under the bound", vec![&fits[..]], 1, None),
+        ];
+        let bad = bound_mismatches(|| CsvFramer::new(true).bounded(64), cases);
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     #[test]

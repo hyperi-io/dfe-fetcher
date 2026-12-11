@@ -26,11 +26,10 @@ workspace = true
 async-trait = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
-csv-core = { workspace = true }
 futures-core = { workspace = true }
 itoa = { workspace = true }
 memchr = { workspace = true }
-scalo = { workspace = true, features = ["expression", "rules", "grippo-framing", "grippo-json"] }
+scalo = { workspace = true, features = ["expression", "rules", "grippo-framing", "grippo-json", "grippo-format-csv"] }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
