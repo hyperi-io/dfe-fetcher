@@ -41,6 +41,7 @@ use tracing::{debug, warn};
 use dfe_fetcher_core::batch::Lease;
 use dfe_fetcher_core::checkpoint::CheckpointValue;
 use dfe_fetcher_core::error::{Error, Result};
+use dfe_fetcher_core::frame::xml::{XmlFramer, XmlSettings};
 use dfe_fetcher_core::frame::{ArrayFramer, CsvFramer, Framer, LeasedBlock, LineFramer, framed};
 use dfe_fetcher_core::{Mark, Row, RowStream};
 
@@ -55,8 +56,8 @@ const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b];
 )]
 #[serde(rename_all = "snake_case")]
 pub enum DumpDecoder {
-    /// By extension: `.jsonl` / `.ndjson` NDJSON, `.json` array, `.csv` CSV;
-    /// gzip by magic.
+    /// By extension: `.jsonl` / `.ndjson` NDJSON, `.json` array, `.csv` CSV
+    /// or `.xml` XML. A gzip file is inflated by its magic.
     #[default]
     Auto,
     /// One JSON object per line.
@@ -65,6 +66,8 @@ pub enum DumpDecoder {
     JsonArray,
     /// CSV with a header row.
     Csv,
+    /// XML, one row per record as the `xml` block sets them.
+    Xml,
 }
 
 impl DumpDecoder {
@@ -85,6 +88,7 @@ impl DumpDecoder {
             Some("jsonl" | "ndjson") => Ok(DumpDecoder::Ndjson),
             Some("json") => Ok(DumpDecoder::JsonArray),
             Some("csv") => Ok(DumpDecoder::Csv),
+            Some("xml") => Ok(DumpDecoder::Xml),
             _ => Err(Error::Config(format!(
                 "{}: cannot pick a decoder from the extension; set `decoder`",
                 path.display()
@@ -93,13 +97,14 @@ impl DumpDecoder {
     }
 
     /// The framer for this decoder, its open row bounded by `max_row_bytes`.
-    fn framer(self, max_row_bytes: usize) -> Box<dyn Framer + Unpin> {
+    fn framer(self, max_row_bytes: usize, xml: &XmlSettings) -> Box<dyn Framer + Unpin> {
         match self {
             DumpDecoder::Auto | DumpDecoder::Ndjson => {
                 Box::new(LineFramer::new(false).bounded(max_row_bytes))
             }
             DumpDecoder::JsonArray => Box::new(ArrayFramer::default().bounded(max_row_bytes)),
             DumpDecoder::Csv => Box::new(CsvFramer::new(true).bounded(max_row_bytes)),
+            DumpDecoder::Xml => Box::new(XmlFramer::new(xml, max_row_bytes)),
         }
     }
 }
@@ -119,6 +124,9 @@ pub struct DumpSpec {
     /// at all (a `.json` document declared `ndjson`) fails here instead of
     /// being read whole into memory.
     pub max_row_bytes: usize,
+    /// How an XML file becomes rows. Read only when the decoder is `xml`,
+    /// or `auto` and the file ends `.xml`.
+    pub xml: XmlSettings,
 }
 
 impl Default for DumpSpec {
@@ -128,6 +136,7 @@ impl Default for DumpSpec {
             decoder: DumpDecoder::Auto,
             chunk_bytes: 64 * 1024,
             max_row_bytes: 16 * 1024 * 1024,
+            xml: XmlSettings::default(),
         }
     }
 }
@@ -157,7 +166,7 @@ impl DumpSpec {
                 "file dump `max_row_bytes` must be > 0".into(),
             ));
         }
-        Ok(())
+        self.xml.validate()
     }
 }
 
@@ -321,11 +330,12 @@ fn file_rows(
     decoder: DumpDecoder,
     chunk_bytes: usize,
     max_row_bytes: usize,
+    xml: &XmlSettings,
     lease: Arc<dyn Lease>,
 ) -> RowStream<'static> {
     let key: Box<str> = candidate.key().into();
     let framer = match decoder.for_path(&candidate.path) {
-        Ok(d) => d.framer(max_row_bytes),
+        Ok(d) => d.framer(max_row_bytes, xml),
         Err(e) => {
             let e = e.in_item(&key);
             return futures::stream::once(async move { Err(e) }).boxed();
@@ -341,6 +351,7 @@ fn file_rows(
                     Error::Decode(text) if !text.starts_with(&shown) => {
                         Error::Decode(format!("{shown}: {text}"))
                     }
+                    Error::SoapFault(text) => Error::SoapFault(format!("{shown}: {text}")),
                     other => other,
                 }
                 .in_item(&key)
@@ -423,12 +434,14 @@ impl FileSource for FileDump {
         let decoder = self.spec.decoder;
         let chunk_bytes = self.spec.chunk_bytes;
         let max_row_bytes = self.spec.max_row_bytes;
+        let xml = self.spec.xml.clone();
         let lease = Arc::clone(&self.lease);
         futures::stream::once(listed)
             .flat_map(move |listing| match listing {
                 Ok(files) => {
                     debug!(unit = %unit, files = files.len(), "file dump: tick");
                     let lease = Arc::clone(&lease);
+                    let xml = xml.clone();
                     futures::stream::iter(files)
                         .flat_map(move |candidate| {
                             file_rows(
@@ -436,6 +449,7 @@ impl FileSource for FileDump {
                                 decoder,
                                 chunk_bytes,
                                 max_row_bytes,
+                                &xml,
                                 Arc::clone(&lease),
                             )
                         })
@@ -543,6 +557,20 @@ mod tests {
             serde_json::from_str::<DumpSpec>(r#"{"path": "x"}"#).is_err(),
             "unknown key"
         );
+        let shallow: DumpSpec =
+            serde_json::from_str(r#"{"paths": ["x"], "xml": {"max_depth": 0}}"#).unwrap();
+        assert!(
+            shallow
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("max_depth")
+        );
+        assert!(
+            serde_json::from_str::<DumpSpec>(r#"{"paths": ["x"], "xml": {"record": "feed"}}"#)
+                .is_err(),
+            "a record path starts with `/`"
+        );
     }
 
     #[test]
@@ -561,6 +589,10 @@ mod tests {
             DumpDecoder::JsonArray
         );
         assert_eq!(auto.for_path(Path::new("a.csv")).unwrap(), DumpDecoder::Csv);
+        assert_eq!(
+            auto.for_path(Path::new("a.XML.gz")).unwrap(),
+            DumpDecoder::Xml
+        );
         assert!(auto.for_path(Path::new("a.txt")).is_err());
         assert!(auto.for_path(Path::new("noext")).is_err());
         assert_eq!(
@@ -639,6 +671,66 @@ mod tests {
                 other => panic!("every row carries its file marker, got {other:?}"),
             }
         }
+    }
+
+    /// XML files frame into one row per record, a gzipped one inflates first,
+    /// and a Fault, a DOCTYPE, a deep nest or a truncated file fails as that
+    /// file with its own reason. Chunks of 7 bytes cut every tag open.
+    #[tokio::test]
+    async fn xml_files_frame_into_records_and_a_bad_file_fails_as_that_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let feed = br#"<feed><entry id="1"/><entry id="2"/></feed>"#;
+        let fault = br#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><soap:Fault><faultcode>soap:Server</faultcode><faultstring>down</faultstring></soap:Fault></soap:Body></soap:Envelope>"#;
+        let laughs = br#"<!DOCTYPE l [<!ENTITY a "aaaa"><!ENTITY b "&a;&a;&a;&a;">]><l>&b;</l>"#;
+        let deep = format!("{}{}", "<a>".repeat(200), "</a>".repeat(200));
+        let cases: Vec<(&str, Vec<u8>, std::result::Result<usize, &str>)> = vec![
+            ("feed.xml", feed.to_vec(), Ok(2)),
+            ("zipped.xml.gz", gz(feed), Ok(2)),
+            ("other.dat", feed.to_vec(), Ok(2)),
+            ("fault.xml", fault.to_vec(), Err("soap fault")),
+            ("laughs.xml", laughs.to_vec(), Err("DOCTYPE")),
+            ("deep.xml", deep.into_bytes(), Err("nest deeper than 64")),
+            ("cut.xml", feed[..21].to_vec(), Err("ends inside")),
+            (
+                "cut_in_a_tag.xml",
+                feed[..30].to_vec(),
+                Err("tag not closed"),
+            ),
+            ("empty.xml", Vec::new(), Err("no element")),
+        ];
+        let mut bad = Vec::new();
+        for (name, body, want) in cases {
+            std::fs::write(dir.path().join(name), body).unwrap();
+            let dump = FileDump::new(
+                "u",
+                DumpSpec {
+                    paths: vec![format!("{}/{name}", dir.path().display())],
+                    decoder: DumpDecoder::Xml,
+                    chunk_bytes: 7,
+                    ..DumpSpec::default()
+                },
+                no_lease(),
+            );
+            match (collect(&dump, None).await, want) {
+                (Ok(rows), Ok(n)) if rows.len() == n => {}
+                (Err(Error::Item { key, source }), Err(needle))
+                    if key.ends_with(name) && source.to_string().contains(needle) => {}
+                (got, want) => bad.push(format!("{name}: got {got:?}, want {want:?}")),
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+
+        let fault_error = FileDump::new(
+            "u",
+            DumpSpec {
+                paths: vec![format!("{}/fault.xml", dir.path().display())],
+                ..DumpSpec::default()
+            },
+            no_lease(),
+        );
+        let err = collect(&fault_error, None).await.unwrap_err();
+        assert_eq!(err.api_error_code(), "soap_fault", "{err:?}");
+        assert!(err.to_string().contains("fault.xml"), "{err}");
     }
 
     /// Block until the clock's second advances.

@@ -4406,6 +4406,10 @@ pub enum ObjectStoreFormat {
     /// Single JSON document (array -> one record per element,
     /// object -> one record).
     Json,
+    /// XML document (records split on the repeated element, one record per
+    /// element). A SOAP envelope is unwrapped and a SOAP Fault fails the
+    /// unit.
+    Xml,
     /// Gzipped plain text. Emits each non-empty line as `{"line": "..."}` -
     /// there is no ALB / CloudFront / S3 access-log parsing.
     TextGz,

@@ -13,10 +13,12 @@
 //! turns a block sequence into rows without seeing the whole body, and
 //! [`framed`] drives one over a block stream, holding each [`LeasedBlock`] --
 //! and its memory lease -- only until the rows framed from it are out. The
-//! three framers here are the ones every shape needs: NDJSON or plain lines,
-//! a top-level JSON array, and CSV records as objects.
+//! framers here are the ones every shape needs: NDJSON or plain lines, a
+//! top-level JSON array, CSV records as objects and XML records as objects
+//! ([`xml`]).
 
 pub mod scan;
+pub mod xml;
 
 use std::collections::VecDeque;
 use std::pin::Pin;

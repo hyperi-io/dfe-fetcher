@@ -51,6 +51,11 @@ pub enum Error {
     #[error("decode error: {0}")]
     Decode(String),
 
+    /// A response body was a SOAP Fault: the service refused the call, so the
+    /// body is the refusal and not data.
+    #[error("soap fault: {0}")]
+    SoapFault(String),
+
     /// A page-bounded decoder was handed a page larger than its bound, or a
     /// streaming framer an open row longer than it; the tick aborts rather
     /// than buffer it.
@@ -109,8 +114,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     /// The bounded metrics category for this error: `throttle`, `4xx`, `5xx`,
-    /// `timeout`, `network`, `origin_refused`, `oversize_page` or
-    /// `page_ceiling`.
+    /// `timeout`, `network`, `origin_refused`, `oversize_page`, `page_ceiling`
+    /// or `soap_fault`.
     ///
     /// An [`Error::Api`] classifies from its TYPED status (an S3 `SlowDown`
     /// is a 503 that means throttle) or from the profile's declared
@@ -133,6 +138,7 @@ impl Error {
             Error::OriginRefused(_) => "origin_refused",
             Error::OversizePage { .. } => "oversize_page",
             Error::PageCeiling { .. } => "page_ceiling",
+            Error::SoapFault(_) => "soap_fault",
             Error::Item { source, .. } => source.api_error_code(),
             other => non_http_error_code(&other.to_string()),
         }
@@ -264,6 +270,13 @@ mod tests {
         };
         assert_eq!(ceiling.api_error_code(), "page_ceiling");
         assert!(ceiling.to_string().contains("max_pages (10)"), "{ceiling}");
+        let fault = Error::SoapFault("1.1 Server: no such order".into());
+        assert_eq!(fault.api_error_code(), "soap_fault");
+        assert_eq!(
+            fault.in_item("orders/1.xml").api_error_code(),
+            "soap_fault",
+            "an item wrapper keeps the fault's code"
+        );
         let inside = Error::Api {
             status: 503,
             text: "SlowDown".into(),

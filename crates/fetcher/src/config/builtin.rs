@@ -681,6 +681,7 @@ fn object_store_unit(format: ObjectStoreFormat) -> &'static str {
         ObjectStoreFormat::JsonGz => "json_gz",
         ObjectStoreFormat::Jsonl => "jsonl",
         ObjectStoreFormat::Json => "json",
+        ObjectStoreFormat::Xml => "xml",
         ObjectStoreFormat::Text => "text",
         ObjectStoreFormat::TextGz => "text_gz",
     }
@@ -2718,7 +2719,7 @@ mod tests {
             i.vars["endpoint_url"], "http://localhost:9000",
             "trailing slash trimmed"
         );
-        for template in ["json_gz", "jsonl", "json", "text", "text_gz"] {
+        for template in ["json_gz", "jsonl", "json", "xml", "text", "text_gz"] {
             assert!(
                 !i.units[template].enabled,
                 "{template} is a template, not a unit"

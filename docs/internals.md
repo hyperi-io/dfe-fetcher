@@ -183,7 +183,7 @@ The topic suffix (`_land` by default) is appended to every topic. `topic_per_dum
 
 A REST profile describes an API with no identity, and an instance binds it to one deployment's credentials, `vars`, topic and interval. Every struct rejects unknown keys and every enum is closed, so a typo fails the load with its YAML line. The grammar is in [reference/profile-grammar.md](reference/profile-grammar.md).
 
-A DB tail selects rows past the last committed key tuple, in key order. A file dump reads each matched file once (NDJSON, a JSON array or CSV, gzip by magic) and reads it again if it changes in place. A file tail follows growing files through rotation and truncation on Vector's file tailer, behind the `file-tail` feature. The engines and their drivers are in [reference/db-drivers.md](reference/db-drivers.md).
+A DB tail selects rows past the last committed key tuple, in key order. A file dump reads each matched file once (NDJSON, a JSON array, CSV or XML, gzip by magic) and reads it again if it changes in place. A file tail follows growing files through rotation and truncation on Vector's file tailer, behind the `file-tail` feature. The engines and their drivers are in [reference/db-drivers.md](reference/db-drivers.md).
 
 A dump's rows travel as a `begin` frame, a frame per row and an `end` frame with the row count, under one UUIDv7 `snapshot_id`. A consumer rebuilds the store by `snapshot_id`, and a dump with no `end` was cut short. The frames are in [reference/snapshot-envelope.md](reference/snapshot-envelope.md). A single-destination route moves a dump's matching rows to that destination's table but leaves `begin` and `end` behind, so neither table holds a dump that can be reassembled.
 

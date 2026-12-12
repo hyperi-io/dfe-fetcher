@@ -169,7 +169,7 @@ Each REST source is a shipped profile under `crates/fetcher/profiles/`, and data
 | Object store | `sources.object_store` | S3 and S3-compatible bucket prefixes, each object read at least once |
 | PyPI, crates.io, Go modules | `sources.pypi`, `sources.crates_io`, `sources.go_modules` | Package metadata for supply-chain monitoring |
 | Databases | `sources.db` | Any ODBC-reachable database, ClickHouse, MongoDB or SAP HANA, dumped whole or tailed by key |
-| Files | `sources.file` | Directories of NDJSON, JSON or CSV dumps, or log files tailed |
+| Files | `sources.file` | Directories of NDJSON, JSON, CSV or XML dumps, or log files tailed |
 
 An API starts as a profile, shipped under `crates/fetcher/profiles/` or inline under `sources.rest.<id>.profile`. Rust is added for what the grammar cannot express and nothing else, as a variant on the matching axis in `crates/rest`.
 

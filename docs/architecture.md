@@ -261,7 +261,7 @@ The release image has every database engine, the file tailer and jemalloc. A sou
 
 **Profiles, not per-provider code.** 21 providers ship as YAML profiles over one REST reader. A quirk the grammar can't express is a hook on one of its axes, written once for every provider that needs it.
 
-**Parse the framing, not the content.** The fetcher turns NDJSON lines, JSON arrays, CSV rows and API envelopes into one JSON record per row. Parsing a long text field with grok or dissect is the transforms' job. The fetcher keeps no raw copy of what it fetched.
+**Parse the framing, not the content.** The fetcher turns NDJSON lines, JSON arrays, CSV rows, XML records and API envelopes into one JSON record per row. Parsing a long text field with grok or dissect is the transforms' job. The fetcher keeps no raw copy of what it fetched.
 
 **Checkpoint after the ack.** Fetching a record twice is cheaper than losing it. Nothing downstream can recover a record that was never sent.
 

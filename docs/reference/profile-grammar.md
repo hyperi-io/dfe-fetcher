@@ -69,6 +69,7 @@ entry.
 | | `json` (an array is its elements, anything else one row) | object_store |
 | | `lines` (plain text, one row per line) | go_modules, object_store |
 | | `csv` (one object per record, optional header) | salesforce `event_log_file` |
+| | `xml` (one object per record element, streamed, a SOAP envelope unwrapped and a Fault fails the unit) | object_store |
 | Row flags (`rows.*`) | `gzip` (inflate a gzip member sequence before framing), `quoted` (each row is a JSON string holding the row), `header` (CSV) | object_store, aws `config`, salesforce |
 | Construct (`construct.*`, at most one of the last three per unit) | `keyset` (one page sequence per key of a list, from a template or a first request) | aws, azure, pypi, crates_io, go_modules |
 | | `lookup` (a second request per batch of ids the pages yield, with its rows and pager) | aws `guardduty`, aws `cloudwatch_metrics`, crowdstrike |
@@ -627,11 +628,12 @@ opts out of the defaults'.
 
 | Field | Meaning |
 |-------|---------|
-| `rows.decoder` | The framing: `json_array`, `ndjson`, `json_at`, `document`, `json`, `lines`, `csv`. `json_at`, `document`, `json` and `csv` read the whole page into memory, bounded by `max_page_bytes`. The others stream, except on a lookup or manifest unit's listing. |
+| `rows.decoder` | The framing: `json_array`, `ndjson`, `json_at`, `document`, `json`, `lines`, `csv`, `xml`. `json_at`, `document`, `json` and `csv` read the whole page into memory, bounded by `max_page_bytes`. The others stream, except on a lookup or manifest unit's listing. |
 | `rows.at` | JSON pointer to the row array (for `json_at`). A pointer that leads nowhere fails the unit with a decode error and the checkpoint does not move, so a 2xx error body or a changed response format cannot read as an empty page. `null` there is an empty page. |
 | `rows.when_absent` | What an `at` pointer that leads nowhere means (for `json_at`): `fail` (default) or `empty`, an empty page. Set `empty` where the provider documents omitting the key, nowhere else, when there is nothing to list: shipped for `google_workspace`, `gcp` (`entries`, `scc`) and `gcp_pubsub`. |
 | `rows.gzip` | The body is a gzip member sequence to inflate before framing (a `Content-Encoding: gzip` response is inflated by the client regardless). |
 | `rows.header` | The first CSV record names the columns. |
+| `rows.xml` | Settings for the `xml` decoder, every key optional. `record`: `auto` (the children of the first element down the document that repeats a child name, else the whole document) or a slash path of local names such as `/feed/entry`. `arrays`: `always` (every child is an array, the default) or `auto`. `namespaces`: `strip` (default), `keep` or `expand`. `soap`: unwrap a SOAP 1.1 or 1.2 envelope (default `true`), and a Fault fails the unit as `soap_fault`. `max_depth`: element nesting cap (default 64, 0 is refused). A declared encoding such as ISO-8859-1 is decoded to UTF-8. A DOCTYPE, an unknown encoding, a record past `max_page_bytes` and a document that ends inside an element all fail the unit. |
 | `rows.quoted` | Each framed row is a JSON string holding the row. It is unquoted first. |
 | `rows.builder` | A row builder applied to each framed row: `columnar_table`, `cloudwatch_logs`, `cloudwatch_metrics`, `wrap_non_object`, `pubsub_message`, `cloudtrail_event`, `event_time`. The folding builder `go_module_aggregate` is set under `fold`, never here. |
 | `rows.content` | `json` (the default) or `binary`, a template rendered once when the unit binds, so a builder with output a var decides can say which (aws `cloudwatch_metrics` emits OTLP as `binary`). A binary row is emitted verbatim, never enriched, filtered, routed or unwrapped, and a dump unit cannot be binary. |

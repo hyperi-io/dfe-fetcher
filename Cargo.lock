@@ -2769,6 +2769,7 @@ dependencies = [
  "jiff-tzdb 1.0.0",
  "memchr",
  "metrics",
+ "quick-xml",
  "regex-automata",
  "regex-syntax",
  "schemars 1.2.3",
