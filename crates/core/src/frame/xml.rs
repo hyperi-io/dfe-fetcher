@@ -124,6 +124,7 @@ pub struct XmlSettings {
     /// from inside `Body` and a Fault fails the read as `soap_fault`.
     pub soap: bool,
     /// The deepest element nesting a document may have.
+    #[schemars(range(min = 1))]
     pub max_depth: usize,
 }
 
