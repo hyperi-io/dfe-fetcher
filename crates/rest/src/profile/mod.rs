@@ -26,6 +26,7 @@ use std::fmt;
 use std::time::Duration;
 
 use dfe_fetcher_core::UnitShape;
+use dfe_fetcher_core::autoparse::AutoparseConfig;
 use dfe_fetcher_core::batch::AccumulateConfig;
 use scalo::SensitiveString;
 use serde::{Deserialize, Serialize};
@@ -3713,6 +3714,10 @@ pub struct RestInstance {
     pub topic_per_dump_unit: bool,
     /// CEL keep-filter over each row, hot-reloaded.
     pub filter: Option<String>,
+    /// grippo format detection over each `ndjson` or `lines` row. Off by
+    /// default. `autowash` is the same key in a config file.
+    #[serde(alias = "autowash")]
+    pub autoparse: AutoparseConfig,
     /// Credential kind and refs.
     pub auth: InstanceAuth,
     /// Values the profile's templates read as `vars.*`.
@@ -3739,6 +3744,7 @@ impl Default for RestInstance {
             topic: String::new(),
             topic_per_dump_unit: true,
             filter: None,
+            autoparse: AutoparseConfig::default(),
             auth: InstanceAuth::default(),
             vars: BTreeMap::new(),
             units: BTreeMap::new(),
@@ -3770,6 +3776,9 @@ impl RestInstance {
         let mut issues = Vec::new();
         if self.topic.trim().is_empty() {
             issues.push(Issue::new("topic", "is required"));
+        }
+        if let Some((field, problem)) = self.autoparse.problem() {
+            issues.push(Issue::new(field, problem));
         }
         if !profile.auth.accepts.contains(&self.auth.mode) {
             issues.push(Issue::new(

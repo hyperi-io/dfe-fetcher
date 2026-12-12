@@ -86,7 +86,7 @@ fn bench_rows(c: &mut Criterion) {
         });
     });
     group.bench_function("lines_page", |b| {
-        b.iter(|| split_lines(black_box(&ndjson), false).len());
+        b.iter(|| split_lines(black_box(&ndjson), false, &dfe_fetcher_core::autoparse::OFF).len());
     });
     group.bench_function("array_stream", |b| {
         b.iter(|| {

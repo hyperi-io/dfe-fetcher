@@ -78,8 +78,10 @@ impl QueueShape {
         ctx: &TemplateCtx,
         bytes: metrics::Counter,
     ) -> Result<Vec<Row>> {
+        // A message carries its ack id, so it is framed as sent.
         let stage = Stage {
             builder: None,
+            autoparse: &dfe_fetcher_core::autoparse::OFF,
             ..Stage::pages(endpoint)
         };
         let mut page = self

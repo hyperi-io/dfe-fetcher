@@ -172,6 +172,16 @@ const FRAMEWORK_METRICS: &[(&str, Kind, &str)] = &[
         Kind::Counter,
         "Dumps by store and status",
     ),
+    (
+        fw::AUTOPARSE_HITS_TOTAL,
+        Kind::Counter,
+        "Lines autoparse turned into fields, by source and format",
+    ),
+    (
+        fw::AUTOPARSE_MISSES_TOTAL,
+        Kind::Counter,
+        "Lines autoparse left as they came, by source",
+    ),
 ];
 
 /// Describe every framework series with the global recorder.

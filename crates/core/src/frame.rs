@@ -32,6 +32,7 @@ use scalo::grippo::framing::{Frame, ScanStep, Scanner, StreamConfig, StreamSplit
 use scalo::grippo::parse::{Fields, ParseError};
 use scalo::grippo::path::first_key;
 
+use crate::autoparse::{Autoparser, Autoparsers, Lines};
 use crate::batch::Lease;
 use crate::error::{Error, Result};
 use scan::{next_newline, trim_range};
@@ -122,12 +123,20 @@ pub fn wrap_line(line: &[u8]) -> Bytes {
     Bytes::from(out)
 }
 
-/// One line as a row: the trimmed slice, or wrapped as `{"line": ...}`; nothing
-/// for a blank line.
-fn line_row(line: &Bytes, wrap: bool) -> Option<Bytes> {
+/// What a framer's lines are, from whether it wraps them.
+fn lines(wrap: bool) -> Lines {
+    if wrap { Lines::Text } else { Lines::Ndjson }
+}
+
+/// One line as a row: its fields when autoparse takes it, else the trimmed
+/// slice or the line wrapped as `{"line": ...}`. A blank line is no row.
+fn line_row(line: &Bytes, wrap: bool, autoparse: Option<&Autoparser>) -> Option<Bytes> {
     let (start, end) = trim_range(line);
     if start == end {
         return None;
+    }
+    if let Some(row) = autoparse.and_then(|parser| parser.parse(&line[start..end])) {
+        return Some(row);
     }
     Some(if wrap {
         wrap_line(&line[start..end])
@@ -259,14 +268,16 @@ impl Split {
     }
 }
 
-/// The non-blank lines of a complete buffer, as slices of it.
+/// The non-blank lines of a complete buffer, as slices of it, each parsed by
+/// `autoparse`'s parser for its kind of line.
 #[must_use]
-pub fn split_lines(page: &Bytes, wrap: bool) -> Vec<Bytes> {
+pub fn split_lines(page: &Bytes, wrap: bool, autoparse: &Autoparsers) -> Vec<Bytes> {
+    let parser = autoparse.of(lines(wrap)).map(Arc::as_ref);
     let mut rows = Vec::new();
     let mut pos = 0;
     while pos < page.len() {
         let end = next_newline(&page[pos..]).map_or(page.len(), |n| pos + n + 1);
-        rows.extend(line_row(&page.slice(pos..end), wrap));
+        rows.extend(line_row(&page.slice(pos..end), wrap, parser));
         pos = end;
     }
     rows
@@ -283,6 +294,7 @@ pub struct LineFramer {
     carry: BytesMut,
     wrap: bool,
     max: usize,
+    autoparse: Option<Arc<Autoparser>>,
 }
 
 impl Default for LineFramer {
@@ -299,7 +311,15 @@ impl LineFramer {
             carry: BytesMut::new(),
             wrap,
             max: usize::MAX,
+            autoparse: None,
         }
+    }
+
+    /// Parse each line with `autoparse`'s parser for this framer's lines.
+    #[must_use]
+    pub fn autoparsed(mut self, autoparse: &Autoparsers) -> Self {
+        self.autoparse = autoparse.of(lines(self.wrap)).cloned();
+        self
     }
 
     /// Refuse an open line longer than `max` bytes.
@@ -336,7 +356,7 @@ impl Framer for LineFramer {
                 self.carry.extend_from_slice(&chunk[start..end]);
                 std::mem::take(&mut self.carry).freeze()
             };
-            out.extend(line_row(&line, self.wrap));
+            out.extend(line_row(&line, self.wrap, self.autoparse.as_deref()));
             start = end;
         }
         if start < chunk.len() {
@@ -348,7 +368,7 @@ impl Framer for LineFramer {
 
     fn finish(&mut self, out: &mut Vec<Bytes>) -> Result<()> {
         let tail = std::mem::take(&mut self.carry).freeze();
-        out.extend(line_row(&tail, self.wrap));
+        out.extend(line_row(&tail, self.wrap, self.autoparse.as_deref()));
         Ok(())
     }
 }
@@ -793,6 +813,85 @@ mod tests {
         );
     }
 
+    /// Each framer, with autoparse on and off, over a CEF line carried across
+    /// blocks, a plain line and a JSON line: on, the CEF line leaves as its
+    /// fields and the rest as they would with it off.
+    #[tokio::test]
+    async fn an_autoparsed_framer_turns_the_lines_a_format_takes_into_fields() {
+        use crate::autoparse::{AutoparseConfig, OFF};
+        let on = Autoparsers::build(
+            &AutoparseConfig {
+                enabled: true,
+                candidates: None,
+            },
+            "fw",
+        )
+        .unwrap();
+        let blocks: [&[u8]; 2] = [
+            b"CEF:0|Acme|Firewall|1.0|100|blo",
+            b"cked|5|src=10.0.0.1\nplain text\n{\"a\":1}\n",
+        ];
+        let page = Bytes::from([blocks[0], blocks[1]].concat());
+        let cef = r#"{"device_vendor":"Acme""#;
+        // (wrap, autoparse, the rows with `cef` standing for the CEF line's fields)
+        let cases: [(bool, &Autoparsers, [&str; 3]); 4] = [
+            (
+                true,
+                &on,
+                [cef, r#"{"line":"plain text"}"#, r#"{"line":"{\"a\":1}"}"#],
+            ),
+            (
+                true,
+                &OFF,
+                [
+                    r#"{"line":"CEF:0|Acme|Firewall|1.0|100|blocked|5|src=10.0.0.1"}"#,
+                    r#"{"line":"plain text"}"#,
+                    r#"{"line":"{\"a\":1}"}"#,
+                ],
+            ),
+            // An NDJSON line tries `[gelf]` alone, so CEF passes through.
+            (
+                false,
+                &on,
+                [
+                    "CEF:0|Acme|Firewall|1.0|100|blocked|5|src=10.0.0.1",
+                    "plain text",
+                    r#"{"a":1}"#,
+                ],
+            ),
+            (
+                false,
+                &OFF,
+                [
+                    "CEF:0|Acme|Firewall|1.0|100|blocked|5|src=10.0.0.1",
+                    "plain text",
+                    r#"{"a":1}"#,
+                ],
+            ),
+        ];
+        for (wrap, autoparse, want) in cases {
+            let streamed = rows(LineFramer::new(wrap).autoparsed(autoparse), &blocks)
+                .await
+                .unwrap();
+            let paged: Vec<String> = split_lines(&page, wrap, autoparse)
+                .iter()
+                .map(|row| String::from_utf8(row.to_vec()).unwrap())
+                .collect();
+            assert_eq!(streamed, paged, "wrap={wrap}: streamed and paged agree");
+            assert_eq!(streamed.len(), 3, "{streamed:?}");
+            for (got, want) in streamed.iter().zip(want) {
+                if want == cef {
+                    assert!(
+                        got.starts_with('{') && got.contains(r#""device_vendor":"Acme""#),
+                        "{got}"
+                    );
+                } else {
+                    assert_eq!(got, want, "wrap={wrap}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn json_array_streams_elements_across_chunk_boundaries_and_rejects_truncation() {
         assert_eq!(
@@ -909,7 +1008,7 @@ mod tests {
     #[test]
     fn page_helpers_frame_a_whole_buffer_the_same_way() {
         let page = Bytes::from_static(b"{\"a\":1}\n{\"a\":2}");
-        assert_eq!(split_lines(&page, false).len(), 2);
+        assert_eq!(split_lines(&page, false, &crate::autoparse::OFF).len(), 2);
         let arr = Bytes::from_static(b"[1, 2]");
         assert_eq!(split_array(&arr, 0, arr.len()).unwrap(), ["1", "2"]);
         assert!(split_array(&Bytes::from_static(b"[1,"), 0, 3).is_err());

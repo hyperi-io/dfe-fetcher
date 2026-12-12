@@ -26,6 +26,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 #![cfg_attr(test, allow(clippy::expect_used))]
 
+pub mod autoparse;
 pub mod batch;
 pub mod checkpoint;
 pub mod envelope;
