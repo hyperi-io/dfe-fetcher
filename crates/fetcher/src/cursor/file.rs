@@ -41,6 +41,9 @@ use dfe_fetcher_core::error::{Error, Result};
 /// File extension for cursor files.
 const CURSOR_EXTENSION: &str = "cursor.json";
 
+/// Largest cursor file loaded at start. A cursor is one key and its mark.
+const MAX_CURSOR_FILE_BYTES: u64 = 1024 * 1024;
+
 /// Least time between two warnings that a write was not persisted: a
 /// read-only store stays so for the life of the process.
 const READ_ONLY_WARN_EVERY_MS: u64 = 60_000;
@@ -97,6 +100,16 @@ impl FileCursorStore {
                     continue;
                 };
                 if !name.ends_with(CURSOR_EXTENSION) {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata()
+                    && meta.len() > MAX_CURSOR_FILE_BYTES
+                {
+                    warn!(
+                        path = %path.display(),
+                        bytes = meta.len(),
+                        "Skipping oversized cursor file"
+                    );
                     continue;
                 }
 
