@@ -35,7 +35,7 @@ dfe-fetcher-db = { path = "crates/db" }
 dfe-fetcher-file = { path = "crates/file" }
 
 # Moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.75, <3", default-features = false }
+scalo = { version = ">=2.14.80, <3", default-features = false }
 # scalo's range, so its `SensitiveString` impl and our derives share one `JsonSchema` trait.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order"] }
 
@@ -88,7 +88,7 @@ tracing = "0.1.44"
 metrics = ">=0.24.6, <0.25"
 
 tempfile = "3.27.0"
-metrics-util = { version = "0.20.4", features = ["debugging"] }
+metrics-util = { version = "0.21.0", features = ["debugging"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
