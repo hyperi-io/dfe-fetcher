@@ -101,7 +101,7 @@ impl Error {
     /// The bounded `code` label of `dfe_fetcher_api_errors_total` for this
     /// failure: a framework error carries its TYPED classification (`throttle`,
     /// `4xx`, `5xx`, `timeout`, `origin_refused`, `oversize_page`,
-    /// `page_ceiling`), and anything else -- a transport, a checkpoint write --
+    /// `page_ceiling`, `soap_fault`), and anything else -- a transport, a checkpoint write --
     /// is not an HTTP answer, so it is a `timeout` or `network` by its text.
     #[must_use]
     pub fn api_error_code(&self) -> &'static str {

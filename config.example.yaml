@@ -381,7 +381,7 @@ sources:
   # The S3 backend is implemented. GCS and Azure Blob are stubs that log and
   # skip, so enabling them fetches nothing.
   #
-  # Formats: json_gz | jsonl | json | text_gz | text
+  # Formats: json_gz | jsonl | json | xml | text_gz | text
   # ---------------------------------------------------------------------------
 
   object_store:
@@ -1157,8 +1157,9 @@ scaling:
 #         - unit: assets
 #           dump:
 #             paths: ["/data/exports/**/*.jsonl.gz", "/data/exports/**/*.csv"]
-#             decoder: auto             # auto | ndjson | json_array | csv; auto picks by extension (.jsonl/.ndjson, .json, .csv)
+#             decoder: auto             # auto | ndjson | json_array | csv | xml; auto picks by extension (.jsonl/.ndjson, .json, .csv, .xml)
 #             chunk_bytes: 65536        # bytes read per chunk; one chunk plus the open row is held ahead of the driver
+#             xml: { record: auto, arrays: always, namespaces: strip, soap: true, max_depth: 64 }   # decoder xml only; every key optional
 #           row_key: "/id"              # JSON pointer to the row's identity, for the oversize stub
 #         - unit: logs
 #           tail:

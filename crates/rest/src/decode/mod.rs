@@ -8,8 +8,8 @@
 
 //! The decoder axis.
 //!
-//! A [`Decoder`] frames a response body into rows. NDJSON, JSON arrays and
-//! plain lines stream: the body is pulled chunk by chunk and a row is yielded
+//! A [`Decoder`] frames a response body into rows. NDJSON, JSON arrays, plain
+//! lines and XML stream: the body is pulled chunk by chunk and a row is yielded
 //! as soon as its boundary is seen, so an unpolled body stalls the TCP window
 //! and memory is bounded by one row. `json_at`, `document` and `csv` are
 //! page-bounded: the body is read whole under `max_page_bytes` and rows are
@@ -26,6 +26,7 @@ use serde_json::value::RawValue;
 
 use dfe_fetcher_core::error::{Error, Result};
 use dfe_fetcher_core::frame::scan::trim_line;
+use dfe_fetcher_core::frame::xml::{XmlFramer, XmlSettings, xml_rows};
 use dfe_fetcher_core::frame::{
     ArrayFramer, Framer, LeasedBlock, LineFramer, csv_rows, framed, split_array, split_lines,
 };
@@ -71,6 +72,8 @@ pub enum Decoder {
         /// The first record names the columns.
         header: bool,
     },
+    /// XML, one object per record, streamed. A SOAP Fault fails as `soap_fault`.
+    Xml(XmlSettings),
     /// A gzip member sequence inflated in front of the inner decoder.
     Gzip(Box<Decoder>),
     /// The inner decoder's rows are JSON strings whose content is the row
@@ -95,6 +98,7 @@ impl Decoder {
             DecoderKind::Csv => Decoder::Csv {
                 header: spec.header,
             },
+            DecoderKind::Xml => Decoder::Xml(spec.xml.clone()),
         };
         if spec.gzip {
             decoder = Decoder::Gzip(Box::new(decoder));
@@ -109,7 +113,7 @@ impl Decoder {
     #[must_use]
     pub fn is_page_bounded(&self) -> bool {
         match self {
-            Decoder::Ndjson | Decoder::JsonArray | Decoder::Lines => false,
+            Decoder::Ndjson | Decoder::JsonArray | Decoder::Lines | Decoder::Xml(_) => false,
             Decoder::JsonAt { .. } | Decoder::Document | Decoder::Json | Decoder::Csv { .. } => {
                 true
             }
@@ -127,6 +131,7 @@ impl Decoder {
             Decoder::JsonArray => {
                 stream_framed(body, ArrayFramer::default().bounded(max_page_bytes))
             }
+            Decoder::Xml(settings) => stream_framed(body, XmlFramer::new(settings, max_page_bytes)),
             Decoder::Gzip(inner) => inner.frame(gunzip(body), max_page_bytes),
             Decoder::Quoted(inner) => inner
                 .frame(body, max_page_bytes)
@@ -161,7 +166,8 @@ impl Decoder {
             | Decoder::Document
             | Decoder::Json
             | Decoder::Lines
-            | Decoder::Csv { .. } => body,
+            | Decoder::Csv { .. }
+            | Decoder::Xml(_) => body,
         }
     }
 
@@ -195,6 +201,7 @@ impl Decoder {
                 }
             }
             Decoder::Csv { header } => csv_rows(page, *header),
+            Decoder::Xml(settings) => xml_rows(page, settings),
             Decoder::Gzip(inner) => inner.frame_page(page),
             Decoder::Quoted(inner) => inner
                 .frame_page(page)?
@@ -597,6 +604,63 @@ mod tests {
         let row: serde_json::Value = serde_json::from_slice(&framed[0]).unwrap();
         assert_eq!(row["col_0"], "a");
         assert_eq!(row["col_1"], "b");
+    }
+
+    /// One XML decoder over every way a body reaches it: streamed in blocks,
+    /// inflated first, or held as a page. A Fault fails with its own code.
+    #[tokio::test]
+    async fn xml_streams_records_and_fails_a_fault_or_a_hostile_body() {
+        let spec = RowsSpec {
+            decoder: DecoderKind::Xml,
+            ..RowsSpec::default()
+        };
+        let d = Decoder::build(&spec);
+        assert!(!d.is_page_bounded(), "XML streams");
+        let ids = |rows: Vec<String>| -> Vec<String> {
+            rows.iter()
+                .map(|r| {
+                    let v: serde_json::Value = serde_json::from_str(r).unwrap();
+                    v["@id"].as_str().unwrap().to_owned()
+                })
+                .collect()
+        };
+        let doc = br#"<feed><entry id="1"/><entry id="2"/></feed>"#;
+        assert_eq!(
+            ids(rows(&d, &[&doc[..20], &doc[20..]]).await.unwrap()),
+            ["1", "2"]
+        );
+        assert_eq!(ids(rows(&d, &[&doc[..]]).await.unwrap()), ["1", "2"]);
+        let page = d.frame_page(&Bytes::from_static(doc)).unwrap();
+        assert_eq!(page.len(), 2);
+
+        let mut member = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        member.write_all(doc).unwrap();
+        let zipped = Decoder::build(&RowsSpec {
+            gzip: true,
+            ..spec.clone()
+        });
+        assert_eq!(
+            ids(rows(&zipped, &[&member.finish().unwrap()]).await.unwrap()),
+            ["1", "2"]
+        );
+
+        let fault = br#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><soap:Fault><faultcode>soap:Server</faultcode><faultstring>down</faultstring></soap:Fault></soap:Body></soap:Envelope>"#;
+        let err = rows(&d, &[&fault[..]]).await.unwrap_err();
+        assert!(matches!(err, Error::SoapFault(_)), "{err:?}");
+        assert_eq!(err.api_error_code(), "soap_fault");
+
+        let laughs = br#"<!DOCTYPE l [<!ENTITY a "aaaa"><!ENTITY b "&a;&a;&a;&a;">]><l>&b;</l>"#;
+        let err = rows(&d, &[&laughs[..]]).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Decode(t) if t.contains("DOCTYPE")),
+            "{err:?}"
+        );
+        let cut = rows(&d, &[b"<feed><entry id=\"1\"/><entry id=\"2\""]).await;
+        assert!(cut.is_err(), "a truncated body");
+
+        let mut stream = d.frame(chunks(&[b"<a>", &[b'x'; 4096]]), 1024);
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert!(matches!(err, Error::OversizePage { max: 1024 }), "{err:?}");
     }
 
     #[tokio::test]

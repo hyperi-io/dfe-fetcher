@@ -1169,6 +1169,7 @@ mod tests {
                 false,
                 Some(RowBuilderKind::WrapNonObject),
             ),
+            ("xml", DecoderKind::Xml, false, None),
             ("text", DecoderKind::Lines, false, None),
             ("text_gz", DecoderKind::Lines, true, None),
         ];

@@ -530,3 +530,60 @@ async fn a_truncated_gzip_aborts_only_its_snapshot_and_leaves_earlier_files_comp
         "the directory itself is fine"
     );
 }
+
+/// An XML file lands as one snapshot with a row per record. A SOAP Fault
+/// file fails the tick as `soap_fault`, naming the file, and the file before
+/// it stays the committed marker.
+#[tokio::test]
+async fn an_xml_file_lands_its_records_and_a_fault_file_fails_the_tick_as_soap_fault() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(
+        data.join("a.xml"),
+        r#"<feed><entry id="1"><n>x</n></entry><entry id="2"><n>y</n></entry></feed>"#,
+    )
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    std::fs::write(
+        data.join("b.xml"),
+        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Server</faultcode><faultstring>down</faultstring></s:Fault></s:Body></s:Envelope>"#,
+    )
+    .unwrap();
+    let yaml = instance_yaml(&data, "*.xml");
+    let h = harness(&yaml);
+    let instance: FileInstance =
+        scalo::yaml::from_str(&yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
+    let store = cursor_store(&dir.path().join("cursors"));
+    let shape = FileShape::from_instance(&instance, "exp", &Counting::new().as_lease()).unwrap();
+    let d = driver(&h, shape, Some(Arc::clone(&store)));
+
+    let err = d.run_tick(None).await.expect_err("b.xml is a Fault");
+    assert_eq!(err.api_error_code(), "soap_fault", "{err:?}");
+    assert!(err.to_string().contains("b.xml"), "{err}");
+    let cursor = store
+        .get("inst.exp.assets")
+        .await
+        .unwrap()
+        .expect("a.xml was read whole and committed before b failed");
+    let Some(CheckpointValue::Item { key, .. }) = cursor.checkpoint() else {
+        panic!("a file marker");
+    };
+    assert!(key.ends_with("a.xml"), "{key}");
+
+    let frames = landed(&h.transport).await;
+    let rows = rows_of(&frames);
+    assert_eq!(
+        rows,
+        [
+            serde_json::json!({"@id": "1", "n": ["x"], "_xml": {"element": "entry", "path": "/feed/entry", "index": 0}}),
+            serde_json::json!({"@id": "2", "n": ["y"], "_xml": {"element": "entry", "path": "/feed/entry", "index": 1}}),
+        ]
+    );
+    let ends: Vec<u64> = frames
+        .iter()
+        .filter(|(_, v)| v["kind"] == "end")
+        .map(|(_, v)| v["row_count"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ends, [2], "only a.xml's snapshot closed");
+}

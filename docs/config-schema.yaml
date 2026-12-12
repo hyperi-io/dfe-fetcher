@@ -2888,6 +2888,12 @@ $defs:
       type: string
       const: json
     - description: |-
+        XML document (records split on the repeated element, one record per
+        element). A SOAP envelope is unwrapped and a SOAP Fault fails the
+        unit.
+      type: string
+      const: xml
+    - description: |-
         Gzipped plain text. Emits each non-empty line as `{"line": "..."}` -
         there is no ALB / CloudFront / S3 access-log parsing.
       type: string
@@ -4444,6 +4450,15 @@ $defs:
         description: The first CSV record is a header naming the columns.
         type: boolean
         default: true
+      xml:
+        description: How an XML body becomes rows (`xml` only).
+        $ref: "#/$defs/XmlSettings"
+        default:
+          record: auto
+          arrays: always
+          namespaces: strip
+          soap: true
+          max_depth: 64
       quoted:
         description: |-
           Each framed row is a JSON string whose content is the row (AWS
@@ -4495,6 +4510,13 @@ $defs:
     - description: CSV with an optional header row, one object per record.
       type: string
       const: csv
+    - description: |-
+        XML, one object per record as the `xml` block sets them, streamed. A
+        SOAP envelope is unwrapped and a SOAP Fault fails the unit as
+        `soap_fault`. The unit cannot use a pager or `fail_when` that reads
+        the body.
+      type: string
+      const: xml
   WhenAbsent:
     description: What a `json_at` pointer that leads nowhere means.
     oneOf:
@@ -4506,6 +4528,62 @@ $defs:
         to list.
       type: string
       const: empty
+  XmlSettings:
+    description: How an XML document becomes JSON rows. Every key is optional.
+    type: object
+    properties:
+      record:
+        description: |-
+          Which elements are records. `auto` takes the children of the first
+          element down the document that repeats a child name.
+        $ref: "#/$defs/XmlRecord"
+        default: auto
+      arrays:
+        description: When a child element is an array.
+        $ref: "#/$defs/XmlArrays"
+        default: always
+      namespaces:
+        description: How namespaced names are written.
+        $ref: "#/$defs/XmlNamespaces"
+        default: strip
+      soap:
+        description: |-
+          Whether SOAP 1.1 and 1.2 envelopes are unwrapped, so the rows come
+          from inside `Body` and a Fault fails the read as `soap_fault`.
+        type: boolean
+        default: true
+      max_depth:
+        description: The deepest element nesting a document may have.
+        type: integer
+        format: uint
+        minimum: 0
+        default: 64
+    additionalProperties: false
+  XmlRecord:
+    description: "`auto`, or a slash path of local element names such as /feed/entry"
+    type: string
+    pattern: ^(auto|(/[^/]+)+)$
+  XmlArrays:
+    description: When a child element is written as an array.
+    oneOf:
+    - description: Always, so a key's JSON type never changes between one child and two.
+      type: string
+      const: always
+    - description: Only when the name repeats. Readable, but a key's type can change.
+      type: string
+      const: auto
+  XmlNamespaces:
+    description: How a namespaced name is written.
+    oneOf:
+    - description: The local name, with `xmlns` declarations dropped.
+      type: string
+      const: strip
+    - description: The name as sent, prefix and all.
+      type: string
+      const: keep
+    - description: "`{uri}local`."
+      type: string
+      const: expand
   RowBuilderKind:
     description: |-
       A row builder: the shape transform no decoder expresses, applied to each
@@ -4836,6 +4914,12 @@ $defs:
           when_absent: fail
           gzip: false
           header: true
+          xml:
+            record: auto
+            arrays: always
+            namespaces: strip
+            soap: true
+            max_depth: 64
           quoted: false
           builder: null
           content: json
@@ -4884,6 +4968,12 @@ $defs:
           when_absent: fail
           gzip: false
           header: true
+          xml:
+            record: auto
+            arrays: always
+            namespaces: strip
+            soap: true
+            max_depth: 64
           quoted: false
           builder: null
           content: json
@@ -5859,13 +5949,24 @@ $defs:
         format: uint
         minimum: 0
         default: 16777216
+      xml:
+        description: |-
+          How an XML file becomes rows. Read only when the decoder is `xml`,
+          or `auto` and the file ends `.xml`.
+        $ref: "#/$defs/XmlSettings"
+        default:
+          record: auto
+          arrays: always
+          namespaces: strip
+          soap: true
+          max_depth: 64
     additionalProperties: false
   DumpDecoder:
     description: How a dump frames each file.
     oneOf:
     - description: |-
-        By extension: `.jsonl` / `.ndjson` NDJSON, `.json` array, `.csv` CSV;
-        gzip by magic.
+        By extension: `.jsonl` / `.ndjson` NDJSON, `.json` array, `.csv` CSV
+        or `.xml` XML. A gzip file is inflated by its magic.
       type: string
       const: auto
     - description: One JSON object per line.
@@ -5877,6 +5978,9 @@ $defs:
     - description: CSV with a header row.
       type: string
       const: csv
+    - description: XML, one row per record as the `xml` block sets them.
+      type: string
+      const: xml
   TailSpec:
     description: A tailed set of files.
     type: object

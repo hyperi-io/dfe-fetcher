@@ -650,7 +650,8 @@ async fn a_multi_member_gzip_object_is_read_whole() {
 
 /// Every format the block accepts: gzipped JSON lines, plain JSON lines,
 /// a JSON document (an array is one record per element, an object one
-/// record), plain text and gzipped text (each line under `line`).
+/// record), plain text and gzipped text (each line under `line`), and an
+/// XML document (one record, with its element and path under `_xml`).
 #[tokio::test]
 async fn each_format_frames_its_objects_records() {
     let server = MockServer::start().await;
@@ -677,6 +678,11 @@ async fn each_format_frames_its_objects_records() {
             b"first line\n\nsecond line\n".to_vec(),
         ),
         ("textgz/", ObjectStoreFormat::TextGz, gzip(b"zipped line\n")),
+        (
+            "xml/",
+            ObjectStoreFormat::Xml,
+            b"<order><item>a</item><note>b</note></order>".to_vec(),
+        ),
     ];
     let mut prefixes = Vec::new();
     for (pre, format, body) in &cases {
@@ -739,6 +745,14 @@ async fn each_format_frames_its_objects_records() {
             (
                 "object_store.textgz_objects".to_string(),
                 json!({"line": "zipped line"})
+            ),
+            (
+                "object_store.xml_objects".to_string(),
+                json!({
+                    "item": ["a"],
+                    "note": ["b"],
+                    "_xml": {"element": "order", "path": "/order", "index": 0}
+                })
             ),
         ]
     );
@@ -928,6 +942,61 @@ async fn a_failing_object_is_retried_and_then_fails_the_tick() {
             .is_none(),
         "no checkpoint moved"
     );
+}
+
+/// An XML object that is a SOAP Fault, a billion-laughs document or a
+/// truncated file fails the prefix's tick with its own reason. It is read
+/// once, no row lands, and the checkpoint stays put.
+#[tokio::test]
+async fn a_fault_a_hostile_document_and_a_truncated_file_fail_their_unit() {
+    let fault = br#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><soap:Fault><faultcode>soap:Server</faultcode><faultstring>no such order</faultstring></soap:Fault></soap:Body></soap:Envelope>"#;
+    let laughs = br#"<!DOCTYPE l [<!ENTITY a "aaaa"><!ENTITY b "&a;&a;&a;&a;">]><l>&b;</l>"#;
+    let cases: [(&str, &[u8], &str); 3] = [
+        ("a SOAP Fault", fault, "soap fault"),
+        ("a billion-laughs document", laughs, "DOCTYPE"),
+        (
+            "a truncated file",
+            b"<feed><entry><a>x</a></entry><entry><a>y",
+            "ends inside",
+        ),
+    ];
+    for (case, body, needle) in cases {
+        let server = MockServer::start().await;
+        mount_listing(
+            &server,
+            None,
+            listing_page(&[contents("xml/bad.xml", ago(1), 1)], None),
+        )
+        .await;
+        mount_object(&server, "xml/bad.xml", body.to_vec()).await;
+        let (_dir, store) = cursor_store();
+        let (outcome, rows) = run_checkpointed(
+            config(s3_config(
+                &server,
+                vec![prefix("xml/", ObjectStoreFormat::Xml, "feeds")],
+            )),
+            Arc::clone(&store),
+        )
+        .await;
+        let err = outcome.expect_err(case);
+        assert!(err.contains(needle), "{case}: {err}");
+        assert!(rows.is_empty(), "{case}: {rows:?}");
+        assert_eq!(
+            requests_to(&server, &format!("/{BUCKET}/xml/bad.xml"))
+                .await
+                .len(),
+            1,
+            "{case}: a body that is not data is not retried"
+        );
+        assert!(
+            store
+                .get("test.object_store.feeds")
+                .await
+                .expect("read")
+                .is_none(),
+            "{case}: no checkpoint moved"
+        );
+    }
 }
 
 /// A listing the store refuses (403) fails the prefix's tick with the

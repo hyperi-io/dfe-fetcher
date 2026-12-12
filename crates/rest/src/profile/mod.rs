@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use dfe_fetcher_core::UnitShape;
 use dfe_fetcher_core::batch::AccumulateConfig;
+use dfe_fetcher_core::frame::xml::XmlSettings;
 use scalo::SensitiveString;
 use serde::{Deserialize, Serialize};
 
@@ -1294,6 +1295,11 @@ pub enum DecoderKind {
     Lines,
     /// CSV with an optional header row, one object per record.
     Csv,
+    /// XML, one object per record as the `xml` block sets them, streamed. A
+    /// SOAP envelope is unwrapped and a SOAP Fault fails the unit as
+    /// `soap_fault`. The unit cannot use a pager or `fail_when` that reads
+    /// the body.
+    Xml,
 }
 
 impl DecoderKind {
@@ -1406,6 +1412,8 @@ pub struct RowsSpec {
     pub gzip: bool,
     /// The first CSV record is a header naming the columns.
     pub header: bool,
+    /// How an XML body becomes rows (`xml` only).
+    pub xml: XmlSettings,
     /// Each framed row is a JSON string whose content is the row (AWS
     /// Config's `Results`); it is unquoted before it is a row.
     pub quoted: bool,
@@ -1427,6 +1435,7 @@ impl Default for RowsSpec {
             when_absent: WhenAbsent::Fail,
             gzip: false,
             header: true,
+            xml: XmlSettings::default(),
             quoted: false,
             builder: None,
             content: "json".to_owned(),
@@ -3036,7 +3045,7 @@ fn timeout_issue(field: &str, timeout_secs: Option<u64>, rows: &RowsSpec) -> Vec
         Some(0) => vec![Issue::new(field, "must be at least 1")],
         Some(_) if !crate::decode::Decoder::build(rows).is_page_bounded() => vec![Issue::new(
             field,
-            "bounds the whole request, which a streaming decoder (ndjson, json_array, lines) must not be; the client bounds each read instead",
+            "bounds the whole request, which a streaming decoder (ndjson, json_array, lines, xml) must not be; the client bounds each read instead",
         )],
         Some(_) => Vec::new(),
     }
@@ -3274,6 +3283,9 @@ fn rows_issues(field: &str, rows: &RowsSpec) -> Vec<Issue> {
             "only json_at reads a pointer",
         ));
     }
+    if let Err(e) = rows.xml.validate() {
+        issues.push(Issue::new(format!("{field}.xml"), e.to_string()));
+    }
     if rows.builder.is_some_and(RowBuilderKind::folds) {
         issues.push(Issue::new(
             format!("{field}.builder"),
@@ -3434,6 +3446,7 @@ fn decoder_name(d: DecoderKind) -> &'static str {
         DecoderKind::Json => "json",
         DecoderKind::Lines => "lines",
         DecoderKind::Csv => "csv",
+        DecoderKind::Xml => "xml",
     }
 }
 

@@ -35,7 +35,7 @@ discriminator:
 
 The S3 backend runs on the shipped `object_store` profile (`crates/fetcher/profiles/object_store.yaml`), and the `sources.object_store` block below maps onto one instance of it at load, one unit per prefix. The highest `last_modified` (and key) a tick delivered is the prefix's checkpoint, committed once the prefix's whole tick is delivered, and the next listing starts there. So an object is read once while ticks succeed. A tick that fails partway, or a crash before the commit, commits nothing, and the next tick reads again the objects it had already delivered: delivery is at least once, so a consumer that counts records dedupes on `_dfe_fetcher_object.key`. A first tick, with no checkpoint, starts at the start of the scheduler's window: `cursor.default_window_hours` back (one hour by default, or one fetch interval if that is longer), so objects already older than that are never read. A refused listing (401 or 403) fails that prefix's tick and the other prefixes still run. An object that keeps failing is retried per the profile's policy and then fails the prefix's tick, so the checkpoint never advances past it.
 
-Supported object formats: `json_gz`, `jsonl`, `json`, `text_gz`, `text`. Each tick walks the prefix's whole listing (1000 keys a page, at most 1000 pages, past which the unit fails and wants a narrower prefix) and reads at most 1000 objects, oldest first. The remainder waits for the next tick. One S3 backend per block: a second bucket account runs as a `sources.rest` instance of the `object_store` profile with its own key pair.
+Supported object formats: `json_gz`, `jsonl`, `json`, `xml`, `text_gz`, `text`. Each tick walks the prefix's whole listing (1000 keys a page, at most 1000 pages, past which the unit fails and wants a narrower prefix) and reads at most 1000 objects, oldest first. The remainder waits for the next tick. One S3 backend per block: a second bucket account runs as a `sources.rest` instance of the `object_store` profile with its own key pair.
 
 dfe-fetcher only reads. It never writes, modifies, deletes, or lifecycles
 objects, buckets, or containers.
@@ -201,7 +201,7 @@ Field reference (S3 backend):
 | `settle_secs` | Optional, default 300. How old an object must be before it is read, used only where `ListMultipartUploads` is refused (see Multipart Uploads) |
 | `buckets[].bucket` | Bucket name |
 | `buckets[].prefixes[].prefix` | Key prefix to poll (may be empty to scan the whole bucket) |
-| `buckets[].prefixes[].format` | One of `json_gz`, `jsonl`, `json`, `text_gz`, `text` |
+| `buckets[].prefixes[].format` | One of `json_gz`, `jsonl`, `json`, `xml`, `text_gz`, `text`. `xml` gives one JSON row per record element and unwraps a SOAP envelope. A Fault (`soap_fault`), a DOCTYPE, a nest past 64 elements or a file that ends inside an element fails the prefix's tick and the checkpoint stays put |
 | `buckets[].prefixes[].source_tag` | Record source tag (`object_store.<source_tag>`). A tag that names a format or repeats is refused at load |
 | `buckets[].prefixes[].topic` | Optional per-prefix topic override |
 

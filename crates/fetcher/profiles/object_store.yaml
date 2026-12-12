@@ -23,7 +23,8 @@
 # after the start of the day-long window -- are read oldest first, a
 # thousand a tick, each one a manifest item fetched by its key and framed by
 # the format (a gzip member sequence inflates whole, a line that is not
-# JSON lands as a raw-line record, a non-object as `payload`), and every
+# JSON lands as a raw-line record, a non-object as `payload`, an XML
+# document splits into records and a SOAP Fault fails the unit), and every
 # record carries the object envelope under `_dfe_fetcher_object`. Each row
 # is marked with its object's key and `last_modified`, which the driver
 # commits once the row is delivered, so an object is read exactly once and
@@ -95,6 +96,16 @@ endpoints:
       manifest:
         item_request: *object
         rows: { decoder: json, builder: wrap_non_object }
+        key: *key
+        position: *position
+        max_items: 1000
+        add_fields: *envelope
+  - unit: xml
+    lister: s3
+    construct:
+      manifest:
+        item_request: *object
+        rows: { decoder: xml }
         key: *key
         position: *position
         max_items: 1000
