@@ -288,6 +288,59 @@ async fn a_directory_dump_lands_one_snapshot_per_file_with_every_format_and_gzip
     assert_eq!(sizes, [2, 1, 2]);
 }
 
+const CEF: &str = "CEF:0|Acme|Firewall|1.0|100|blocked|5|src=10.0.0.1 act=deny";
+const GELF: &str = r#"{"version":"1.1","host":"web-1","short_message":"disk full","_marker":"m1"}"#;
+
+/// An NDJSON dump read in 16-byte chunks, with autoparse on and off: on, a
+/// line a candidate takes lands as its fields and a plain JSON line as it
+/// came, and off, every line lands as it came.
+#[tokio::test]
+async fn an_autoparsed_dump_lands_the_lines_a_format_takes_as_their_fields() {
+    /// An autoparse block, the dump's lines, and per row the field and value it holds.
+    type Case = (
+        &'static str,
+        &'static [&'static str],
+        &'static [(&'static str, &'static str)],
+    );
+    let cases: [Case; 3] = [
+        (
+            "autoparse: { enabled: true }",
+            &[GELF, r#"{"id":"2"}"#],
+            &[("marker", "m1"), ("id", "2")],
+        ),
+        (
+            "autowash: { enabled: true, candidates: [cef, gelf] }",
+            &[CEF, GELF, r#"{"id":"3"}"#],
+            &[("device_vendor", "Acme"), ("marker", "m1"), ("id", "3")],
+        ),
+        (
+            "",
+            &[GELF, r#"{"id":"2"}"#],
+            &[("_marker", "m1"), ("id", "2")],
+        ),
+    ];
+    for (block, lines, want) in cases {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.ndjson"), lines.join("\n")).unwrap();
+        let yaml = format!("{}{block}\n", instance_yaml(dir.path(), "*.ndjson"));
+        let h = harness(&yaml);
+        let instance: FileInstance =
+            scalo::yaml::from_str(&yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
+        let shape =
+            FileShape::from_instance(&instance, "exp", &Counting::new().as_lease()).unwrap();
+        let d = driver(&h, shape, None);
+        assert_eq!(
+            d.run_tick(None).await.expect("tick").rows,
+            lines.len() as u64
+        );
+        let rows = rows_of(&landed(&h.transport).await);
+        assert_eq!(rows.len(), want.len(), "{block}: {rows:?}");
+        for (row, (field, value)) in rows.iter().zip(want) {
+            assert_eq!(row[field], *value, "{block}: {row}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_idle_tick_emits_nothing_and_commits_nothing() {
     let dir = tempfile::TempDir::new().unwrap();

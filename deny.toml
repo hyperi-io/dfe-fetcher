@@ -21,6 +21,8 @@ ignore = [
 allow = [
     "MIT",
     "Apache-2.0",
+    # ar_archive_writer, a build dependency of psm via stacker via grippo.
+    "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
@@ -54,4 +56,5 @@ highlight = "all"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# The scalo-rs commit Cargo.toml pins, and the grippo-rs commit it pins in turn.
+allow-git = ["https://github.com/hyperi-io/scalo-rs", "https://github.com/hyperi-io/grippo-rs"]

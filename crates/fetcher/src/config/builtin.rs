@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use dfe_fetcher_core::autoparse::AutoparseConfig;
 use dfe_fetcher_rest::profile::{
     AuthKind, InstanceAuth, InstanceWindow, ProfileRef, RestInstance, UnitOverride,
 };
@@ -126,6 +127,7 @@ fn instance(common: Common<'_>, auth: InstanceAuth, vars: BTreeMap<String, Value
         topic: common.topic.to_owned(),
         topic_per_dump_unit: true,
         filter: common.filter.map(str::to_owned),
+        autoparse: AutoparseConfig::default(),
         auth,
         vars,
         units,
@@ -813,6 +815,7 @@ impl ObjectStoreSourceConfig {
                 topic: self.topic.clone(),
                 topic_per_dump_unit: true,
                 filter: self.filter.clone(),
+                autoparse: AutoparseConfig::default(),
                 auth,
                 vars,
                 units,
@@ -1028,6 +1031,7 @@ impl GcpPubsubSourceConfig {
                 topic: self.topic.clone(),
                 topic_per_dump_unit: true,
                 filter: self.filter.clone(),
+                autoparse: AutoparseConfig::default(),
                 auth,
                 vars,
                 units,

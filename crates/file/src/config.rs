@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use dfe_fetcher_core::UnitShape;
+use dfe_fetcher_core::autoparse::AutoparseConfig;
 use dfe_fetcher_core::batch::AccumulateConfig;
 
 use crate::dump::DumpSpec;
@@ -89,6 +90,11 @@ pub struct FileInstance {
     pub topic_per_dump_unit: bool,
     /// CEL keep-filter over each row, hot-reloaded.
     pub filter: Option<String>,
+    /// grippo format detection over each line a tail or an `ndjson` or
+    /// `auto` dump reads. Off by default. `autowash` is the same key in a
+    /// config file.
+    #[serde(alias = "autowash")]
+    pub autoparse: AutoparseConfig,
     /// The units, in tick order.
     pub units: Vec<FileUnit>,
     /// Batch bounds for this instance in place of the deployment's, which
@@ -105,6 +111,7 @@ impl Default for FileInstance {
             topic: String::new(),
             topic_per_dump_unit: true,
             filter: None,
+            autoparse: AutoparseConfig::default(),
             units: Vec::new(),
             accumulate: None,
         }
@@ -121,6 +128,9 @@ impl FileInstance {
         }
         if self.units.is_empty() {
             issues.push("units: at least one unit is required".to_owned());
+        }
+        if let Some((field, problem)) = self.autoparse.problem() {
+            issues.push(format!("{field}: {problem}"));
         }
         let mut seen = BTreeSet::new();
         for (i, unit) in self.units.iter().enumerate() {
@@ -383,6 +393,73 @@ units:
             )
             .is_err()
         );
+    }
+
+    /// Each spelling of the block through the YAML reader: what loads, what
+    /// `validate` then names, and what fails the load.
+    #[test]
+    fn an_autoparse_block_loads_under_either_spelling_and_names_what_is_wrong() {
+        const UNIT: &str = "units: [{ unit: a, dump: { paths: [x] } }]\n";
+        // (block, enabled once loaded, the issue validate names, or the load error)
+        let cases: [(&str, bool, Option<&str>, Option<&str>); 7] = [
+            ("", false, None, None),
+            ("autoparse: { enabled: true }", true, None, None),
+            (
+                "autowash: { enabled: true, candidates: [cef] }",
+                true,
+                None,
+                None,
+            ),
+            (
+                "autoparse: { enabled: false, candidates: [] }",
+                false,
+                None,
+                None,
+            ),
+            (
+                "autoparse: { enabled: true, candidates: [] }",
+                true,
+                Some("autoparse.candidates: is empty"),
+                None,
+            ),
+            (
+                "autowash: { enabled: true, candidates: [nope] }",
+                true,
+                Some("this build has: "),
+                None,
+            ),
+            (
+                "autoparse: { enabled: true }\nautowash: { enabled: true }",
+                true,
+                None,
+                Some("duplicate field `autoparse`"),
+            ),
+        ];
+        for (block, enabled, issue, load_error) in cases {
+            let yaml = format!("topic: t\n{UNIT}{block}\n");
+            let loaded = scalo::yaml::from_str::<FileInstance>(
+                &yaml,
+                "source.yaml",
+                scalo::yaml::Profile::Config,
+            );
+            match (loaded, load_error) {
+                (Err(e), Some(text)) => assert!(e.to_string().contains(text), "{block}: {e}"),
+                (Ok(inst), None) => {
+                    assert_eq!(inst.autoparse.enabled, enabled, "{block}");
+                    let issues = inst.validate();
+                    match issue {
+                        Some(text) => assert!(
+                            issues.iter().any(
+                                |i| i.starts_with("autoparse.candidates: ") && i.contains(text)
+                            ),
+                            "{block}: {issues:?}"
+                        ),
+                        None => assert_eq!(issues, [] as [String; 0], "{block}"),
+                    }
+                }
+                (got, want) => panic!("{block}: got {got:?}, want a load error with {want:?}"),
+            }
+        }
     }
 
     #[test]

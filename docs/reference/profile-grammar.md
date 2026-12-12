@@ -726,6 +726,7 @@ An instance (`sources.rest.<id>`, or a typed block mapped at load) has:
 | `topic` | Topic base. Dump units land on `<topic>-<unit>`. |
 | `topic_per_dump_unit` | `true` by default. `false` lands dump units on `<topic>`, with the incremental units. |
 | `filter` | CEL keep-filter over each row, hot-reloaded. |
+| `autoparse` | Off by default. Parses each `lines` or `ndjson` row a format detects into its fields ([Autoparse](#autoparse)). |
 | `auth` | The mode and its credentials (below). |
 | `vars` | Values the profile's templates read as `vars.*`. |
 | `units` | Per-unit narrowing, keyed by unit name (below). |
@@ -759,6 +760,24 @@ profile endpoint under this name with these overrides, so one endpoint serves
 many buckets or subscriptions, tagged `<connection>.<name>`), `topic` (in
 place of the instance's), `query` and `headers` (merged over the endpoint's),
 `vars` (over the instance's for this unit).
+
+## Autoparse
+
+`autoparse` is a block on a `sources.rest` or `sources.file` instance. With `enabled: true` each line goes through grippo's format detection, and a line a format takes lands as the JSON of its fields in place of the row it would have been. A line no format takes lands exactly as it does with autoparse off.
+
+| Field | Meaning |
+|-------|---------|
+| `enabled` | `false` by default. |
+| `candidates` | The formats to detect, by name. Unset detects `syslog`, `cef`, `leef` and `xml` on a plain-text line and `gelf` on an NDJSON line. A set list applies to both, and an empty list or a name this build lacks fails the load with the names it has. |
+
+- It runs on a REST unit's `lines` and `ndjson` rows, a file tail's lines and an NDJSON dump's lines.
+- It never runs on a unit's listing pages when the unit has a `lookup` or `manifest` (those rows are ids or items), on a `queue` message (it holds the ack id) or on a `quoted` row.
+- A JSON line under a text decoder is left alone, so `{"line": ...}` stays the row for it.
+- A syslog line carrying CEF is reported as `syslog`, with the CEF fields nested under `cef`.
+- The plan is built once per source when its config loads or reloads.
+- `dfe_fetcher_autoparse_hits_total{source,format}` and `dfe_fetcher_autoparse_misses_total{source}` count the lines. The format is a metric label, never a row field.
+
+`autowash` reads as `autoparse` in a config file, for Leeloo (The Fifth Element). A block setting both fails to load, and an environment override is spelt `AUTOPARSE`.
 
 ## Validation
 

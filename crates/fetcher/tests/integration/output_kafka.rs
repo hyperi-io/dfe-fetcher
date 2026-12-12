@@ -164,6 +164,119 @@ async fn test_output_kafka_pipeline_enrichment_roundtrip() {
     assert!(enriched["_timestamp_received"].is_number());
 }
 
+/// An autoparsed tail lands a CEF line in Kafka as its fields and a plain
+/// line as the `{"line": ...}` row it has always been.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_autoparsed_tail_lands_a_format_hit_in_kafka_as_its_fields() {
+    use dfe_fetcher::driver::{Driver, DriverParts, Shape};
+    use dfe_fetcher::emit::Emitter;
+    use dfe_fetcher_core::batch::{Lease, NoLease};
+    use dfe_fetcher_file::{FileInstance, FileShape};
+    use std::io::Write as _;
+
+    let Some((kf, _holder)) = common::acquire_kafka("output-kafka-autoparsed-tail").await else {
+        eprintln!("Skipping: no live Kafka and Docker unavailable for testcontainer");
+        return;
+    };
+    let topic = common::test_topic("integration-autoparse");
+    kf.create_topic(&topic).await;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+    let mut log = std::fs::File::create(dir.path().join("logs").join("fw.log")).unwrap();
+    writeln!(
+        log,
+        "CEF:0|Acme|Firewall|1.0|100|blocked|5|src=10.0.0.1 act=deny"
+    )
+    .unwrap();
+    writeln!(log, "plain text").unwrap();
+    log.flush().unwrap();
+    let yaml = format!(
+        "topic: {topic}\nautoparse: {{ enabled: true }}\nunits:\n  - unit: logs\n    tail:\n      include: [\"{0}/logs/*.log\"]\n      data_dir: \"{0}/state\"\n      glob_minimum_cooldown_ms: 50\n      decoder: line\n",
+        dir.path().display()
+    );
+    let instance: FileInstance =
+        scalo::yaml::from_str(&yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
+
+    let mut config = Config::default();
+    config.output = OutputConfig {
+        output_type: "kafka".to_string(),
+        kafka: Some(kf.to_scalo_config()),
+        grpc: None,
+        topic_suffix: Some(String::new()),
+        ..Default::default()
+    };
+    config.dlq.enabled = false;
+    config.sources.file.insert("fw".into(), instance.clone());
+    let shared = SharedConfig::new(config.clone());
+    let metrics = Arc::new(Metrics::new());
+    let output = dfe_fetcher::output::OutputManager::new(&shared.get().output, &shared.get().kafka)
+        .await
+        .unwrap_or_else(|e| panic!("OutputManager init against {}: {e}", kf.brokers));
+    let state = Arc::new(
+        PipelineState::new(
+            shared.clone(),
+            Arc::clone(&metrics),
+            Some(output),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .expect("pipeline state"),
+    );
+
+    let lease: Arc<dyn Lease> = Arc::new(NoLease);
+    let shape = FileShape::from_instance(&instance, "fw", &lease).unwrap();
+    let store = dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().join("cursors").to_str().unwrap(),
+    )
+    .unwrap();
+    let driver = Driver::new(DriverParts {
+        shape: Shape::File(Box::new(shape)),
+        connection_id: "fw".into(),
+        instance_id: "inst".into(),
+        shared_config: shared,
+        emitter: Emitter::new(
+            Arc::clone(&state),
+            Arc::clone(&metrics),
+            config.accumulate.in_flight,
+        ),
+        pressure: None,
+        memory_guard: Arc::clone(state.memory_guard()),
+        checkpoints: Some(Arc::new(store)),
+        metrics: Arc::clone(&metrics),
+        shutdown: tokio_util::sync::CancellationToken::new(),
+    });
+    let mut tailed = 0;
+    for _ in 0..100 {
+        tailed += driver.run_tick(None).await.expect("tick").rows;
+        if tailed >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    if let Shape::File(shape) = driver.shape() {
+        shape.stop().await;
+    }
+    assert_eq!(tailed, 2, "both lines tailed");
+
+    let hit = |r: &Value| r["device_vendor"] == "Acme" && r.get("line").is_none();
+    let miss = |r: &Value| r["line"] == "plain text";
+    let group = format!("integration-autoparse-{}", Utc::now().timestamp_millis());
+    let frames = common::consume_until(
+        &kf,
+        &topic,
+        &group,
+        ConsumeCeilings::default(),
+        "the CEF line as its fields and the plain line as a line row",
+        |frames| records(frames).any(|r| hit(&r)) && records(frames).any(|r| miss(&r)),
+    )
+    .await;
+    let row = records(&frames)
+        .find(hit)
+        .expect("the read returns only once the hit is in");
+    assert_eq!(row["src"], "10.0.0.1", "{row}");
+    assert_eq!(row["_source_fetcher"], "fw.logs", "{row}");
+}
+
 /// A record routed to a bus destination that names a topic lands on that
 /// topic with the output's suffix, not on the topic of the source that
 /// fetched it. The engine composes a route as exactly this: a destination

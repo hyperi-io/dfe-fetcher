@@ -24,6 +24,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use serde_json::value::RawValue;
 
+use dfe_fetcher_core::autoparse::{Autoparsers, OFF};
 use dfe_fetcher_core::error::{Error, Result};
 use dfe_fetcher_core::frame::scan::trim_line;
 use dfe_fetcher_core::frame::{
@@ -121,13 +122,29 @@ impl Decoder {
     /// with one open row bounded by `max_page_bytes`; page-bounded ones read
     /// the body whole under the same bound first.
     pub fn frame<'a>(&'a self, body: ByteStream<'a>, max_page_bytes: usize) -> RowBytes<'a> {
+        self.frame_with(body, max_page_bytes, &OFF)
+    }
+
+    /// [`Decoder::frame`], with each NDJSON or text line parsed by `autoparse`.
+    pub fn frame_with<'a>(
+        &'a self,
+        body: ByteStream<'a>,
+        max_page_bytes: usize,
+        autoparse: &Autoparsers,
+    ) -> RowBytes<'a> {
+        let lines = |wrap| {
+            LineFramer::new(wrap)
+                .bounded(max_page_bytes)
+                .autoparsed(autoparse)
+        };
         match self {
-            Decoder::Ndjson => stream_framed(body, LineFramer::new(false).bounded(max_page_bytes)),
-            Decoder::Lines => stream_framed(body, LineFramer::new(true).bounded(max_page_bytes)),
+            Decoder::Ndjson => stream_framed(body, lines(false)),
+            Decoder::Lines => stream_framed(body, lines(true)),
             Decoder::JsonArray => {
                 stream_framed(body, ArrayFramer::default().bounded(max_page_bytes))
             }
-            Decoder::Gzip(inner) => inner.frame(gunzip(body), max_page_bytes),
+            Decoder::Gzip(inner) => inner.frame_with(gunzip(body), max_page_bytes, autoparse),
+            // A quoted row is a JSON string to unquote, never a line to parse.
             Decoder::Quoted(inner) => inner
                 .frame(body, max_page_bytes)
                 .map(|row| row.and_then(|row| unquote(&row)))
@@ -173,9 +190,19 @@ impl Decoder {
     /// Returns [`Error::Decode`] when the page does not have the shape the
     /// decoder expects (not an array at the pointer, malformed CSV).
     pub fn frame_page(&self, page: &Bytes) -> Result<Vec<Bytes>> {
+        self.frame_page_with(page, &OFF)
+    }
+
+    /// [`Decoder::frame_page`], with each NDJSON or text line parsed by
+    /// `autoparse`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Decoder::frame_page`].
+    pub fn frame_page_with(&self, page: &Bytes, autoparse: &Autoparsers) -> Result<Vec<Bytes>> {
         match self {
-            Decoder::Ndjson => Ok(split_lines(page, false)),
-            Decoder::Lines => Ok(split_lines(page, true)),
+            Decoder::Ndjson => Ok(split_lines(page, false, autoparse)),
+            Decoder::Lines => Ok(split_lines(page, true, autoparse)),
             Decoder::JsonArray => split_array(page, 0, page.len()),
             Decoder::JsonAt { at, when_absent } => match raw_at(page, at, *when_absent)? {
                 Some((start, end)) => split_array(page, start, end),
@@ -195,7 +222,7 @@ impl Decoder {
                 }
             }
             Decoder::Csv { header } => csv_rows(page, *header),
-            Decoder::Gzip(inner) => inner.frame_page(page),
+            Decoder::Gzip(inner) => inner.frame_page_with(page, autoparse),
             Decoder::Quoted(inner) => inner
                 .frame_page(page)?
                 .iter()

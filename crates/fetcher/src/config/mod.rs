@@ -37,6 +37,7 @@ pub use shared::SharedConfig;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use dfe_fetcher_core::autoparse::explain_duplicate;
 use dfe_fetcher_core::batch::AccumulateConfig;
 use dfe_fetcher_core::envelope::OversizePolicy;
 use dfe_fetcher_core::secret::spec_issue;
@@ -413,9 +414,11 @@ impl Config {
         // file over one mistyped value, leaving a fetcher with no sources
         // enabled that reports healthy and fetches nothing. Every field is
         // `#[serde(default)]`, so an absent config file deserialises cleanly.
-        let mut config: Config = cfg
-            .unmarshal()
-            .map_err(|e| Error::Config(format!("failed to parse configuration: {e}")))?;
+        let mut config: Config = cfg.unmarshal().map_err(|e| {
+            Error::Config(explain_duplicate(format!(
+                "failed to parse configuration: {e}"
+            )))
+        })?;
 
         // Store config path for reload support
         config.config_path = config_path.map(String::from);
@@ -493,8 +496,8 @@ impl Config {
     ///
     /// Returns an error when `content` is not valid YAML for the config.
     pub fn parse_yaml(content: &str, origin: &str) -> Result<(Self, Vec<String>)> {
-        let loaded =
-            scalo::yaml::from_str_reporting(content, origin, scalo::yaml::Profile::Config)?;
+        let loaded = scalo::yaml::from_str_reporting(content, origin, scalo::yaml::Profile::Config)
+            .map_err(|e| Error::Config(explain_duplicate(format!("YAML parse error: {e}"))))?;
         Ok((loaded.value, loaded.unknown_keys))
     }
 
@@ -1085,10 +1088,10 @@ fn apply_nested_env(config: &mut Config) -> Result<()> {
             }
         }
         if !retry {
-            return Err(Error::Config(format!(
+            return Err(Error::Config(explain_duplicate(format!(
                 "failed to apply {ENV_PREFIX} environment overrides: {}",
                 without_values(&causes)
-            )));
+            ))));
         }
     }
 }
@@ -6587,6 +6590,60 @@ kafka:
                 let cfg = Config::load_from_file(path).unwrap();
                 assert_eq!(cfg.unknown_keys, ["sources.okta.enabeld"], "{label}");
                 assert_eq!(cfg.config_path.as_deref(), Some(path), "{label}");
+            });
+        }
+    }
+
+    /// `autowash` is a file spelling: an environment override has to say
+    /// AUTOPARSE, because the env merge lays the override over the config
+    /// written back under `autoparse`. A load that sets both names both.
+    #[test]
+    fn autowash_is_a_file_spelling_and_setting_both_names_both() {
+        const SOURCE: &str = "sources:\n  file:\n    fw:\n      topic: fw\n      \
+                              units: [{ unit: a, dump: { paths: [x] } }]\n";
+        // A file block, its env override, and enabled once loaded or the error it fails with.
+        type Case<'a> = (
+            &'a str,
+            &'a [(&'a str, &'a str)],
+            std::result::Result<bool, &'a str>,
+        );
+        let cases: [Case; 5] = [
+            ("autowash: { enabled: true }", &[], Ok(true)),
+            ("autoparse: { enabled: false }", &[], Ok(false)),
+            (
+                "autowash: { enabled: false }",
+                &[("DFE_FETCHER_SOURCES__FILE__FW__AUTOPARSE__ENABLED", "true")],
+                Ok(true),
+            ),
+            (
+                "autoparse: { enabled: false }",
+                &[("DFE_FETCHER_SOURCES__FILE__FW__AUTOWASH__ENABLED", "true")],
+                Err("duplicate field `autoparse`"),
+            ),
+            (
+                "autoparse: { enabled: true }\n      autowash: { enabled: true }",
+                &[],
+                Err("duplicate field `autoparse`"),
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let path_text = path.to_str().unwrap();
+        for (block, env, want) in cases {
+            std::fs::write(&path, format!("{SOURCE}      {block}\n")).unwrap();
+            with_env(env, || match (Config::load_from_file(path_text), want) {
+                (Ok(cfg), Ok(enabled)) => {
+                    assert_eq!(cfg.sources.file["fw"].autoparse.enabled, enabled, "{block}");
+                }
+                (Err(e), Err(text)) => {
+                    let message = e.to_string();
+                    assert!(message.contains(text), "{block}: {message}");
+                    assert!(
+                        message.contains("`autowash`") && message.contains("AUTOPARSE"),
+                        "{block}: {message}"
+                    );
+                }
+                (got, want) => panic!("{block} {env:?}: got {got:?}, want {want:?}"),
             });
         }
     }

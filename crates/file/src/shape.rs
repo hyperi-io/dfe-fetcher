@@ -21,6 +21,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 
+use dfe_fetcher_core::autoparse::Autoparsers;
 use dfe_fetcher_core::batch::Lease;
 use dfe_fetcher_core::checkpoint::CheckpointValue;
 use dfe_fetcher_core::error::{Error, Result};
@@ -101,6 +102,7 @@ impl FileShape {
         if !issues.is_empty() {
             return Err(Error::Config(issues.join("; ")));
         }
+        let autoparse = Autoparsers::build(&instance.autoparse, connection_id)?;
         let mut bound = Vec::with_capacity(instance.units.len());
         for spec in &instance.units {
             let shape = spec.unit_shape();
@@ -115,7 +117,7 @@ impl FileShape {
             if spec.dump.is_some() {
                 unit.snapshot_scope = SnapshotScope::Item;
             }
-            let kind = build_unit(spec, lease)?;
+            let kind = build_unit(spec, lease, &autoparse)?;
             bound.push(Bound { unit, kind });
         }
         let units = bound.iter().map(|b| b.unit.clone()).collect();
@@ -168,21 +170,22 @@ impl FileShape {
     }
 }
 
-fn build_unit(spec: &FileUnit, lease: &Arc<dyn Lease>) -> Result<UnitKind> {
+fn build_unit(
+    spec: &FileUnit,
+    lease: &Arc<dyn Lease>,
+    autoparse: &Autoparsers,
+) -> Result<UnitKind> {
     if let Some(dump) = &spec.dump {
-        return Ok(UnitKind::Dump(Box::new(FileDump::new(
-            &spec.unit,
-            dump.clone(),
-            Arc::clone(lease),
-        ))));
+        return Ok(UnitKind::Dump(Box::new(
+            FileDump::new(&spec.unit, dump.clone(), Arc::clone(lease)).autoparsed(autoparse),
+        )));
     }
     #[cfg(feature = "tail")]
     if let Some(tail) = &spec.tail {
-        return Ok(UnitKind::Tail(Box::new(crate::tail::FileTail::new(
-            &spec.unit,
-            tail.clone(),
-            Arc::clone(lease),
-        )?)));
+        return Ok(UnitKind::Tail(Box::new(
+            crate::tail::FileTail::new(&spec.unit, tail.clone(), Arc::clone(lease))?
+                .autoparsed(autoparse),
+        )));
     }
     Err(Error::Config(format!(
         "unit `{}`: the file tailer is not built into this binary; build with `--features {TAIL_FEATURE}`",

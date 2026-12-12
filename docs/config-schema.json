@@ -3690,6 +3690,14 @@
           ],
           "default": null
         },
+        "autoparse": {
+          "description": "grippo format detection over each `ndjson` or `lines` row. Off by\ndefault. `autowash` is the same key in a config file.",
+          "$ref": "#/$defs/AutoparseConfig",
+          "default": {
+            "enabled": false,
+            "candidates": null
+          }
+        },
         "auth": {
           "description": "Credential kind and refs.",
           "$ref": "#/$defs/InstanceAuth",
@@ -5943,6 +5951,29 @@
         }
       ]
     },
+    "AutoparseConfig": {
+      "description": "One instance's `autoparse` block.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Detect each line's format and send the fields it holds. Off by default.",
+          "type": "boolean",
+          "default": false
+        },
+        "candidates": {
+          "description": "The grippo formats tried, in order. Unset takes `[syslog, cef, leef,\nxml]` for a text line and `[gelf]` for an NDJSON line.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
     "InstanceAuth": {
       "description": "The identity half of the auth axis: the mode picked and its credentials.\n\nSecret fields are credential specs (`vault:<mount>/data/<path>:<key>` and\nits `bao:` and `openbao:` spellings, `env:VAR`, `file:<path>`, or a\nliteral) resolved when first used.",
       "type": "object",
@@ -6628,6 +6659,14 @@
             "null"
           ],
           "default": null
+        },
+        "autoparse": {
+          "description": "grippo format detection over each line a tail or an `ndjson` or\n`auto` dump reads. Off by default. `autowash` is the same key in a\nconfig file.",
+          "$ref": "#/$defs/AutoparseConfig",
+          "default": {
+            "enabled": false,
+            "candidates": null
+          }
         },
         "units": {
           "description": "The units, in tick order.",
@@ -7461,6 +7500,24 @@
           "description": "Why this peer can't do the profile, logged once at startup.",
           "type": "string",
           "default": ""
+        },
+        "extends": {
+          "description": "Published configurations to add: `mozilla-modern`,\n`mozilla-intermediate` or `iana-recommended`.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "integer"
+                ]
+              }
+            }
+          ],
+          "default": []
         },
         "versions": {
           "description": "Versions to add, such as `tls12`.",

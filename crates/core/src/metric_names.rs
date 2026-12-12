@@ -56,6 +56,10 @@ pub const SNAPSHOT_ROWS_TOTAL: &str = "dfe_fetcher_snapshot_rows_total";
 pub const SNAPSHOT_ROWS_OVERSIZE_TOTAL: &str = "dfe_fetcher_snapshot_rows_oversize_total";
 /// Dumps by `store` and `status` (`complete|aborted`).
 pub const SNAPSHOTS_TOTAL: &str = "dfe_fetcher_snapshots_total";
+/// Lines autoparse turned into fields, by `source` and the `format` that took them.
+pub const AUTOPARSE_HITS_TOTAL: &str = "dfe_fetcher_autoparse_hits_total";
+/// Lines autoparse left as they came, labelled `source`.
+pub const AUTOPARSE_MISSES_TOTAL: &str = "dfe_fetcher_autoparse_misses_total";
 /// Provider quota headers surfaced as gauges: `dfe_fetcher_api_quota_<name>`,
 /// labelled `source`; `<name>` comes from the profile's bounded `quota.headers`.
 pub const API_QUOTA_PREFIX: &str = "dfe_fetcher_api_quota_";
@@ -79,6 +83,8 @@ pub const ALL: &[&str] = &[
     SNAPSHOT_ROWS_TOTAL,
     SNAPSHOT_ROWS_OVERSIZE_TOTAL,
     SNAPSHOTS_TOTAL,
+    AUTOPARSE_HITS_TOTAL,
+    AUTOPARSE_MISSES_TOTAL,
 ];
 
 #[cfg(test)]
