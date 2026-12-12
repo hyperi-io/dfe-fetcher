@@ -1,0 +1,4 @@
+
+{"name":"id","type":"UInt64"}
+
+{"name":"ts","type":"DateTime('UTC')"}

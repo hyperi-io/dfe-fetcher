@@ -1,0 +1,2 @@
+{"name":"ts","type":"DateTime64(3, 'UTC')"}
+{"name":"id","type":"LowCardinality(Nullable(String))"}

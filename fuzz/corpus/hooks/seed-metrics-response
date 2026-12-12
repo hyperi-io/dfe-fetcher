@@ -1,0 +1,1 @@
+{"MetricDataResults":[{"Id":"q1","Timestamps":[1709424300.0],"Values":[7.0]},{"Id":"q0","Timestamps":[1709424000.0,1709424300.0],"Values":[45.2,62.1]},{"Id":"q9","Timestamps":[1.0],"Values":[]},{"Id":"x","Timestamps":[1e300],"Values":[1.0]}]}

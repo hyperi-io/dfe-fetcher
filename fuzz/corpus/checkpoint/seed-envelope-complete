@@ -1,0 +1,4 @@
+{"kind":"begin","snapshot_id":"01890000-0000-7000-8000-000000000001","snapshot_at":"2026-01-01T00:00:00.000Z","timestamp":"2026-01-01T00:00:00.000Z","store":"c.u","seq":0,"total":2}
+{"kind":"row","snapshot_id":"01890000-0000-7000-8000-000000000001","snapshot_at":"2026-01-01T00:00:00.000Z","timestamp":"2026-01-01T00:00:00.000Z","store":"c.u","seq":0,"record":{"a":1}}
+{"kind":"oversize","snapshot_id":"01890000-0000-7000-8000-000000000001","snapshot_at":"2026-01-01T00:00:00.000Z","timestamp":"2026-01-01T00:00:00.000Z","store":"c.u","seq":1,"bytes":99,"row_key":"k"}
+{"kind":"end","snapshot_id":"01890000-0000-7000-8000-000000000001","snapshot_at":"2026-01-01T00:00:00.000Z","timestamp":"2026-01-01T00:00:00.000Z","store":"c.u","seq":2,"row_count":2,"completed_at":"2026-01-01T00:00:01.000Z"}

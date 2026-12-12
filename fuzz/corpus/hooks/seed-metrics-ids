@@ -1,0 +1,1 @@
+[{"Namespace":"AWS/EC2","MetricName":"CPU","Dimensions":[{"Name":"a","Value":"b"}]},5,null]
