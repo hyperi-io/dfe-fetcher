@@ -2065,7 +2065,6 @@ dependencies = [
  "hex",
  "hmac",
  "http",
- "itoa",
  "jsonwebtoken",
  "metrics",
  "metrics-util",

@@ -476,7 +476,7 @@ pub fn glob_base(pattern: &str) -> PathBuf {
         }
         base.push(component);
     }
-    if base.as_os_str().is_empty() {
+    if base.is_empty() {
         base.push(".");
     }
     base

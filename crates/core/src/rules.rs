@@ -318,9 +318,9 @@ fn may_carry(payload: &[u8], key: &str) -> bool {
 
 /// Add `fields` to the row so no key appears twice: each takes the added value
 /// in place, every value the row brought under it parked. Every other member
-/// keeps its bytes. `None` when the bytes are not a JSON object `serde_json`
-/// would read.
-fn add_without_duplicates(payload: &[u8], fields: &[(String, Value)]) -> Option<Bytes> {
+/// keeps its bytes, and a row the edits leave as it came is returned uncopied.
+/// `None` when the bytes are not a JSON object `serde_json` would read.
+fn add_without_duplicates(payload: &Bytes, fields: &[(String, Value)]) -> Option<Bytes> {
     let mut index = KeyIndex::new();
     let mut members = index.read(payload).ok()?;
     members.check().ok()?;
@@ -339,7 +339,7 @@ fn add_without_duplicates(payload: &[u8], fields: &[(String, Value)]) -> Option<
         Spliced::Written(_) => None,
         Spliced::Unchanged(same) => Some(same),
     };
-    Some(unchanged.map_or_else(|| Bytes::from(out), Bytes::copy_from_slice))
+    Some(unchanged.map_or_else(|| Bytes::from(out), |same| payload.slice_ref(same)))
 }
 
 #[cfg(test)]
