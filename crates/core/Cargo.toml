@@ -35,7 +35,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 smallvec = { workspace = true, features = ["serde"] }
 thiserror = { workspace = true }
-# Clock types and a once-cell only: docs/architecture.md "Negative invariants".
+# Clock types and a once-cell only, never a runtime.
 tokio = { workspace = true, features = ["sync", "time"] }
 uuid = { workspace = true, features = ["v7", "serde"] }
 
