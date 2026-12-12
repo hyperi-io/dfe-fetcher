@@ -26,6 +26,10 @@ use dfe_fetcher_core::frame::framed;
 pub use dfe_fetcher_core::frame::{LeasedBlock, LineFramer};
 use dfe_fetcher_core::{Mark, Row, RowStream};
 
+/// Largest row an engine may hand over, the file dump's default and MongoDB's
+/// document limit. A longer line fails the stream before it is buffered.
+pub const MAX_ROW_BYTES: usize = 16 * 1024 * 1024;
+
 /// The keyset mark of a row: its `keys` columns, in order.
 ///
 /// # Errors
@@ -55,7 +59,7 @@ pub fn rows_of_blocks(
     blocks: BoxStream<'_, Result<LeasedBlock>>,
     keys: Option<Arc<[String]>>,
 ) -> RowStream<'_> {
-    framed(blocks, LineFramer::new(false))
+    framed(blocks, LineFramer::new(false).bounded(MAX_ROW_BYTES))
         .map(move |line| {
             let line = line?;
             let mark = match &keys {
@@ -122,5 +126,16 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(&rows[1].payload[..], b"{\"id\":2}");
         assert!(rows.iter().all(|r| r.mark.is_none()));
+    }
+
+    /// A row past the cap fails the stream before it is buffered.
+    #[tokio::test]
+    async fn a_row_past_the_cap_fails_the_stream() {
+        let l: Arc<dyn Lease> = Arc::new(NoLease);
+        let big = vec![b'x'; MAX_ROW_BYTES + 1];
+        let blocks = futures::stream::iter(vec![Ok(LeasedBlock::new(Bytes::from(big), l))]).boxed();
+        let mut rows = rows_of_blocks(blocks, None);
+        let err = rows.next().await.unwrap().unwrap_err();
+        assert!(matches!(err, Error::OversizePage { .. }), "{err}");
     }
 }

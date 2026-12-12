@@ -62,6 +62,9 @@ use crate::lines::{LeasedBlock, rows_of_blocks};
 use crate::secret::Secret;
 use crate::store::{Dialect, Store};
 
+/// Largest `DESCRIBE` answer read, room for tens of thousands of columns.
+const MAX_DESCRIBE_BYTES: usize = 1024 * 1024;
+
 /// The framework error for a ClickHouse failure: the server's own code
 /// decides the class.
 fn ch_error(e: clickhouse::error::Error) -> Error {
@@ -264,13 +267,19 @@ impl ChStore {
         self.key_types
             .get_or_try_init(|| async {
                 let client = self.client().await?;
-                let body = client
+                let mut cursor = client
                     .query_raw(&format!("DESCRIBE ({})", self.query))
                     .fetch_bytes("JSONEachRow")
-                    .map_err(ch_error)?
-                    .collect()
-                    .await
                     .map_err(ch_error)?;
+                let mut body = Vec::new();
+                while let Some(chunk) = cursor.next().await.map_err(ch_error)? {
+                    if body.len() + chunk.len() > MAX_DESCRIBE_BYTES {
+                        return Err(Error::Decode(format!(
+                            "DESCRIBE answer passed {MAX_DESCRIBE_BYTES} bytes"
+                        )));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
                 let described: Vec<Described> = body
                     .split(|b| *b == b'\n')
                     .filter(|line| !line.is_empty())

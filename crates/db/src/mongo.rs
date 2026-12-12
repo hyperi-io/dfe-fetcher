@@ -474,6 +474,35 @@ mod tests {
         .unwrap()
     }
 
+    /// MongoDB stores documents up to 100 levels deep, and the deepest one
+    /// converts on a 2 MiB stack, the size of a Tokio worker's.
+    #[test]
+    fn a_deeply_nested_document_converts() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                for depth in [1_usize, 100] {
+                    let mut doc = doc! { "leaf": 1 };
+                    for _ in 1..depth {
+                        doc = doc! { "k": doc };
+                    }
+                    let expected = format!(
+                        "{}{{\"leaf\":1}}{}",
+                        "{\"k\":".repeat(depth - 1),
+                        "}".repeat(depth - 1)
+                    );
+                    assert_eq!(
+                        json_of(doc).unwrap(),
+                        expected.into_bytes(),
+                        "depth {depth}"
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn a_document_lands_as_relaxed_extended_json_and_its_id_round_trips() {
         let oid = ObjectId::new();
