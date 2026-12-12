@@ -370,6 +370,81 @@ async fn a_restart_resumes_from_the_committed_offsets_and_a_rotation_loses_nothi
     );
 }
 
+const CEF: &str = "CEF:0|Acme|Firewall|1.0|100|blocked|5|src=10.0.0.1 act=deny";
+const GELF: &str = r#"{"version":"1.1","host":"web-1","short_message":"disk full","_marker":"m1"}"#;
+
+/// Each decoder with autoparse on and off over a line a format takes and one
+/// none does: on, the first lands as its fields and the second as it would
+/// with autoparse off, and off, both land as they always have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_autoparsed_tail_lands_the_lines_a_format_takes_as_their_fields() {
+    /// A decoder, an autoparse block, the lines, and per landed row the field and value it holds.
+    type Case = (
+        &'static str,
+        &'static str,
+        [&'static str; 2],
+        [(&'static str, &'static str); 2],
+    );
+    let cases: [Case; 4] = [
+        (
+            "line",
+            "autoparse: { enabled: true }",
+            [CEF, "plain text"],
+            [("device_vendor", "Acme"), ("line", "plain text")],
+        ),
+        (
+            "ndjson",
+            "autowash: { enabled: true }",
+            [GELF, r#"{"n":"1"}"#],
+            [("marker", "m1"), ("n", "1")],
+        ),
+        (
+            "line",
+            "autoparse: { enabled: false }",
+            [CEF, "plain text"],
+            [("line", CEF), ("line", "plain text")],
+        ),
+        (
+            "ndjson",
+            "",
+            [GELF, r#"{"n":"1"}"#],
+            [("_marker", "m1"), ("n", "1")],
+        ),
+    ];
+    for (decoder, block, lines, want) in cases {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        append(&dir.path().join("logs").join("app.log"), &lines);
+        let yaml = format!(
+            "{}      decoder: {decoder}\n{block}\n",
+            instance_yaml(dir.path())
+        );
+        let h = harness(&yaml);
+        let instance: FileInstance =
+            scalo::yaml::from_str(&yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
+        let lease: Arc<dyn Lease> = Arc::new(NoLease);
+        let shape = FileShape::from_instance(&instance, "app", &lease).unwrap();
+        let d = driver(&h, shape, cursor_store(&dir.path().join("cursors")));
+        let mut tailed = 0;
+        for _ in 0..100 {
+            tailed += d.run_tick(None).await.expect("tick").rows;
+            if tailed >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if let Shape::File(shape) = &d.shape() {
+            shape.stop().await;
+        }
+        let frames = landed(&h.transport).await;
+        assert_eq!(frames.len(), 2, "{decoder} {block}: {frames:?}");
+        for ((_, row), (field, value)) in frames.iter().zip(want) {
+            assert_eq!(row[field], value, "{decoder} {block}: {row}");
+            assert_eq!(row["_source_fetcher"], "app.logs", "{row}");
+        }
+    }
+}
+
 /// A tail with no `data_dir` loads, and its checkpoint file lands in a
 /// directory of its own beside the unit's cursor file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -209,6 +209,7 @@ A cursor directory with no volume behind it loses every cursor on a restart. The
 | `dfe_fetcher_fetch_pressure_ratio` | Below 1. At 1 every fetch slot is busy |
 | `dfe_fetcher_tail_pages_full_total` | Rises rarely. A steady rise means a tail is falling behind |
 | `dfe_fetcher_api_errors_total{source,code}` | Flat. A rise is a provider failing calls, by status class |
+| `dfe_fetcher_autoparse_hits_total{source,format}`, `dfe_fetcher_autoparse_misses_total{source}` | Hits track the share of lines in a known format. All misses on a source with autoparse on means none of its lines are in a format it detects ([Autoparse](reference/profile-grammar.md#autoparse)) |
 
 ## Related
 

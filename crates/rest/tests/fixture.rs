@@ -587,6 +587,77 @@ async fn ndjson_edge_cases_over_http() {
     );
 }
 
+/// A CEF line, a plain line and a GELF line under each line decoder, with
+/// autoparse on and off: on, a line a decoder's candidates take arrives as its
+/// fields and every other line as it would with autoparse off.
+#[tokio::test]
+async fn an_autoparsed_instance_turns_the_lines_a_format_takes_into_fields() {
+    const CEF: &str = "CEF:0|Acme|Firewall|1.0|100|blocked|5|src=10.0.0.1 act=deny";
+    const GELF: &str =
+        r#"{"version":"1.1","host":"web-1","short_message":"disk full","_marker":"m1"}"#;
+    // A row as the field it must hold, or as the exact bytes it must be.
+    enum Want {
+        Holds(&'static str, &'static str),
+        Is(String),
+    }
+    let fx = common::start().await;
+    let p = format!(
+        "{PLAIN}endpoints:\n  - {{ unit: text, path: /ndjson/mixed.log, rows: {{ decoder: lines }} }}\n  - {{ unit: json, path: /ndjson/mixed.log, rows: {{ decoder: ndjson }} }}\n"
+    );
+    let wrapped = |line: &str| serde_json::json!({ "line": line }).to_string();
+    let off_text = [
+        Want::Is(wrapped(CEF)),
+        Want::Is(wrapped("a plain line")),
+        Want::Is(wrapped(GELF)),
+    ];
+    let off_json = [
+        Want::Is(CEF.into()),
+        Want::Is("a plain line".into()),
+        Want::Is(GELF.into()),
+    ];
+    // (autoparse block, unit, the three rows)
+    let cases: [(&str, &str, [Want; 3]); 4] = [
+        (
+            "autoparse: { enabled: true }",
+            "text",
+            [
+                Want::Holds("device_vendor", "Acme"),
+                Want::Is(wrapped("a plain line")),
+                Want::Is(wrapped(GELF)),
+            ],
+        ),
+        (
+            "autowash: { enabled: true }",
+            "json",
+            [
+                Want::Is(CEF.into()),
+                Want::Is("a plain line".into()),
+                Want::Holds("marker", "m1"),
+            ],
+        ),
+        ("autoparse: { enabled: false }", "text", off_text),
+        ("", "json", off_json),
+    ];
+    for (block, unit, want) in cases {
+        let s = shape(&fx, &p, &format!("{BEARER_INSTANCE}{block}\n"));
+        let rows = fetch_rows(&s, unit, None).await.unwrap();
+        assert_eq!(rows.len(), 3, "{block} {unit}");
+        for (row, want) in rows.iter().zip(want) {
+            match want {
+                Want::Holds(field, value) => {
+                    let parsed: Value = serde_json::from_slice(&row.payload).unwrap();
+                    assert_eq!(parsed[field], value, "{block} {unit}: {parsed}");
+                }
+                Want::Is(text) => assert_eq!(
+                    std::str::from_utf8(&row.payload).unwrap(),
+                    text,
+                    "{block} {unit}"
+                ),
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_json_array_root_streams_and_a_dump_unit_lands_on_the_topic_its_instance_names() {
     let fx = common::start().await;

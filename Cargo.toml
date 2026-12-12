@@ -34,8 +34,9 @@ dfe-fetcher-rest = { path = "crates/rest" }
 dfe-fetcher-db = { path = "crates/db" }
 dfe-fetcher-file = { path = "crates/file" }
 
-# Moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.75, <3", default-features = false }
+# A scalo-rs commit until a scalo release carries grippo's public Fields::write_json.
+# Back on a version range, its floor moves with `release.helm.library` in .hyperi-ci.yaml.
+scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "de115823a8128bd5e1021b47582b218c283172e1", version = "0.0.0", default-features = false }
 # scalo's range, so its `SensitiveString` impl and our derives share one `JsonSchema` trait.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order"] }
 
