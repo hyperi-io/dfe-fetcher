@@ -1,0 +1,7 @@
+target
+artifacts
+coverage
+# Only the hand-picked seeds and the crash regressions are committed.
+corpus/*/*
+!corpus/*/seed-*
+!corpus/*/crash-*

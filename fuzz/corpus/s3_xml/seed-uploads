@@ -1,0 +1,2 @@
+<ListMultipartUploadsResult><IsTruncated>true</IsTruncated><NextKeyMarker>k</NextKeyMarker><NextUploadIdMarker>u</NextUploadIdMarker>
+<Upload><Key>a</Key><Initiated>2026-05-20T10:00:00.000Z</Initiated></Upload><Upload><Key>b</Key><Initiated>2026-05-19T10:00:00.000Z</Initiated></Upload></ListMultipartUploadsResult>

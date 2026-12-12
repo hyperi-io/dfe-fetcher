@@ -164,6 +164,41 @@ struct Described {
     ty: String,
 }
 
+/// The placeholder type of each of `columns`, read from a `DESCRIBE` answer in
+/// `JSONEachRow`.
+///
+/// # Errors
+///
+/// Returns [`Error::Decode`] when a line is not a described column, and
+/// [`Error::Config`] when a column is not in the answer.
+pub fn key_placeholder_types(body: &[u8], columns: &[String]) -> Result<Vec<String>> {
+    let described: Vec<Described> = body
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            serde_json::from_slice(line).map_err(|e| Error::Decode(format!("DESCRIBE row: {e}")))
+        })
+        .collect::<Result<_>>()?;
+    columns
+        .iter()
+        .map(|column| {
+            described
+                .iter()
+                .find(|d| d.name == *column)
+                .map(|d| placeholder_type(&d.ty))
+                .ok_or_else(|| {
+                    Error::Config(format!(
+                        "key column `{column}` is not in the query's result; DESCRIBE names {:?}",
+                        described
+                            .iter()
+                            .map(|d| d.name.as_str())
+                            .collect::<Vec<_>>()
+                    ))
+                })
+        })
+        .collect()
+}
+
 /// The type a placeholder is declared with: the column's, without the
 /// `Nullable` and `LowCardinality` wrappers a parameter cannot carry and
 /// without a `DateTime` zone, so the value parses in the session's UTC.
@@ -280,29 +315,7 @@ impl ChStore {
                     }
                     body.extend_from_slice(&chunk);
                 }
-                let described: Vec<Described> = body
-                    .split(|b| *b == b'\n')
-                    .filter(|line| !line.is_empty())
-                    .map(|line| {
-                        serde_json::from_slice(line)
-                            .map_err(|e| Error::Decode(format!("DESCRIBE row: {e}")))
-                    })
-                    .collect::<Result<_>>()?;
-                self.columns
-                    .iter()
-                    .map(|column| {
-                        described
-                            .iter()
-                            .find(|d| d.name == *column)
-                            .map(|d| placeholder_type(&d.ty))
-                            .ok_or_else(|| {
-                                Error::Config(format!(
-                                    "key column `{column}` is not in the query's result; DESCRIBE names {:?}",
-                                    described.iter().map(|d| d.name.as_str()).collect::<Vec<_>>()
-                                ))
-                            })
-                    })
-                    .collect()
+                key_placeholder_types(&body, &self.columns)
             })
             .await
             .map(Vec::as_slice)

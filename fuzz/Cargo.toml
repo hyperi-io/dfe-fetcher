@@ -1,0 +1,114 @@
+# Project:   dfe-fetcher
+# File:      fuzz/Cargo.toml
+# Purpose:   cargo-fuzz targets for the fetcher's parsers, built with a nightly toolchain
+# Language:  Rust
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+[package]
+name = "dfe-fetcher-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+default = ["db-clickhouse"]
+db-clickhouse = ["dfe-fetcher/db-clickhouse"]
+
+[dependencies]
+dfe-fetcher = { path = "../crates/fetcher" }
+dfe-fetcher-core = { path = "../crates/core" }
+dfe-fetcher-db = { path = "../crates/db" }
+dfe-fetcher-rest = { path = "../crates/rest" }
+libfuzzer-sys = ">=0.4.13, <0.5"
+# The bodies call these through the fetcher crates' own signatures, same ranges as the workspace.
+bytes = "1.12.2"
+futures = "0.3.34"
+reqwest = { version = "0.13.5", default-features = false }
+serde_json = "1.0.157"
+tokio-util = "0.7.20"
+
+[[bin]]
+name = "framers"
+path = "fuzz_targets/framers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rest_decode"
+path = "fuzz_targets/rest_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pagination"
+path = "fuzz_targets/pagination.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "enrich"
+path = "fuzz_targets/enrich.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rules"
+path = "fuzz_targets/rules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_unwrap"
+path = "fuzz_targets/json_unwrap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "db_lines"
+path = "fuzz_targets/db_lines.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "clickhouse_describe"
+path = "fuzz_targets/clickhouse_describe.rs"
+required-features = ["db-clickhouse"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "checkpoint"
+path = "fuzz_targets/checkpoint.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hooks"
+path = "fuzz_targets/hooks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "s3_xml"
+path = "fuzz_targets/s3_xml.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace, so a build of the fetcher never pulls the fuzzer in.
+[workspace]
