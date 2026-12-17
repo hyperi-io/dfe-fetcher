@@ -166,6 +166,7 @@ async fn test_output_kafka_pipeline_enrichment_roundtrip() {
 
 /// An autoparsed tail lands a CEF line in Kafka as its fields and a plain
 /// line as the `{"line": ...}` row it has always been.
+#[cfg(feature = "file-tail")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_autoparsed_tail_lands_a_format_hit_in_kafka_as_its_fields() {
     use dfe_fetcher::driver::{Driver, DriverParts, Shape};

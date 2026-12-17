@@ -37,6 +37,7 @@ allow = [
     "CC0-1.0",
     "CDLA-Permissive-2.0",
     "BUSL-1.1",
+    "LicenseRef-BUSL-1.1-HyperI",
 ]
 confidence-threshold = 0.8
 
@@ -56,5 +57,4 @@ highlight = "all"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# The scalo-rs commit Cargo.toml pins, and the grippo-rs commit it pins in turn.
-allow-git = ["https://github.com/hyperi-io/scalo-rs", "https://github.com/hyperi-io/grippo-rs"]
+allow-git = []

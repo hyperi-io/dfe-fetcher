@@ -5074,13 +5074,58 @@
         },
         "xml": {
           "description": "How an XML body becomes rows (`xml` only).",
-          "$ref": "#/$defs/XmlSettings",
+          "$ref": "#/$defs/XmlConfig",
           "default": {
             "record": "auto",
             "arrays": "always",
+            "single": [],
             "namespaces": "strip",
-            "soap": true,
-            "max_depth": 64
+            "carry": {},
+            "attr_prefix": "@",
+            "text_key": "#text",
+            "trim_text": true,
+            "meta_key": "_xml",
+            "limits": {
+              "max_record_bytes": 16777216,
+              "max_depth": 64,
+              "detect_bytes": 16777216,
+              "max_attributes": 256
+            },
+            "dialects": "auto",
+            "envelopes": [
+              {
+                "version": "1.1",
+                "namespace": "http://schemas.xmlsoap.org/soap/envelope/",
+                "element": "Envelope",
+                "content": "Body",
+                "header": "Header",
+                "fault": "Body/Fault",
+                "fault_fields": {
+                  "code": "faultcode",
+                  "subcode": null,
+                  "reason": "faultstring",
+                  "node": null,
+                  "role": "faultactor",
+                  "detail": "detail"
+                }
+              },
+              {
+                "version": "1.2",
+                "namespace": "http://www.w3.org/2003/05/soap-envelope",
+                "element": "Envelope",
+                "content": "Body",
+                "header": "Header",
+                "fault": "Body/Fault",
+                "fault_fields": {
+                  "code": "Code/Value",
+                  "subcode": "Code/Subcode/Value",
+                  "reason": "Reason/Text",
+                  "node": "Node",
+                  "role": "Role",
+                  "detail": "Detail"
+                }
+              }
+            ]
           }
         },
         "quoted": {
@@ -5168,46 +5213,129 @@
         }
       ]
     },
-    "XmlSettings": {
-      "description": "How an XML document becomes JSON rows. Every key is optional.",
+    "XmlConfig": {
+      "description": "How a document becomes records. `XmlConfig::default()` needs nothing else.",
       "type": "object",
       "properties": {
         "record": {
-          "description": "Which elements are records. `auto` takes the children of the first\nelement down the document that repeats a child name.",
-          "$ref": "#/$defs/XmlRecord",
+          "description": "Which elements are records.",
+          "$ref": "#/$defs/RecordSpec",
           "default": "auto"
         },
         "arrays": {
-          "description": "When a child element is an array.",
-          "$ref": "#/$defs/XmlArrays",
+          "description": "When a child is an array.",
+          "$ref": "#/$defs/Arrays",
           "default": "always"
+        },
+        "single": {
+          "description": "Paths of local names written as a value, not an array, when the\nelement occurs once: `/feed/entry`, or `feed.entry` with a name\nholding `.` quoted, `feed[\"a.b\"]`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         },
         "namespaces": {
           "description": "How namespaced names are written.",
-          "$ref": "#/$defs/XmlNamespaces",
+          "$ref": "#/$defs/Namespaces",
           "default": "strip"
         },
-        "soap": {
-          "description": "Whether SOAP 1.1 and 1.2 envelopes are unwrapped, so the rows come\nfrom inside `Body` and a Fault fails the read as `soap_fault`.",
+        "carry": {
+          "description": "Context copied into each record's `_xml.context`, in this order: an\noutput key and the path of local names it is read from, as `single`\ntakes one. An element path gives an array of that element's values,\none ending `/@name`, or `.@name`, an attribute's string. Only what closed before the record\nstarts is copied, and an entry clears when its parent element re-opens.\nOne element is carried at a time, so no element entry may name the\nelement of another or one inside it.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "attr_prefix": {
+          "description": "What goes before an attribute name. Never empty, so an attribute and a\nchild element of one name stay two keys.",
+          "type": "string",
+          "default": "@"
+        },
+        "text_key": {
+          "description": "The key for an element's text.",
+          "type": "string",
+          "default": "#text"
+        },
+        "trim_text": {
+          "description": "Whether an element's text loses the XML white space at each end.\n`false` keeps it as written, so `<Key> a </Key>` is ` a `, but white\nspace alone beside child elements, a document's indentation, is still\ndropped. Default `true`.",
           "type": "boolean",
           "default": true
         },
-        "max_depth": {
-          "description": "The deepest element nesting a document may have.",
-          "type": "integer",
-          "format": "uint",
-          "minimum": 1,
-          "default": 64
+        "meta_key": {
+          "description": "The key each record's element, path, index, context and SOAP header\ngo under, `_xml` by default. `None` leaves them out.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": "_xml"
+        },
+        "limits": {
+          "description": "The caps.",
+          "$ref": "#/$defs/XmlLimits",
+          "default": {
+            "max_record_bytes": 16777216,
+            "max_depth": 64,
+            "detect_bytes": 16777216,
+            "max_attributes": 256
+          }
+        },
+        "dialects": {
+          "description": "Whether envelopes are unwrapped.",
+          "$ref": "#/$defs/Envelopes",
+          "default": "auto"
+        },
+        "envelopes": {
+          "description": "The envelopes unwrapped, SOAP 1.1 and 1.2 by default: a list given\nreplaces them. Of two for one root the first listed is used, and one\nwith an empty path or path step never matches, so its document reads\nas plain XML. Serde rejects both, reading or writing, and\n[`XmlConfig::check`] finds them in a config built in code.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EnvelopeSpec"
+          },
+          "default": [
+            {
+              "version": "1.1",
+              "namespace": "http://schemas.xmlsoap.org/soap/envelope/",
+              "element": "Envelope",
+              "content": "Body",
+              "header": "Header",
+              "fault": "Body/Fault",
+              "fault_fields": {
+                "code": "faultcode",
+                "subcode": null,
+                "reason": "faultstring",
+                "node": null,
+                "role": "faultactor",
+                "detail": "detail"
+              }
+            },
+            {
+              "version": "1.2",
+              "namespace": "http://www.w3.org/2003/05/soap-envelope",
+              "element": "Envelope",
+              "content": "Body",
+              "header": "Header",
+              "fault": "Body/Fault",
+              "fault_fields": {
+                "code": "Code/Value",
+                "subcode": "Code/Subcode/Value",
+                "reason": "Reason/Text",
+                "node": "Node",
+                "role": "Role",
+                "detail": "Detail"
+              }
+            }
+          ]
         }
       },
       "additionalProperties": false
     },
-    "XmlRecord": {
-      "description": "`auto`, or a slash path of local element names such as /feed/entry",
+    "RecordSpec": {
+      "description": "Which elements are records: `auto`, or a slash path of local names from `/`.",
       "type": "string",
       "pattern": "^(auto|(/[^/]+)+)$"
     },
-    "XmlArrays": {
+    "Arrays": {
       "description": "When a child element is written as an array.",
       "oneOf": [
         {
@@ -5216,13 +5344,13 @@
           "const": "always"
         },
         {
-          "description": "Only when the name repeats. Readable, but a key's type can change.",
+          "description": "Only when the name repeats. Readable, but a key's JSON type can change.",
           "type": "string",
           "const": "auto"
         }
       ]
     },
-    "XmlNamespaces": {
+    "Namespaces": {
       "description": "How a namespaced name is written.",
       "oneOf": [
         {
@@ -5241,6 +5369,168 @@
           "const": "expand"
         }
       ]
+    },
+    "XmlLimits": {
+      "description": "Caps that bound memory and refuse hostile input.",
+      "type": "object",
+      "properties": {
+        "max_record_bytes": {
+          "description": "The most bytes one record may span, and the most a reader may hold at\nonce: the open record's tape, a SOAP header or fault being read, the\ncontext carried into each record, and text still waiting for its end.\nAn element on a tape counts 128 bytes beyond its name, attributes and\ntext.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 16777216
+        },
+        "max_depth": {
+          "description": "The deepest element nesting.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 64
+        },
+        "detect_bytes": {
+          "description": "The bytes read ahead to find the record element.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 16777216
+        },
+        "max_attributes": {
+          "description": "The most attributes on one element.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 256
+        }
+      },
+      "additionalProperties": false
+    },
+    "Envelopes": {
+      "description": "Whether an envelope is unwrapped.",
+      "oneOf": [
+        {
+          "description": "The config's [`XmlConfig::envelopes`] are unwrapped: for SOAP, records\ncome from inside `Body`, `Header` lands in `_xml.soap.header`, and a\n`Fault` is [`XmlError::SoapFault`].",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "An envelope is a document like any other.",
+          "type": "string",
+          "const": "off"
+        }
+      ]
+    },
+    "EnvelopeSpec": {
+      "description": "An envelope family: a root element and namespace, where records start,\nand where its header and fault sit, each a slash path below the root.",
+      "type": "object",
+      "properties": {
+        "version": {
+          "description": "The version label written to `_xml.soap.version`.",
+          "type": "string"
+        },
+        "namespace": {
+          "description": "The root element's namespace URI.",
+          "type": "string"
+        },
+        "element": {
+          "description": "The root element's local name.",
+          "type": "string"
+        },
+        "content": {
+          "description": "The element whose child is where the record split starts, such as `Body`.",
+          "type": "string"
+        },
+        "header": {
+          "description": "The header, copied to `_xml.soap.header`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "fault": {
+          "description": "The fault, below `content`, returned as [`XmlError::SoapFault`].",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "fault_fields": {
+          "description": "The fault's fields.",
+          "$ref": "#/$defs/FaultPaths",
+          "default": {
+            "code": null,
+            "subcode": null,
+            "reason": null,
+            "node": null,
+            "role": null,
+            "detail": null
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "namespace",
+        "element",
+        "content"
+      ]
+    },
+    "FaultPaths": {
+      "description": "Where a dialect keeps a fault's fields, as slash paths of local names\nbelow the fault element.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "The code. Its local name is kept.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "subcode": {
+          "description": "The subcode. Its local name is kept.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "reason": {
+          "description": "The reason text, the first when there are several.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "node": {
+          "description": "The node.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "role": {
+          "description": "The role or actor.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "detail": {
+          "description": "The detail, written as a JSON value.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
     },
     "RowBuilderKind": {
       "description": "A row builder: the shape transform no decoder expresses, applied to each\nframed row and yielding the rows it holds, or (a folding builder) to the\nrows of one key of a unit, yielding the one row they fold into.",
@@ -5624,9 +5914,54 @@
             "xml": {
               "record": "auto",
               "arrays": "always",
+              "single": [],
               "namespaces": "strip",
-              "soap": true,
-              "max_depth": 64
+              "carry": {},
+              "attr_prefix": "@",
+              "text_key": "#text",
+              "trim_text": true,
+              "meta_key": "_xml",
+              "limits": {
+                "max_record_bytes": 16777216,
+                "max_depth": 64,
+                "detect_bytes": 16777216,
+                "max_attributes": 256
+              },
+              "dialects": "auto",
+              "envelopes": [
+                {
+                  "version": "1.1",
+                  "namespace": "http://schemas.xmlsoap.org/soap/envelope/",
+                  "element": "Envelope",
+                  "content": "Body",
+                  "header": "Header",
+                  "fault": "Body/Fault",
+                  "fault_fields": {
+                    "code": "faultcode",
+                    "subcode": null,
+                    "reason": "faultstring",
+                    "node": null,
+                    "role": "faultactor",
+                    "detail": "detail"
+                  }
+                },
+                {
+                  "version": "1.2",
+                  "namespace": "http://www.w3.org/2003/05/soap-envelope",
+                  "element": "Envelope",
+                  "content": "Body",
+                  "header": "Header",
+                  "fault": "Body/Fault",
+                  "fault_fields": {
+                    "code": "Code/Value",
+                    "subcode": "Code/Subcode/Value",
+                    "reason": "Reason/Text",
+                    "node": "Node",
+                    "role": "Role",
+                    "detail": "Detail"
+                  }
+                }
+              ]
             },
             "quoted": false,
             "builder": null,
@@ -5687,9 +6022,54 @@
             "xml": {
               "record": "auto",
               "arrays": "always",
+              "single": [],
               "namespaces": "strip",
-              "soap": true,
-              "max_depth": 64
+              "carry": {},
+              "attr_prefix": "@",
+              "text_key": "#text",
+              "trim_text": true,
+              "meta_key": "_xml",
+              "limits": {
+                "max_record_bytes": 16777216,
+                "max_depth": 64,
+                "detect_bytes": 16777216,
+                "max_attributes": 256
+              },
+              "dialects": "auto",
+              "envelopes": [
+                {
+                  "version": "1.1",
+                  "namespace": "http://schemas.xmlsoap.org/soap/envelope/",
+                  "element": "Envelope",
+                  "content": "Body",
+                  "header": "Header",
+                  "fault": "Body/Fault",
+                  "fault_fields": {
+                    "code": "faultcode",
+                    "subcode": null,
+                    "reason": "faultstring",
+                    "node": null,
+                    "role": "faultactor",
+                    "detail": "detail"
+                  }
+                },
+                {
+                  "version": "1.2",
+                  "namespace": "http://www.w3.org/2003/05/soap-envelope",
+                  "element": "Envelope",
+                  "content": "Body",
+                  "header": "Header",
+                  "fault": "Body/Fault",
+                  "fault_fields": {
+                    "code": "Code/Value",
+                    "subcode": "Code/Subcode/Value",
+                    "reason": "Reason/Text",
+                    "node": "Node",
+                    "role": "Role",
+                    "detail": "Detail"
+                  }
+                }
+              ]
             },
             "quoted": false,
             "builder": null,
@@ -6877,13 +7257,58 @@
         },
         "xml": {
           "description": "How an XML file becomes rows. Read only when the decoder is `xml`,\nor `auto` and the file ends `.xml`.",
-          "$ref": "#/$defs/XmlSettings",
+          "$ref": "#/$defs/XmlConfig",
           "default": {
             "record": "auto",
             "arrays": "always",
+            "single": [],
             "namespaces": "strip",
-            "soap": true,
-            "max_depth": 64
+            "carry": {},
+            "attr_prefix": "@",
+            "text_key": "#text",
+            "trim_text": true,
+            "meta_key": "_xml",
+            "limits": {
+              "max_record_bytes": 16777216,
+              "max_depth": 64,
+              "detect_bytes": 16777216,
+              "max_attributes": 256
+            },
+            "dialects": "auto",
+            "envelopes": [
+              {
+                "version": "1.1",
+                "namespace": "http://schemas.xmlsoap.org/soap/envelope/",
+                "element": "Envelope",
+                "content": "Body",
+                "header": "Header",
+                "fault": "Body/Fault",
+                "fault_fields": {
+                  "code": "faultcode",
+                  "subcode": null,
+                  "reason": "faultstring",
+                  "node": null,
+                  "role": "faultactor",
+                  "detail": "detail"
+                }
+              },
+              {
+                "version": "1.2",
+                "namespace": "http://www.w3.org/2003/05/soap-envelope",
+                "element": "Envelope",
+                "content": "Body",
+                "header": "Header",
+                "fault": "Body/Fault",
+                "fault_fields": {
+                  "code": "Code/Value",
+                  "subcode": "Code/Subcode/Value",
+                  "reason": "Reason/Text",
+                  "node": "Node",
+                  "role": "Role",
+                  "detail": "Detail"
+                }
+              }
+            ]
           }
         }
       },
@@ -8956,6 +9381,13 @@
           "minimum": 0,
           "default": 16777216
         },
+        "max_batch_records": {
+          "description": "Records and headers one `RouteBatch` may hold, a header counting as\none. The receiver refuses a message past it with `ResourceExhausted`\nbefore decoding it, and the sender splits a block to stay within it.\nA Vector push counts its events, log fields, map entries, list items\nand metric tags against it the same way.\nEvery gRPC receiver in a process decodes with the lowest set. `0` is\nno limit. Default 1,000,000, about 100 MiB decoded.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 1000000
+        },
         "max_queued_bytes": {
           "description": "Payload bytes the receive queue holds before a push is refused with\n`ResourceExhausted`, or `Unavailable` for a Vector push, which senders\nretry. A push into an empty queue is always taken. `0` turns it off.\nDefault 64 MiB.",
           "type": "integer",
@@ -8976,6 +9408,13 @@
           "format": "uint",
           "minimum": 0,
           "default": 64
+        },
+        "max_connections": {
+          "description": "Connections the receive server holds open at once. One past it is\nclosed as it is accepted and counted in\n`transport_connections_closed_total{reason=\"over_limit\"}`. `0` is no\nlimit. Default 10,000.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 10000
         },
         "http2_keepalive_interval_ms": {
           "description": "How often the server PINGs an idle connection, in milliseconds. `0`\nturns the PING off. Default 60 s.",

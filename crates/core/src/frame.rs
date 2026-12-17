@@ -478,7 +478,7 @@ impl CsvFramer {
         config.columns = ColumnNames::Col0;
         config.quoting = Quoting::Lenient;
         config.max_bytes = max.max(1);
-        let reader = CsvReader::new(config).unwrap_or_else(|e| {
+        let reader = CsvReader::from_config(&config).unwrap_or_else(|e| {
             unreachable!(
                 "invariant: a header row with no fixed header and a bound of 1 or more builds: {e}"
             )

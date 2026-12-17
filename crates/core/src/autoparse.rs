@@ -199,7 +199,7 @@ impl Autoparser {
                 let outcome = self.plan.parse(line, &mut fields);
                 let format = outcome
                     .format()
-                    .filter(|_| outcome.layers() > 0 && outcome.status != ParseStatus::Rejected)
+                    .filter(|_| outcome.layers() > 0 && outcome.status() != ParseStatus::Rejected)
                     .filter(|_| {
                         json.clear();
                         fields.write_json(NumberReading::Exact, json).is_ok()
@@ -411,8 +411,8 @@ mod tests {
             (&defaults, Lines::Text, "a plain message", None, None),
             (&defaults, Lines::Text, PLAIN_JSON, None, None),
             (&defaults, Lines::Text, GELF, None, None),
-            // grippo's JSON writer can't spell a repeated `Data` yet.
-            (&defaults, Lines::Text, WINDOWS, None, None),
+            // A repeated `Data` is written as a list.
+            (&defaults, Lines::Text, WINDOWS, Some("xml"), None),
             (
                 &defaults,
                 Lines::Ndjson,
@@ -472,7 +472,8 @@ mod tests {
         assert_eq!(count(metric_names::AUTOPARSE_HITS_TOTAL, Some("cef")), 2);
         assert_eq!(count(metric_names::AUTOPARSE_HITS_TOTAL, Some("syslog")), 1);
         assert_eq!(count(metric_names::AUTOPARSE_HITS_TOTAL, Some("gelf")), 1);
-        assert_eq!(count(metric_names::AUTOPARSE_MISSES_TOTAL, None), 6);
+        assert_eq!(count(metric_names::AUTOPARSE_HITS_TOTAL, Some("xml")), 1);
+        assert_eq!(count(metric_names::AUTOPARSE_MISSES_TOTAL, None), 5);
     }
 
     #[test]

@@ -28,7 +28,7 @@ use std::time::Duration;
 use dfe_fetcher_core::UnitShape;
 use dfe_fetcher_core::autoparse::AutoparseConfig;
 use dfe_fetcher_core::batch::AccumulateConfig;
-use dfe_fetcher_core::frame::xml::XmlSettings;
+use dfe_fetcher_core::frame::xml::{self, XmlConfig};
 use scalo::SensitiveString;
 use serde::{Deserialize, Serialize};
 
@@ -1414,7 +1414,7 @@ pub struct RowsSpec {
     /// The first CSV record is a header naming the columns.
     pub header: bool,
     /// How an XML body becomes rows (`xml` only).
-    pub xml: XmlSettings,
+    pub xml: XmlConfig,
     /// Each framed row is a JSON string whose content is the row (AWS
     /// Config's `Results`); it is unquoted before it is a row.
     pub quoted: bool,
@@ -1436,7 +1436,7 @@ impl Default for RowsSpec {
             when_absent: WhenAbsent::Fail,
             gzip: false,
             header: true,
-            xml: XmlSettings::default(),
+            xml: XmlConfig::default(),
             quoted: false,
             builder: None,
             content: "json".to_owned(),
@@ -3284,7 +3284,7 @@ fn rows_issues(field: &str, rows: &RowsSpec) -> Vec<Issue> {
             "only json_at reads a pointer",
         ));
     }
-    if let Err(e) = rows.xml.validate() {
+    if let Err(e) = xml::validate(&rows.xml) {
         issues.push(Issue::new(format!("{field}.xml"), e.to_string()));
     }
     if rows.builder.is_some_and(RowBuilderKind::folds) {

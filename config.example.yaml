@@ -1162,7 +1162,7 @@ scaling:
 #             paths: ["/data/exports/**/*.jsonl.gz", "/data/exports/**/*.csv"]
 #             decoder: auto             # auto | ndjson | json_array | csv | xml; auto picks by extension (.jsonl/.ndjson, .json, .csv, .xml)
 #             chunk_bytes: 65536        # bytes read per chunk; one chunk plus the open row is held ahead of the driver
-#             xml: { record: auto, arrays: always, namespaces: strip, soap: true, max_depth: 64 }   # decoder xml only; every key optional
+#             xml: { record: auto, arrays: always, namespaces: strip, dialects: auto, limits: { max_depth: 64 } }   # decoder xml only; every key optional
 #           row_key: "/id"              # JSON pointer to the row's identity, for the oversize stub
 #         - unit: logs
 #           tail:

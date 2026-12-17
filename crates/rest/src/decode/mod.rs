@@ -27,7 +27,7 @@ use serde_json::value::RawValue;
 use dfe_fetcher_core::autoparse::{Autoparsers, OFF};
 use dfe_fetcher_core::error::{Error, Result};
 use dfe_fetcher_core::frame::scan::trim_line;
-use dfe_fetcher_core::frame::xml::{XmlFramer, XmlSettings, xml_rows};
+use dfe_fetcher_core::frame::xml::{XmlConfig, XmlFramer, xml_rows};
 use dfe_fetcher_core::frame::{
     ArrayFramer, Framer, LeasedBlock, LineFramer, csv_rows, framed, split_array, split_lines,
 };
@@ -74,7 +74,7 @@ pub enum Decoder {
         header: bool,
     },
     /// XML, one object per record, streamed. A SOAP Fault fails as `soap_fault`.
-    Xml(XmlSettings),
+    Xml(XmlConfig),
     /// A gzip member sequence inflated in front of the inner decoder.
     Gzip(Box<Decoder>),
     /// The inner decoder's rows are JSON strings whose content is the row
