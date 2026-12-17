@@ -38,10 +38,11 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tracing::{debug, warn};
 
+use dfe_fetcher_core::autoparse::Autoparsers;
 use dfe_fetcher_core::batch::Lease;
 use dfe_fetcher_core::checkpoint::CheckpointValue;
 use dfe_fetcher_core::error::{Error, Result};
-use dfe_fetcher_core::frame::xml::{XmlFramer, XmlSettings};
+use dfe_fetcher_core::frame::xml::{self, XmlConfig, XmlFramer};
 use dfe_fetcher_core::frame::{ArrayFramer, CsvFramer, Framer, LeasedBlock, LineFramer, framed};
 use dfe_fetcher_core::{Mark, Row, RowStream};
 
@@ -96,12 +97,20 @@ impl DumpDecoder {
         }
     }
 
-    /// The framer for this decoder, its open row bounded by `max_row_bytes`.
-    fn framer(self, max_row_bytes: usize, xml: &XmlSettings) -> Box<dyn Framer + Unpin> {
+    /// The framer for this decoder, its open row bounded by `max_row_bytes`
+    /// and each NDJSON line parsed by `autoparse`.
+    fn framer(
+        self,
+        max_row_bytes: usize,
+        xml: &XmlConfig,
+        autoparse: &Autoparsers,
+    ) -> Box<dyn Framer + Unpin> {
         match self {
-            DumpDecoder::Auto | DumpDecoder::Ndjson => {
-                Box::new(LineFramer::new(false).bounded(max_row_bytes))
-            }
+            DumpDecoder::Auto | DumpDecoder::Ndjson => Box::new(
+                LineFramer::new(false)
+                    .bounded(max_row_bytes)
+                    .autoparsed(autoparse),
+            ),
             DumpDecoder::JsonArray => Box::new(ArrayFramer::default().bounded(max_row_bytes)),
             DumpDecoder::Csv => Box::new(CsvFramer::new(true).bounded(max_row_bytes)),
             DumpDecoder::Xml => Box::new(XmlFramer::new(xml, max_row_bytes)),
@@ -126,7 +135,7 @@ pub struct DumpSpec {
     pub max_row_bytes: usize,
     /// How an XML file becomes rows. Read only when the decoder is `xml`,
     /// or `auto` and the file ends `.xml`.
-    pub xml: XmlSettings,
+    pub xml: XmlConfig,
 }
 
 impl Default for DumpSpec {
@@ -136,7 +145,7 @@ impl Default for DumpSpec {
             decoder: DumpDecoder::Auto,
             chunk_bytes: 64 * 1024,
             max_row_bytes: 16 * 1024 * 1024,
-            xml: XmlSettings::default(),
+            xml: XmlConfig::default(),
         }
     }
 }
@@ -166,7 +175,7 @@ impl DumpSpec {
                 "file dump `max_row_bytes` must be > 0".into(),
             ));
         }
-        self.xml.validate()
+        xml::validate(&self.xml)
     }
 }
 
@@ -330,12 +339,13 @@ fn file_rows(
     decoder: DumpDecoder,
     chunk_bytes: usize,
     max_row_bytes: usize,
-    xml: &XmlSettings,
+    xml: &XmlConfig,
     lease: Arc<dyn Lease>,
+    autoparse: &Autoparsers,
 ) -> RowStream<'static> {
     let key: Box<str> = candidate.key().into();
     let framer = match decoder.for_path(&candidate.path) {
-        Ok(d) => d.framer(max_row_bytes, xml),
+        Ok(d) => d.framer(max_row_bytes, xml, autoparse),
         Err(e) => {
             let e = e.in_item(&key);
             return futures::stream::once(async move { Err(e) }).boxed();
@@ -372,6 +382,7 @@ pub struct FileDump {
     spec: DumpSpec,
     lease: Arc<dyn Lease>,
     unit: Arc<str>,
+    autoparse: Autoparsers,
 }
 
 impl std::fmt::Debug for FileDump {
@@ -391,7 +402,15 @@ impl FileDump {
             spec,
             lease,
             unit: Arc::from(unit),
+            autoparse: Autoparsers::default(),
         }
+    }
+
+    /// Parse each NDJSON line with `autoparse`.
+    #[must_use]
+    pub fn autoparsed(mut self, autoparse: &Autoparsers) -> Self {
+        self.autoparse = autoparse.clone();
+        self
     }
 
     /// The committed marker, change time and key both, if the checkpoint is a
@@ -436,12 +455,14 @@ impl FileSource for FileDump {
         let max_row_bytes = self.spec.max_row_bytes;
         let xml = self.spec.xml.clone();
         let lease = Arc::clone(&self.lease);
+        let autoparse = self.autoparse.clone();
         futures::stream::once(listed)
             .flat_map(move |listing| match listing {
                 Ok(files) => {
                     debug!(unit = %unit, files = files.len(), "file dump: tick");
                     let lease = Arc::clone(&lease);
                     let xml = xml.clone();
+                    let autoparse = autoparse.clone();
                     futures::stream::iter(files)
                         .flat_map(move |candidate| {
                             file_rows(
@@ -451,6 +472,7 @@ impl FileSource for FileDump {
                                 max_row_bytes,
                                 &xml,
                                 Arc::clone(&lease),
+                                &autoparse,
                             )
                         })
                         .boxed()
@@ -558,7 +580,8 @@ mod tests {
             "unknown key"
         );
         let shallow: DumpSpec =
-            serde_json::from_str(r#"{"paths": ["x"], "xml": {"max_depth": 0}}"#).unwrap();
+            serde_json::from_str(r#"{"paths": ["x"], "xml": {"limits": {"max_depth": 0}}}"#)
+                .unwrap();
         assert!(
             shallow
                 .validate()

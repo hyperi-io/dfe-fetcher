@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use dfe_fetcher_core::autoparse::Autoparsers;
 use dfe_fetcher_core::batch::AccumulateConfig;
 use dfe_fetcher_core::error::{Error, Result};
 use dfe_fetcher_core::{RowContent, UnitShape, UnitSpec, unit_topic};
@@ -192,6 +193,9 @@ pub struct BoundEndpoint {
     pub window: WindowSpec,
     /// Row framing.
     pub decoder: Decoder,
+    /// The format detection a page's lines go through, off when the pages
+    /// carry ids or items for a lookup.
+    pub autoparse: Autoparsers,
     /// The transform each framed row goes through, when the unit names one.
     pub builder: Option<RowBuilder>,
     /// The fold the rows of one key go through, when the unit names one.
@@ -281,6 +285,8 @@ pub struct BoundLookup {
     pub item_fields: Vec<(String, BodyTemplate)>,
     /// Row framing of the response.
     pub decoder: Decoder,
+    /// The format detection the response's lines go through.
+    pub autoparse: Autoparsers,
     /// The transform each framed row of the response goes through.
     pub builder: Option<RowBuilder>,
     /// Pagination of one batch's response.
@@ -468,6 +474,7 @@ fn bind_endpoint(
     name: &str,
     ctx: &TemplateCtx,
     plaintext: Plaintext,
+    autoparse: &Autoparsers,
 ) -> Result<BoundEndpoint> {
     let at = |f: &str| format!("endpoints[{name}].{f}");
     // The context reaching here is the instance's, so its `base_url` is the
@@ -645,6 +652,7 @@ fn bind_endpoint(
                 item_fields: Vec::new(),
                 request,
                 decoder: Decoder::build(&spec.rows),
+                autoparse: autoparse.clone(),
                 builder: RowBuilder::build(spec.rows.builder),
                 pager: Pager::build(&spec.paginate.clone().unwrap_or_default())
                     .map_err(|e| Error::Config(format!("{}: {e}", lat("paginate"))))?,
@@ -684,6 +692,7 @@ fn bind_endpoint(
                     .collect::<Result<_>>()?,
                 request,
                 decoder: Decoder::build(&spec.rows),
+                autoparse: autoparse.clone(),
                 builder: RowBuilder::build(spec.rows.builder),
                 pager: Pager::None,
                 max_pages: 1,
@@ -740,6 +749,11 @@ fn bind_endpoint(
         auth_scope: endpoint.auth_scope().map(str::to_owned),
         window: profile.window_of(endpoint),
         decoder: Decoder::build(&rows),
+        autoparse: if lookup.is_none() {
+            autoparse.clone()
+        } else {
+            Autoparsers::default()
+        },
         builder: RowBuilder::build(rows.builder),
         fold: RowBuilder::build(endpoint.fold),
         lister: Lister::build(endpoint.lister),
@@ -963,6 +977,7 @@ pub fn bind(
         None => None,
     };
 
+    let autoparse = Autoparsers::build(&instance.autoparse, connection_id)?;
     let mut endpoints = Vec::with_capacity(profile.endpoints.len());
     for endpoint in &profile.endpoints {
         if instance
@@ -979,6 +994,7 @@ pub fn bind(
             &endpoint.unit,
             &ctx,
             plaintext,
+            &autoparse,
         )?);
     }
     // The instance's own units: each runs a profile endpoint once more
@@ -1000,7 +1016,7 @@ pub fn bind(
                 ))
             })?;
         endpoints.push(bind_endpoint(
-            profile, instance, endpoint, name, &ctx, plaintext,
+            profile, instance, endpoint, name, &ctx, plaintext, &autoparse,
         )?);
     }
     refuse_per_unit_credentials(&profile.auth, instance.auth.mode, &ctx, &endpoints)?;

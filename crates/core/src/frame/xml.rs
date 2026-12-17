@@ -8,7 +8,7 @@
 
 //! XML into JSON rows.
 //!
-//! [`XmlSettings`] is the one config block every intake takes for
+//! grippo's [`XmlConfig`] is the one config block every intake takes for
 //! `decoder: xml`, and the block dfe-receiver takes for `/ingest`. With no
 //! config a document splits into records on its own, SOAP envelopes are
 //! unwrapped and a SOAP Fault fails the read as [`Error::SoapFault`]. The
@@ -18,165 +18,35 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use scalo::grippo::xml::{
-    Arrays, Envelopes, Namespaces, RecordSpec, XmlConfig, XmlError, XmlRecords,
-};
-use serde::{Deserialize, Serialize};
+pub use scalo::grippo::xml::XmlConfig;
+use scalo::grippo::xml::{XmlError, XmlRecords};
 
 use super::Framer;
 use crate::error::{Error, Result};
 
-/// Which elements are records: `auto`, or a slash path of local names.
+/// Refuse an `xml` block whose depth cap is zero, or that grippo's own checks
+/// refuse.
 ///
-/// Parsed on load, so a path without a leading `/` or with an empty step
-/// fails there.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct XmlRecord {
-    text: String,
-    spec: RecordSpec,
-}
-
-impl Default for XmlRecord {
-    fn default() -> Self {
-        Self {
-            text: "auto".into(),
-            spec: RecordSpec::Auto,
-        }
+/// # Errors
+///
+/// Returns [`Error::Config`] naming the key.
+pub fn validate(config: &XmlConfig) -> Result<()> {
+    if config.limits.max_depth == 0 {
+        return Err(Error::Config("xml `limits.max_depth` must be > 0".into()));
     }
+    config
+        .check()
+        .map_err(|e| Error::Config(format!("xml: {e}")))
 }
 
-impl TryFrom<String> for XmlRecord {
-    type Error = String;
-
-    fn try_from(text: String) -> std::result::Result<Self, Self::Error> {
-        let spec = RecordSpec::try_from(text.clone())?;
-        Ok(Self { text, spec })
-    }
-}
-
-impl Serialize for XmlRecord {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        s.serialize_str(&self.text)
-    }
-}
-
-impl<'de> Deserialize<'de> for XmlRecord {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let text = String::deserialize(d)?;
-        Self::try_from(text).map_err(serde::de::Error::custom)
-    }
-}
-
-impl schemars::JsonSchema for XmlRecord {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "XmlRecord".into()
-    }
-
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        schemars::json_schema!({
-            "description": "`auto`, or a slash path of local element names such as /feed/entry",
-            "type": "string",
-            "pattern": "^(auto|(/[^/]+)+)$"
-        })
-    }
-}
-
-/// When a child element is written as an array.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum XmlArrays {
-    /// Always, so a key's JSON type never changes between one child and two.
-    #[default]
-    Always,
-    /// Only when the name repeats. Readable, but a key's type can change.
-    Auto,
-}
-
-/// How a namespaced name is written.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum XmlNamespaces {
-    /// The local name, with `xmlns` declarations dropped.
-    #[default]
-    Strip,
-    /// The name as sent, prefix and all.
-    Keep,
-    /// `{uri}local`.
-    Expand,
-}
-
-/// How an XML document becomes JSON rows. Every key is optional.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-pub struct XmlSettings {
-    /// Which elements are records. `auto` takes the children of the first
-    /// element down the document that repeats a child name.
-    pub record: XmlRecord,
-    /// When a child element is an array.
-    pub arrays: XmlArrays,
-    /// How namespaced names are written.
-    pub namespaces: XmlNamespaces,
-    /// Whether SOAP 1.1 and 1.2 envelopes are unwrapped, so the rows come
-    /// from inside `Body` and a Fault fails the read as `soap_fault`.
-    pub soap: bool,
-    /// The deepest element nesting a document may have.
-    #[schemars(range(min = 1))]
-    pub max_depth: usize,
-}
-
-impl Default for XmlSettings {
-    fn default() -> Self {
-        Self {
-            record: XmlRecord::default(),
-            arrays: XmlArrays::default(),
-            namespaces: XmlNamespaces::default(),
-            soap: true,
-            max_depth: 64,
-        }
-    }
-}
-
-impl XmlSettings {
-    /// Reject a depth cap of zero.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Config`] naming the field.
-    pub fn validate(&self) -> Result<()> {
-        if self.max_depth == 0 {
-            return Err(Error::Config("xml `max_depth` must be > 0".into()));
-        }
-        Ok(())
-    }
-
-    /// The reader's config, one record held to at most `max_record_bytes`.
-    fn config(&self, max_record_bytes: usize) -> XmlConfig {
-        let mut config = XmlConfig::default();
-        config.record = self.record.spec.clone();
-        config.arrays = match self.arrays {
-            XmlArrays::Always => Arrays::Always,
-            XmlArrays::Auto => Arrays::Auto,
-        };
-        config.namespaces = match self.namespaces {
-            XmlNamespaces::Strip => Namespaces::Strip,
-            XmlNamespaces::Keep => Namespaces::Keep,
-            XmlNamespaces::Expand => Namespaces::Expand,
-        };
-        config.dialects = if self.soap {
-            Envelopes::Auto
-        } else {
-            Envelopes::Off
-        };
-        let held = max_record_bytes.max(1);
-        config.limits.max_depth = self.max_depth;
-        config.limits.max_record_bytes = held;
-        config.limits.detect_bytes = held;
-        config
-    }
+/// `config` with one record, and the bytes read ahead to find one, held to at
+/// most `max_record_bytes`.
+fn reader(config: &XmlConfig, max_record_bytes: usize) -> XmlConfig {
+    let held = max_record_bytes.max(1);
+    let mut reader = config.clone();
+    reader.limits.max_record_bytes = reader.limits.max_record_bytes.clamp(1, held);
+    reader.limits.detect_bytes = reader.limits.detect_bytes.clamp(1, held);
+    reader
 }
 
 /// Streams the records of an XML document as JSON objects, holding at most
@@ -196,12 +66,15 @@ impl std::fmt::Debug for XmlFramer {
 }
 
 impl XmlFramer {
-    /// A framer over `settings`, its open record bounded by `max_record_bytes`.
+    /// A framer over `config`, its open record bounded by `max_record_bytes`
+    /// or the config's own `limits.max_record_bytes`, whichever is smaller.
     #[must_use]
-    pub fn new(settings: &XmlSettings, max_record_bytes: usize) -> Self {
+    pub fn new(config: &XmlConfig, max_record_bytes: usize) -> Self {
+        let reader = reader(config, max_record_bytes);
+        let max = reader.limits.max_record_bytes;
         Self {
-            records: XmlRecords::new(Arc::new(settings.config(max_record_bytes))),
-            max: max_record_bytes,
+            records: XmlRecords::new(Arc::new(reader)),
+            max,
         }
     }
 
@@ -235,7 +108,7 @@ impl Framer for XmlFramer {
 }
 
 /// The bytes one record may hold when a page is already in memory whole: the
-/// page itself or this, whichever is larger.
+/// page itself or this, whichever is larger, within `limits.max_record_bytes`.
 const PAGE_RECORD_BYTES: usize = 16 << 20;
 
 /// The records of a complete XML document as JSON object rows.
@@ -243,11 +116,11 @@ const PAGE_RECORD_BYTES: usize = 16 << 20;
 /// # Errors
 ///
 /// Returns [`Error::Decode`] for a document that is not well-formed, has a
-/// `<!DOCTYPE>`, nests past `max_depth` or declares an encoding it cannot
-/// decode, [`Error::OversizePage`] when a record holds more than the page or
-/// 16 MiB, and [`Error::SoapFault`] for a SOAP Fault.
-pub fn xml_rows(page: &Bytes, settings: &XmlSettings) -> Result<Vec<Bytes>> {
-    let mut framer = XmlFramer::new(settings, page.len().max(PAGE_RECORD_BYTES));
+/// `<!DOCTYPE>`, nests past `limits.max_depth` or declares an encoding it
+/// cannot decode, [`Error::OversizePage`] when a record holds more than the
+/// record bound, and [`Error::SoapFault`] for a SOAP Fault.
+pub fn xml_rows(page: &Bytes, config: &XmlConfig) -> Result<Vec<Bytes>> {
+    let mut framer = XmlFramer::new(config, page.len().max(PAGE_RECORD_BYTES));
     let mut rows = Vec::new();
     framer.feed(page, &mut rows)?;
     framer.finish(&mut rows)?;
@@ -257,6 +130,7 @@ pub fn xml_rows(page: &Bytes, settings: &XmlSettings) -> Result<Vec<Bytes>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scalo::grippo::xml::{Arrays, Envelopes, Namespaces, RecordSpec};
     use serde_json::{Value, json};
 
     const MIB: usize = 1 << 20;
@@ -273,19 +147,19 @@ mod tests {
 
     const FAULT_12: &str = r#"<env:Envelope xmlns:env="http://www.w3.org/2003/05/soap-envelope"><env:Body><env:Fault><env:Code><env:Value>env:Receiver</env:Value></env:Code><env:Reason><env:Text xml:lang="en">backend down</env:Text></env:Reason></env:Fault></env:Body></env:Envelope>"#;
 
-    fn with(edit: impl FnOnce(&mut XmlSettings)) -> XmlSettings {
-        let mut settings = XmlSettings::default();
-        edit(&mut settings);
-        settings
+    fn with(edit: impl FnOnce(&mut XmlConfig)) -> XmlConfig {
+        let mut config = XmlConfig::default();
+        edit(&mut config);
+        config
     }
 
-    fn record(path: &str) -> XmlRecord {
-        XmlRecord::try_from(path.to_owned()).unwrap()
+    fn record(path: &str) -> RecordSpec {
+        RecordSpec::try_from(path.to_owned()).unwrap()
     }
 
     /// Frame `blocks` one at a time and return the rows as JSON, or the error.
-    fn frame(settings: &XmlSettings, max: usize, blocks: &[&[u8]]) -> Result<Vec<Value>> {
-        let mut framer = XmlFramer::new(settings, max);
+    fn frame(config: &XmlConfig, max: usize, blocks: &[&[u8]]) -> Result<Vec<Value>> {
+        let mut framer = XmlFramer::new(config, max);
         let mut out = Vec::new();
         for block in blocks {
             framer.feed(&Bytes::copy_from_slice(block), &mut out)?;
@@ -310,10 +184,10 @@ mod tests {
 
     #[test]
     fn well_formed_xml_becomes_json_rows_by_its_settings() {
-        let cases: Vec<(&str, XmlSettings, &str, Vec<Value>)> = vec![
+        let cases: Vec<(&str, XmlConfig, &str, Vec<Value>)> = vec![
             (
                 "no config splits on the repeated element",
-                XmlSettings::default(),
+                XmlConfig::default(),
                 FEED,
                 vec![
                     json!({"@id": "1", "a": ["x"]}),
@@ -331,7 +205,7 @@ mod tests {
             ),
             (
                 "arrays auto writes a single child as a value",
-                with(|s| s.arrays = XmlArrays::Auto),
+                with(|s| s.arrays = Arrays::Auto),
                 FEED,
                 vec![
                     json!({"@id": "1", "a": "x"}),
@@ -340,7 +214,7 @@ mod tests {
             ),
             (
                 "namespaces strip",
-                XmlSettings::default(),
+                XmlConfig::default(),
                 INVENTORY,
                 vec![
                     json!({"@id": "a1", "name": ["web01"]}),
@@ -349,7 +223,7 @@ mod tests {
             ),
             (
                 "namespaces keep",
-                with(|s| s.namespaces = XmlNamespaces::Keep),
+                with(|s| s.namespaces = Namespaces::Keep),
                 INVENTORY,
                 vec![
                     json!({"@h:id": "a1", "h:name": ["web01"]}),
@@ -358,7 +232,7 @@ mod tests {
             ),
             (
                 "namespaces expand",
-                with(|s| s.namespaces = XmlNamespaces::Expand),
+                with(|s| s.namespaces = Namespaces::Expand),
                 INVENTORY,
                 vec![
                     json!({"@{urn:example:host}id": "a1", "{urn:example:host}name": ["web01"]}),
@@ -367,13 +241,13 @@ mod tests {
             ),
             (
                 "a SOAP envelope is unwrapped to the records in its body",
-                XmlSettings::default(),
+                XmlConfig::default(),
                 SOAP_OK,
                 vec![json!({"@id": "1"}), json!({"@id": "2"})],
             ),
             (
-                "soap off reads the envelope as one document",
-                with(|s| s.soap = false),
+                "dialects off reads the envelope as one document",
+                with(|s| s.dialects = Envelopes::Off),
                 SOAP_OK,
                 vec![json!({
                     "Header": [{"s": ["1"]}],
@@ -381,8 +255,8 @@ mod tests {
                 })],
             ),
             (
-                "a SOAP Fault is plain data with soap off",
-                with(|s| s.soap = false),
+                "a SOAP Fault is plain data with dialects off",
+                with(|s| s.dialects = Envelopes::Off),
                 FAULT_11,
                 vec![json!({"Body": [{"Fault": [{
                     "faultcode": ["soap:Server"],
@@ -391,8 +265,8 @@ mod tests {
             ),
         ];
         let mut bad = Vec::new();
-        for (case, settings, doc, want) in cases {
-            match frame(&settings, 16 * MIB, &[doc.as_bytes()]) {
+        for (case, config, doc, want) in cases {
+            match frame(&config, 16 * MIB, &[doc.as_bytes()]) {
                 Ok(got) if data(got.clone()) == want => {}
                 Ok(got) => bad.push(format!("{case}: got {got:?}")),
                 Err(e) => bad.push(format!("{case}: {e}")),
@@ -403,16 +277,16 @@ mod tests {
 
     #[test]
     fn every_chunk_boundary_gives_the_same_rows() {
-        let settings = XmlSettings::default();
-        let whole = frame(&settings, 16 * MIB, &[FEED.as_bytes()]).unwrap();
+        let config = XmlConfig::default();
+        let whole = frame(&config, 16 * MIB, &[FEED.as_bytes()]).unwrap();
         assert_eq!(whole.len(), 2);
         let bytes = FEED.as_bytes();
         for cut in 0..=bytes.len() {
-            let got = frame(&settings, 16 * MIB, &[&bytes[..cut], &bytes[cut..]]).unwrap();
+            let got = frame(&config, 16 * MIB, &[&bytes[..cut], &bytes[cut..]]).unwrap();
             assert_eq!(got, whole, "cut at {cut}");
         }
         let singles: Vec<&[u8]> = bytes.chunks(1).collect();
-        assert_eq!(frame(&settings, 16 * MIB, &singles).unwrap(), whole);
+        assert_eq!(frame(&config, 16 * MIB, &singles).unwrap(), whole);
     }
 
     /// The label a failure is counted under: the metrics `code`, or `decode`
@@ -474,7 +348,7 @@ mod tests {
         ];
         let mut bad = Vec::new();
         for (case, doc, want_kind, needle) in cases {
-            match frame(&XmlSettings::default(), 16 * MIB, &[doc.as_bytes()]) {
+            match frame(&XmlConfig::default(), 16 * MIB, &[doc.as_bytes()]) {
                 Ok(rows) => bad.push(format!("{case}: {} rows, want a failure", rows.len())),
                 Err(e) if kind(&e) == want_kind && e.to_string().contains(needle) => {}
                 Err(e) => bad.push(format!(
@@ -494,24 +368,24 @@ mod tests {
             b"</a></r>",
         ]
         .concat();
-        let rows = frame(&XmlSettings::default(), 16 * MIB, &[&latin1]).unwrap();
+        let rows = frame(&XmlConfig::default(), 16 * MIB, &[&latin1]).unwrap();
         assert_eq!(data(rows), vec![json!({"a": ["caf\u{e9}"]})]);
     }
 
     #[test]
     fn a_record_past_the_bound_fails_as_oversize_and_a_lower_depth_cap_applies() {
         let big = format!("<r><a>{}</a><a>1</a></r>", "x".repeat(4096));
-        let err = frame(&XmlSettings::default(), 1024, &[big.as_bytes()])
+        let err = frame(&XmlConfig::default(), 1024, &[big.as_bytes()])
             .expect_err("a 4 KiB record under a 1 KiB bound");
         assert!(matches!(err, Error::OversizePage { max: 1024 }), "{err:?}");
         assert_eq!(err.api_error_code(), "oversize_page");
 
         let held = [b"<r><a>".as_slice(), &[b'x'; 2048], b"</a></r>"];
-        let err = frame(&XmlSettings::default(), 1024, &held)
+        let err = frame(&XmlConfig::default(), 1024, &held)
             .expect_err("a record that never ends inside the bound");
         assert!(matches!(err, Error::OversizePage { max: 1024 }), "{err:?}");
 
-        let shallow = with(|s| s.max_depth = 2);
+        let shallow = with(|s| s.limits.max_depth = 2);
         let err = frame(&shallow, 16 * MIB, &[b"<a><b><c/></b></a>"]).expect_err("depth 3");
         assert!(
             matches!(&err, Error::Decode(t) if t.contains("nest deeper than 2")),
@@ -520,26 +394,24 @@ mod tests {
         assert!(frame(&shallow, 16 * MIB, &[b"<a><b/><b/></a>"]).is_ok());
     }
 
+    /// The block reads with grippo's key names, an unknown or old key is
+    /// refused, a zero depth cap fails validation, and the record bound is the
+    /// smaller of the caller's and the config's.
     #[test]
-    fn settings_load_with_every_key_optional_and_reject_what_they_do_not_know() {
-        let none: XmlSettings = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(none, XmlSettings::default());
-        assert!(none.soap);
-        let full: XmlSettings = serde_json::from_value(json!({
+    fn the_block_reads_grippos_keys_and_the_record_bound_is_the_smaller() {
+        let none: XmlConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(none, XmlConfig::default());
+        let full: XmlConfig = serde_json::from_value(json!({
             "record": "/feed/entry",
             "arrays": "auto",
             "namespaces": "expand",
-            "soap": false,
-            "max_depth": 8
+            "dialects": "off",
+            "limits": {"max_depth": 8}
         }))
         .unwrap();
         assert_eq!(full.record, record("/feed/entry"));
-        assert_eq!(full.max_depth, 8);
-        assert_eq!(
-            serde_json::to_value(&full).unwrap()["record"],
-            "/feed/entry",
-            "a record path round trips as written"
-        );
+        assert_eq!(full.limits.max_depth, 8);
+        assert!(validate(&full).is_ok());
         for (case, bad) in [
             (
                 "a path without a leading slash",
@@ -547,23 +419,32 @@ mod tests {
             ),
             ("an empty step", json!({"record": "/feed//entry"})),
             ("an unknown key", json!({"explode": true})),
+            ("the old soap key", json!({"soap": false})),
+            ("the old max_depth key", json!({"max_depth": 8})),
             ("an unknown namespaces mode", json!({"namespaces": "fold"})),
         ] {
-            assert!(
-                serde_json::from_value::<XmlSettings>(bad).is_err(),
-                "{case}"
+            assert!(serde_json::from_value::<XmlConfig>(bad).is_err(), "{case}");
+        }
+        assert!(validate(&with(|s| s.limits.max_depth = 0)).is_err());
+        assert!(validate(&XmlConfig::default()).is_ok());
+
+        // (caller's bound, record bound held)
+        for (bound, held) in [(1024, 1024), (0, 1), (usize::MAX, 16 * MIB)] {
+            let limits = reader(&XmlConfig::default(), bound).limits;
+            assert_eq!(
+                (limits.max_record_bytes, limits.detect_bytes),
+                (held, held),
+                "{bound}"
             );
         }
-        assert!(with(|s| s.max_depth = 0).validate().is_err());
-        assert!(XmlSettings::default().validate().is_ok());
     }
 
     #[test]
     fn a_complete_page_frames_the_same_rows_as_the_stream() {
-        let settings = XmlSettings::default();
-        let rows = xml_rows(&Bytes::from_static(FEED.as_bytes()), &settings).unwrap();
+        let config = XmlConfig::default();
+        let rows = xml_rows(&Bytes::from_static(FEED.as_bytes()), &config).unwrap();
         assert_eq!(rows.len(), 2);
-        let fault = xml_rows(&Bytes::from_static(FAULT_11.as_bytes()), &settings);
+        let fault = xml_rows(&Bytes::from_static(FAULT_11.as_bytes()), &config);
         assert!(matches!(fault, Err(Error::SoapFault(_))), "{fault:?}");
     }
 }

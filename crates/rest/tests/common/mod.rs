@@ -960,6 +960,11 @@ async fn ndjson(
         "notrailing.jsonl" => two.to_owned().into_response(),
         "empty.jsonl" => String::new().into_response(),
         "single.jsonl" => "{\"only\":true}".to_owned().into_response(),
+        "mixed.log" => "CEF:0|Acme|Firewall|1.0|100|blocked|5|src=10.0.0.1 act=deny\n\
+                        a plain line\n\
+                        {\"version\":\"1.1\",\"host\":\"web-1\",\"short_message\":\"disk full\",\"_marker\":\"m1\"}\n"
+            .to_owned()
+            .into_response(),
         "raw.jsonl.gz" => (
             [(header::CONTENT_TYPE, "application/gzip")],
             gzip(format!("{two}\n").as_bytes()),

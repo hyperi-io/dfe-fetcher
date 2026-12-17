@@ -16,6 +16,7 @@
 //! [`crate::emit::Emitter`], which is the one delivery path. The data flow is
 //! drawn in the README's architecture diagram.
 
+use std::fmt::NumBuffer;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -140,8 +141,8 @@ fn rewrite_reserved_keys(raw: &[u8], now_ms: u64, stamp: &Stamp<'_>) -> Option<B
     let mut index = KeyIndex::new();
     let mut members = index.read(raw).ok()?;
     members.check().ok()?;
-    let mut digits = itoa::Buffer::new();
-    let now = Text::json(digits.format(now_ms)).ok()?;
+    let mut digits = NumBuffer::new();
+    let now = Text::json(now_ms.format_into(&mut digits)).ok()?;
     // In RESERVED_KEYS order.
     let values = [
         now,
@@ -191,8 +192,8 @@ fn stamp_object(raw: &[u8], insert_pos: usize, now_ms: u64, stamp: &Stamp<'_>) -
     // Written straight into the record buffer, so the fast path allocates
     // once: the literals are escaped per batch and the timestamp formats
     // into a stack buffer.
-    let mut digits = itoa::Buffer::new();
-    let now_str = digits.format(now_ms);
+    let mut digits = NumBuffer::new();
+    let now_str = now_ms.format_into(&mut digits);
     buf.extend_from_slice(b"\"_timestamp_fetcher\":");
     buf.extend_from_slice(now_str.as_bytes());
     buf.extend_from_slice(b",\"_timestamp_received\":");

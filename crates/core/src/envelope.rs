@@ -19,6 +19,7 @@
 //! incompleteness signal; [`Reassembler`] is that check.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::NumBuffer;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -227,7 +228,7 @@ impl Snapshot {
         b.extend_from_slice(kind.as_str().as_bytes());
         b.extend_from_slice(b"\",");
         b.extend_from_slice(&self.head);
-        b.extend_from_slice(itoa::Buffer::new().format(seq).as_bytes());
+        b.extend_from_slice(seq.format_into(&mut NumBuffer::new()).as_bytes());
         b
     }
 
@@ -237,7 +238,7 @@ impl Snapshot {
         let mut b = self.frame(Kind::Begin, self.seq, 32);
         if let Some(total) = total {
             b.extend_from_slice(b",\"total\":");
-            b.extend_from_slice(itoa::Buffer::new().format(total).as_bytes());
+            b.extend_from_slice(total.format_into(&mut NumBuffer::new()).as_bytes());
         }
         b.push(b'}');
         Bytes::from(b)
@@ -269,7 +270,7 @@ impl Snapshot {
             32 + key_literal.as_ref().map_or(0, String::len),
         );
         b.extend_from_slice(b",\"bytes\":");
-        b.extend_from_slice(itoa::Buffer::new().format(bytes).as_bytes());
+        b.extend_from_slice(bytes.format_into(&mut NumBuffer::new()).as_bytes());
         if let Some(key) = key_literal {
             b.extend_from_slice(b",\"row_key\":");
             b.extend_from_slice(key.as_bytes());
@@ -286,7 +287,7 @@ impl Snapshot {
         let completed = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         let mut b = self.frame(Kind::End, row_count, 64);
         b.extend_from_slice(b",\"row_count\":");
-        b.extend_from_slice(itoa::Buffer::new().format(row_count).as_bytes());
+        b.extend_from_slice(row_count.format_into(&mut NumBuffer::new()).as_bytes());
         b.extend_from_slice(b",\"completed_at\":\"");
         b.extend_from_slice(completed.as_bytes());
         b.extend_from_slice(b"\"}");

@@ -555,6 +555,7 @@ sources:
       # topic_per_dump_unit: false      # stores land on runzero instead, sharing its table
       interval_secs: 3600
       # filter: 'record.alive == true'  # CEL over the enveloped row; hot-reloaded
+      # autoparse: { enabled: true }    # parse a `lines` or `ndjson` unit's lines a format detects into their fields
       auth:
         mode: bearer
         token: "vault:kv/data/runzero/self_hosted:export_token"   # the organisation's Export token
@@ -1153,13 +1154,15 @@ scaling:
 #       topic: "exports"                # dump units land on exports-assets, a tail on exports
 #       topic_per_dump_unit: true       # false lands the dump units on exports too
 #       filter: 'record.alive == true'  # optional CEL over the enveloped row, hot-reloaded
+#       autoparse: { enabled: false }   # true lands a tail line or NDJSON dump line a format detects as its fields
+#       # autoparse: { enabled: true, candidates: [cef, syslog] }   # detect these formats only
 #       units:
 #         - unit: assets
 #           dump:
 #             paths: ["/data/exports/**/*.jsonl.gz", "/data/exports/**/*.csv"]
 #             decoder: auto             # auto | ndjson | json_array | csv | xml; auto picks by extension (.jsonl/.ndjson, .json, .csv, .xml)
 #             chunk_bytes: 65536        # bytes read per chunk; one chunk plus the open row is held ahead of the driver
-#             xml: { record: auto, arrays: always, namespaces: strip, soap: true, max_depth: 64 }   # decoder xml only; every key optional
+#             xml: { record: auto, arrays: always, namespaces: strip, dialects: auto, limits: { max_depth: 64 } }   # decoder xml only; every key optional
 #           row_key: "/id"              # JSON pointer to the row's identity, for the oversize stub
 #         - unit: logs
 #           tail:

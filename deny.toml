@@ -21,6 +21,8 @@ ignore = [
 allow = [
     "MIT",
     "Apache-2.0",
+    # ar_archive_writer, a build dependency of psm via stacker via grippo.
+    "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
@@ -35,6 +37,7 @@ allow = [
     "CC0-1.0",
     "CDLA-Permissive-2.0",
     "BUSL-1.1",
+    "LicenseRef-BUSL-1.1-HyperI",
 ]
 confidence-threshold = 0.8
 

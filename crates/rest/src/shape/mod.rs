@@ -33,6 +33,7 @@ use reqwest::header::HeaderMap;
 use serde_json::Value;
 
 use bytes::Bytes;
+use dfe_fetcher_core::autoparse::Autoparsers;
 use dfe_fetcher_core::checkpoint::CheckpointValue;
 use dfe_fetcher_core::error::{Error, Result};
 use dfe_fetcher_core::metric_names;
@@ -687,13 +688,18 @@ impl RestShape {
                 if let (Some(predicate), Some(value)) = (stage.fail_when, &tree) {
                     self.check_failure(predicate, value, &response_headers)?;
                 }
-                let framed = stage.decoder.frame_page(&body)?;
+                let framed = stage.decoder.frame_page_with(&body, stage.autoparse)?;
                 (
                     futures::stream::iter(framed.into_iter().map(Ok)).boxed(),
                     tree,
                 )
             } else {
-                (stage.decoder.frame(stream, endpoint.max_page_bytes), None)
+                (
+                    stage
+                        .decoder
+                        .frame_with(stream, endpoint.max_page_bytes, stage.autoparse),
+                    None,
+                )
             };
         let rows = match stage.builder {
             Some(builder) => builder.expand_stream(rows, ctx.clone()),
@@ -862,6 +868,7 @@ fn settle_secs(ctx: &TemplateCtx) -> u64 {
 struct Stage<'a> {
     request: &'a BoundRequest,
     decoder: &'a Decoder,
+    autoparse: &'a Autoparsers,
     builder: Option<RowBuilder>,
     pager: &'a Pager,
     fail_when: Option<&'a crate::profile::Predicate>,
@@ -878,6 +885,7 @@ impl<'a> Stage<'a> {
         Self {
             request: &endpoint.request,
             decoder: &endpoint.decoder,
+            autoparse: &endpoint.autoparse,
             builder: endpoint.builder,
             pager: &endpoint.pager,
             fail_when: endpoint.fail_when.as_ref(),
@@ -890,6 +898,7 @@ impl<'a> Stage<'a> {
         Self {
             request: &lookup.request,
             decoder: &lookup.decoder,
+            autoparse: &lookup.autoparse,
             builder: lookup.builder,
             pager: &lookup.pager,
             fail_when: None,

@@ -100,7 +100,7 @@ pub fn framers(data: &[u8]) {
             {
                 assert_eq!(
                     streamed,
-                    split_lines(&page, wrap),
+                    split_lines(&page, wrap, &dfe_fetcher_core::autoparse::OFF),
                     "blocks and the whole buffer frame the same lines"
                 );
             }

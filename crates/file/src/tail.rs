@@ -211,6 +211,7 @@ mod tailer {
     use file_source_common::checkpointer::{Checkpointer, CheckpointsView};
     use file_source_common::{FileFingerprint, FileSourceInternalEvents, Fingerprinter};
 
+    use dfe_fetcher_core::autoparse::{Autoparser, Autoparsers, Lines};
     use dfe_fetcher_core::batch::Lease;
     use dfe_fetcher_core::checkpoint::CheckpointValue;
     use dfe_fetcher_core::error::{Error, Result};
@@ -520,6 +521,7 @@ mod tailer {
         spec: TailSpec,
         unit: Arc<str>,
         lease: Arc<dyn Lease>,
+        autoparse: Option<Arc<Autoparser>>,
         running: Mutex<Option<Running>>,
         /// Runs being stopped. A tick dropped while its restart stops the old
         /// run leaves it here, and `start` and `stop_at` wait for it so no
@@ -575,6 +577,7 @@ mod tailer {
                 spec,
                 unit: Arc::from(unit),
                 lease,
+                autoparse: None,
                 running: Mutex::new(None),
                 stopping: std::sync::Mutex::new(Vec::new()),
                 lifecycle: Mutex::new(()),
@@ -856,12 +859,30 @@ mod tailer {
             Ok(())
         }
 
-        /// A line as a row: trimmed NDJSON, or wrapped text; nothing for a
-        /// blank line.
+        /// Parse each line with `autoparse`'s parser for this tail's decoder.
+        #[must_use]
+        pub fn autoparsed(mut self, autoparse: &Autoparsers) -> Self {
+            let lines = match self.spec.decoder {
+                TailDecoder::Ndjson => Lines::Ndjson,
+                TailDecoder::Line => Lines::Text,
+            };
+            self.autoparse = autoparse.of(lines).cloned();
+            self
+        }
+
+        /// A line as a row: its fields when autoparse takes it, else trimmed
+        /// NDJSON or wrapped text. A blank line is no row.
         fn decode(&self, text: &Bytes) -> Option<Bytes> {
             let (start, end) = trim_range(text);
             if start == end {
                 return None;
+            }
+            if let Some(row) = self
+                .autoparse
+                .as_ref()
+                .and_then(|parser| parser.parse(&text[start..end]))
+            {
+                return Some(row);
             }
             Some(match self.spec.decoder {
                 TailDecoder::Ndjson => text.slice(start..end),
