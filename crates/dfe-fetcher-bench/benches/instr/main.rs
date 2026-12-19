@@ -6,7 +6,8 @@
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! W1 is a REST page of JSON events and W2 a CSV file page, each taken through the fetcher one
+//! W1 is a REST page of JSON events, W2 a CSV file page and W3 a page whose events clash with the
+//! fetcher's reserved keys, each taken through the fetcher one
 //! stage further an arm. Gungraun counts each arm's N iterations in perf direct mode, and
 //! bench-harness keeps setup and teardown outside the count:
 //!
@@ -29,6 +30,8 @@ mod sinks;
 mod w1;
 #[cfg(target_os = "linux")]
 mod w2;
+#[cfg(target_os = "linux")]
+mod w3;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -38,7 +41,7 @@ mod linux {
     use bench_harness::{Allocator, Case, Done, case, gungraun, run, teardown};
     use gungraun::{LibraryBenchmarkConfig, library_benchmark, library_benchmark_group};
 
-    use crate::{w1, w2};
+    use crate::{w1, w2, w3};
 
     /// The allocator this bench links, as the release build links it.
     const ALLOCATOR: Allocator = Allocator::Named("jemalloc");
@@ -63,6 +66,10 @@ mod linux {
         case("W2", &w2::arms(), name)
     }
 
+    fn setup_w3(name: &str) -> Case {
+        case("W3", &w3::arms(), name)
+    }
+
     #[library_benchmark(setup = setup_w1, teardown = teardown)]
     #[bench::control_copy_batch_b100("control_copy_batch_b100")]
     #[bench::frame_batch_b100("frame_batch_b100")]
@@ -83,7 +90,17 @@ mod linux {
         black_box(run(arm))
     }
 
-    library_benchmark_group!(name = instr, benchmarks = [w1_rest, w2_csv]);
+    #[library_benchmark(setup = setup_w3, teardown = teardown)]
+    #[bench::control_copy_batch_b100("control_copy_batch_b100")]
+    #[bench::frame_batch_b100("frame_batch_b100")]
+    #[bench::stamp_batch_b100("stamp_batch_b100")]
+    #[bench::outbound_batch_b100("outbound_batch_b100")]
+    #[bench::batch_batch_b100("batch_batch_b100")]
+    fn w3_clash(arm: Case) -> Done {
+        black_box(run(arm))
+    }
+
+    library_benchmark_group!(name = instr, benchmarks = [w1_rest, w2_csv, w3_clash]);
 }
 
 #[cfg(target_os = "linux")]

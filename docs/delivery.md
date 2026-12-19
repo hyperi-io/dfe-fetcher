@@ -164,6 +164,7 @@ Each intake reports its guarantee in `pipeline_delivery_guarantee{listener,guara
 | `transport_healthy{transport="output"}` | 1. It reads 0 while any default output is down, and new ticks wait until it is back |
 | `transport_backpressured_total{transport="output"}` | Flat. It counts held passes and the scheduler's waits for readiness, so a steady climb is a batch held or an output down |
 | `usage_ingested_bytes_total{org_id}` | Tracks what the providers hand over |
+| `dfe_fetcher_reserved_key_rewrites_total` | Flat or low. Each count is a record that carried `_source`, `_org_id` or another key the fetcher writes, rebuilt with the provider's value parked as `<key>_original` |
 
 ## Related
 

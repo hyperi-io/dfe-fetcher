@@ -1,0 +1,4 @@
+{"id":"e1","action":"login","_source":"vendor-feed","_org_id":"tenant-a","detail":{"user":"alice"}}
+{"id":"e2","action":"logout","_timestamp_received":1757000000000,"_timestamp_fetcher":1757000000000}
+{"id":"e3","action":"update","_source":"vendor-feed","_source_original":"older","_org_id":"tenant-b"}
+{"id":"e4","action":"delete","_source_fetcher":"other.feed","note":"a quote \" in the text"}

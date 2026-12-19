@@ -85,6 +85,20 @@ Outside every arm: the file read and the tail's offsets, the checkpoint and the 
 
 W2 path files: `crates/rest/src/decode/mod.rs`, `crates/core/src/frame.rs` (`csv_rows`), and W1's `crates/fetcher/src/pipeline/mod.rs` and `crates/core/src/batch.rs`.
 
+W3 is one REST response of B = 100 events under a `value` array, cycled from 4 events that each carry a key the fetcher writes (`benches/instr/fixtures/w3/events.ndjson`), so the stamp rebuilds the record and parks the provider's value as `<key>_original`. `dfe_fetcher_reserved_key_rewrites_total` counts each rebuild.
+
+| Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `control_copy_batch_b100` | A copy of each event, the drift check no fetcher change touches | control | 10,000 | 100 | batch | - | - | - | - | none | no | none |
+| `frame_batch_b100` | The `json_at` decoder reading the rows at `/value` | json_at, clashing | 10,000 | 100 | batch | - | - | - | - | none | no | none |
+| `stamp_batch_b100` | The reserved-key rewrite: each clashing key replaced and parked, and the timestamps, source names and org written | json_at, clashing, stamped | 10,000 | 100 | batch | - | - | - | - | none | no | none |
+| `outbound_batch_b100` | Each rebuilt row wrapped for its topic | json_at, clashing, stamped, outbound | 10,000 | 100 | batch | - | - | - | - | none | no | none |
+| `batch_batch_b100` | The rows buffered by the batcher and the batch taken | json_at, clashing, stamped, outbound, batched | 10,000 | 100 | batch | - | - | - | - | none | no | none |
+
+W3 runs W1's stages on other records. The stamp arm is the comparison for W1's: both take `enrich_record_with`, and W1's append path allocates once while this rewrite parses the record's keys.
+
+W3 path files: W1's, with `crates/fetcher/src/pipeline/mod.rs` (`rewrite_reserved_keys`) the code it exists for.
+
 ## Criterion benches
 
 The `pipeline` bench in `crates/fetcher` times, not counts, four paths:

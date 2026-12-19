@@ -25,6 +25,7 @@ dfe-fetcher-core = { workspace = true }
 dfe-fetcher-rest = { workspace = true }
 bytes = { workspace = true }
 tokio-util = { workspace = true }
+serde_json = { workspace = true }
 temp-env = "0.3.6"
 
 # Instruction counts for benches/instr only. Its perf mode runs on Linux alone.

@@ -1995,6 +1995,7 @@ dependencies = [
  "dfe-fetcher",
  "dfe-fetcher-core",
  "dfe-fetcher-rest",
+ "serde_json",
  "temp-env",
  "tikv-jemallocator",
  "tokio-util",

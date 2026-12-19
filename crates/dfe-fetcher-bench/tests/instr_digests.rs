@@ -22,3 +22,5 @@ mod sinks;
 mod w1;
 #[path = "../benches/instr/w2.rs"]
 mod w2;
+#[path = "../benches/instr/w3.rs"]
+mod w3;
