@@ -17,6 +17,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -40,6 +42,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -51,21 +54,15 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
     accTitle: L3 Components -- dfe-fetcher
     accDescr: dfe-engine writes the fetcher's config. APIs, databases and files feed the source framework, and external tools feed the extractors. Inside dfe-fetcher both hand records to the emitter, which sends them to Kafka topics or a DFE service over gRPC. A record the transport refuses for good goes to the dead letters.
-
-    subgraph CTRL["Control"]
-        direction LR
-        engine("<b>dfe-engine</b><br/><span>writes the config</span>")
-    end
-
+    engine("<b>dfe-engine</b><br/><span>writes the config</span>")
     subgraph IN["Inputs"]
         direction LR
         providers("<b>APIs, databases, files</b><br/><span>polled by the framework</span>")
         tools("<b>External tools</b><br/><span>run or heard by extractors</span>")
     end
-
     subgraph FETCH["dfe-fetcher"]
         direction LR
         framework("<b>Source framework</b><br/><span>REST, DB and file readers</span>")
@@ -74,43 +71,34 @@ flowchart TB
         framework --> emitter
         extractors --> emitter
     end
-
-    subgraph OUT["Destinations"]
-        direction LR
-        kafka[("<b>Kafka</b><br/><span>*_land topics</span>")]
-        grpc("<b>DFE service</b><br/><span>over gRPC</span>")
-    end
-
-    subgraph DL["Dead letters"]
-        direction LR
-        dlq[("<b>DLQ</b><br/><span>Kafka topic or file spool</span>")]
-    end
-
-    CTRL -.->|config| FETCH
+    kafka("<b>Kafka</b><br/><span>*_land topics</span>")
+    grpc("<b>DFE service</b><br/><span>over gRPC</span>")
+    dlq("<b>DLQ</b><br/><span>Kafka topic or file spool</span>")
+    engine -.-> FETCH
     IN --> FETCH
-    FETCH --> OUT
-    FETCH -.->|refused for good| DL
+    FETCH --> kafka
+    FETCH --> grpc
+    FETCH -.->|refused<br/>for good| dlq
   class providers,tools ext
   class engine control
   class framework,extractors,emitter part
   class kafka,dlq bus
   class grpc load
-  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
-  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
-  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
-  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
-  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
-  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
-  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
-  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
-  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
-  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
-  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style CTRL fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style IN fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style FETCH fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style OUT fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style DL fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:begin
+    classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+    classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+    classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+    classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+    classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+    classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+    classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+    classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+    classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+    classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+    classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+    style IN fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    style FETCH fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:end
 ```
 
 *Figure 1. L3 Components -- dfe-fetcher. APIs, databases, files and External tools are outside DFE.* Up: [L2 Services -- DFE deployment](https://github.com/hyperi-io/dfe-infra/blob/main/docs/architecture.md). Down: [L4 Detail -- Source framework](internals.md), [L4 Detail -- Extractors](extractors.md), [L4 Detail -- Emitter](delivery.md).
@@ -172,6 +160,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -195,6 +185,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -277,7 +268,9 @@ The release image has every database engine, the file tailer and jemalloc. A sou
     - [L4 Detail -- One tick](internals.md#how-it-works)
   - [L4 Detail -- Extractors](extractors.md)
     - [L4 Detail -- Container extractor lifecycle](extractors.md#how-it-works)
+    - [L4 Detail -- Container extractor stop](extractors.md#how-it-works)
     - [L4 Detail -- Choosing a mode for a source](extractors.md#profile-container-or-vector)
+    - [L4 Detail -- Choosing a mode for a source, anything else](extractors.md#profile-container-or-vector)
   - [L4 Detail -- Emitter](delivery.md)
   - [L4 Detail -- Configuration cascade](reference/configuration.md)
   - [L4 Detail -- Workspace crates](../CONTRIBUTING.md#where-things-live)
