@@ -23,15 +23,10 @@ emits one record per line. Typical feeds:
 - AWS VPC Flow Logs -> S3
 - AWS WAF logs -> S3
 
-The source is a family of backends selected per entry by a `provider`
-discriminator:
-
-- `s3` - SigV4-signed ListObjectsV2 + GetObject, tested live. Also works
-  against S3-compatible stores (MinIO, Cloudflare R2, Backblaze B2) via
-  `endpoint_override`.
-- `gcs` and `azure_blob` - NOT IMPLEMENTED. The config parses, but each is
-  skipped at load with a warning naming it, and the block's S3 backend still
-  runs. They read nothing, so leave them out of your config.
+Each backend entry names its `provider`. The one provider is `s3`: SigV4-signed
+ListObjectsV2 + GetObject, tested live. It also works against S3-compatible
+stores (MinIO, Cloudflare R2, Backblaze B2) via `endpoint_override`. A `gcs` or
+`azure_blob` entry is an unknown provider and fails the config at load.
 
 The S3 backend runs on the shipped `object_store` profile (`crates/fetcher/profiles/object_store.yaml`), and the `sources.object_store` block below maps onto one instance of it at load, one unit per prefix. The highest `last_modified` (and key) a tick delivered is the prefix's checkpoint, committed once the prefix's whole tick is delivered, and the next listing starts there. So an object is read once while ticks succeed. A tick that fails partway, or a crash before the commit, commits nothing, and the next tick reads again the objects it had already delivered: delivery is at least once, so a consumer that counts records dedupes on `_dfe_fetcher_object.key`. A first tick, with no checkpoint, starts at the start of the scheduler's window: `cursor.default_window_hours` back (one hour by default, or one fetch interval if that is longer), so objects already older than that are never read. A refused listing (401 or 403) fails that prefix's tick and the other prefixes still run. An object that keeps failing is retried per the profile's policy and then fails the prefix's tick, so the checkpoint never advances past it.
 
@@ -193,7 +188,7 @@ Field reference (S3 backend):
 
 | Field | Meaning |
 |-------|---------|
-| `provider` | `s3`. `gcs` and `azure_blob` parse but are skipped (Overview) |
+| `provider` | `s3` |
 | `region` | AWS region for SigV4 signing and endpoint construction |
 | `access_key_id`, `secret_access_key` | Static credentials, each an inline value, an `env:VAR` spec, or a `vault:` spec |
 | `endpoint_override` | Optional, for MinIO, R2, B2, or VPC endpoints |
@@ -294,10 +289,7 @@ The keys `AccessKeyId` / `SecretAccessKey` (AWS casing) are also accepted.
 
 3. The health check is the key pair resolving, with no probe request.
 
-4. A `gcs` or `azure_blob` backend in the config logs a warning at load that
-   the backend is not implemented and is skipped. Remove it.
-
-5. Emitted records carry a `_dfe_fetcher_object` envelope with
+4. Emitted records carry a `_dfe_fetcher_object` envelope with
    `provider`, `bucket`, `key`, `last_modified`, and `size`, so you can
    filter and route downstream.
 

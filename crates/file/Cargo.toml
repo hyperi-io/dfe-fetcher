@@ -31,10 +31,11 @@ futures = { workspace = true }
 glob = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
 tokio-util = { workspace = true, optional = true }
 tracing = { workspace = true }
+# log_sampled, for the tailer's repeating warnings.
+scalo = { workspace = true, features = ["logger"], optional = true }
 
 # Vector's tailer, copied in: third-party/README.md.
 file-source = { path = "../../third-party/vector-file-source", optional = true }
@@ -43,10 +44,11 @@ file-source-common = { path = "../../third-party/vector-file-source-common", opt
 [dev-dependencies]
 flate2 = { workspace = true }
 scalo = { workspace = true, features = ["yaml"] }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [features]
 default = []
 # The app forwards this as `file-tail`: docs/architecture.md "Build graph".
-tail = ["dep:file-source", "dep:file-source-common", "dep:tokio-util"]
+tail = ["dep:file-source", "dep:file-source-common", "dep:scalo", "dep:tokio-util"]

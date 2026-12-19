@@ -55,7 +55,6 @@ scalo = { workspace = true, features = [
     "transport-memory",
     "spool",
     "tiered-sink",
-    "runtime",
     "secrets",
     "secrets-vault",
     "dlq",
@@ -69,7 +68,6 @@ scalo = { workspace = true, features = [
     "scaling",
     "memory",
     "version-check",
-    "worker-pool",
     "tls",
 ] }
 
@@ -103,8 +101,6 @@ axum = { workspace = true }
 bytes = { workspace = true }
 
 chrono = { workspace = true }
-async-trait = { workspace = true }
-url = { workspace = true }
 
 sha2 = { workspace = true }
 hex = { workspace = true }
@@ -114,10 +110,12 @@ tempfile = { workspace = true }
 tikv-jemallocator = { version = "0.8.0", optional = true }
 
 [dev-dependencies]
+dfe-fetcher-core = { workspace = true, features = ["test-support"] }
+# `pause` and `advance` in the scheduler tests.
+tokio = { workspace = true, features = ["test-util"] }
 criterion = { version = "0.8.2", features = ["html_reports"] }
 tokio-stream = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
-tokio-test = "0.4.6"
 dotenvy = "0.15.7"
 wiremock = "0.6.5"
 reqwest = { workspace = true, features = ["json", "rustls"] }
@@ -136,6 +134,8 @@ aws-lc-rs = { workspace = true }
 jsonwebtoken = { workspace = true }
 base64 = { workspace = true }
 flate2 = { workspace = true }
+# The e2e HANA test builds its connection URL.
+url = { workspace = true }
 
 [features]
 default = []
@@ -146,9 +146,7 @@ db-odbc = ["dfe-fetcher-db/odbc"]
 db-clickhouse = ["dfe-fetcher-db/clickhouse"]
 db-mongodb = ["dfe-fetcher-db/mongodb"]
 db-hana = ["dfe-fetcher-db/hana"]
-# `file` is a name only: the dump is always built.
-file = []
-file-tail = ["file", "dfe-fetcher-file/tail"]
+file-tail = ["dfe-fetcher-file/tail"]
 full = ["jemalloc", "db-odbc", "db-clickhouse", "db-mongodb", "db-hana", "file-tail"]
 
 [[bench]]

@@ -53,7 +53,7 @@
 //! is refused at the first tail: a null never compares greater than anything, so
 //! a row with one would be skipped.
 
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use bytes::Bytes;
@@ -74,8 +74,8 @@ use dfe_fetcher_core::error::{Error, Result};
 use crate::config::{BatchSpec, url_part_decoded};
 use crate::keyset;
 use crate::lines::{LeasedBlock, rows_of_blocks};
-use crate::secret::Secret;
 use crate::store::{Dialect, Store};
+use dfe_fetcher_core::secret::ScaloSecret;
 
 /// The driver crate, re-exported so a caller can seed or inspect a system
 /// with the client the engine itself speaks through.
@@ -134,19 +134,6 @@ pub fn connect_params(url: &str) -> Result<ConnectParams> {
     let mut builder = ConnectParamsBuilder::from(parsed.as_str()).map_err(invalid)?;
     builder.dbuser(user).password(password);
     builder.build().map_err(invalid)
-}
-
-/// Install rustls's process-wide crypto provider when none is set, once: the
-/// driver builds its client config from the default, and a build carrying more
-/// than one provider has none to pick.
-fn ensure_crypto_provider() {
-    static INSTALL: Once = Once::new();
-    INSTALL.call_once(|| {
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            // Another thread may have installed one first, which is as good.
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        }
-    });
 }
 
 /// How a key column is compared: the placeholder text and the bound value.
@@ -422,7 +409,7 @@ struct Statement {
 
 /// One store on a HANA system.
 pub struct HanaStore {
-    url: Arc<Secret>,
+    url: Arc<ScaloSecret>,
     query: String,
     /// The key columns as configured, written into the SQL.
     keys: Vec<String>,
@@ -441,7 +428,7 @@ impl HanaStore {
     #[must_use]
     pub fn new(
         unit: &str,
-        url: Arc<Secret>,
+        url: Arc<ScaloSecret>,
         query: String,
         keys: Vec<String>,
         batch: BatchSpec,
@@ -475,9 +462,6 @@ impl HanaStore {
         // A referenced spec could not be inspected at load, so the check runs on the resolved text.
         if let Some(issue) = crate::config::hana_url_issue(url) {
             return Err(Error::Config(format!("connection_string: {issue}")));
-        }
-        if url.starts_with("hdbsqls://") {
-            ensure_crypto_provider();
         }
         // The driver fetches by rows. The first round trip is one row and `blocks` resizes
         // each later one from the width of the recent rows, so a round trip holds about
@@ -714,22 +698,8 @@ impl Store for HanaStore {
     }
 
     fn tail(&self, after: Option<Vec<Value>>, limit: u32) -> RowStream<'_> {
-        if self.keys.is_empty() {
-            return futures::stream::once(async {
-                Err(Error::Config("tail on a store with no key columns".into()))
-            })
-            .boxed();
-        }
-        if let Some(values) = &after
-            && values.len() != self.keys.len()
-        {
-            let problem = format!(
-                "checkpoint has {} values for {} key columns; the key list changed under a live \
-                 checkpoint",
-                values.len(),
-                self.keys.len()
-            );
-            return futures::stream::once(async move { Err(Error::Cursor(problem)) }).boxed();
+        if let Some(refused) = crate::keyset::refuse_tail(self.keys.len(), after.as_deref()) {
+            return refused;
         }
         let start = async move {
             let kinds = self.key_kinds().await?;
@@ -766,7 +736,7 @@ mod tests {
     fn store(keys: &[&str]) -> HanaStore {
         HanaStore::new(
             "audit",
-            Arc::new(Secret::new(SensitiveString::from(
+            Arc::new(ScaloSecret::new(SensitiveString::from(
                 "hdbsql://u:p@h:1".to_owned(),
             ))),
             "SELECT TIMESTAMP, CONNECTION_ID, USER_NAME FROM SYS.AUDIT_LOG".into(),

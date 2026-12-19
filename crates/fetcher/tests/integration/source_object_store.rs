@@ -30,8 +30,8 @@ use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use dfe_fetcher::config::{
-    Config, GcsBackendConfig, ObjectStoreBackendConfig, ObjectStoreBucket, ObjectStoreFormat,
-    ObjectStorePrefix, ObjectStoreSourceConfig, S3BackendConfig,
+    Config, ObjectStoreBackendConfig, ObjectStoreBucket, ObjectStoreFormat, ObjectStorePrefix,
+    ObjectStoreSourceConfig, S3BackendConfig,
 };
 use dfe_fetcher_core::FetchWindow;
 
@@ -857,38 +857,6 @@ async fn a_prefix_topic_override_routes_its_records_under_its_own_tag() {
     );
 }
 
-/// A GCS backend is not implemented: it is skipped with a warning and the
-/// S3 backend beside it still runs.
-#[tokio::test]
-async fn an_unimplemented_backend_is_skipped_and_the_s3_backend_still_runs() {
-    let server = MockServer::start().await;
-    mount_listing(
-        &server,
-        None,
-        listing_page(&[contents("logs/a.jsonl", ago(1), 1)], None),
-    )
-    .await;
-    mount_object(&server, "logs/a.jsonl", b"{\"id\":\"a\"}\n".to_vec()).await;
-    let mut cfg = s3_config(
-        &server,
-        vec![prefix("logs/", ObjectStoreFormat::Jsonl, "plain")],
-    );
-    cfg.backends.insert(
-        0,
-        ObjectStoreBackendConfig::Gcs(GcsBackendConfig {
-            service_account_key: None,
-            credential_secret: None,
-            buckets: vec![ObjectStoreBucket {
-                bucket: "gcs-bucket".into(),
-                prefixes: vec![prefix("x/", ObjectStoreFormat::Jsonl, "gcs")],
-            }],
-        }),
-    );
-    let (outcome, rows) = run(config(cfg), None).await;
-    outcome.expect("an unimplemented backend is not a failure");
-    assert_eq!(ids(&rows), ["a"]);
-}
-
 /// An object the store keeps failing to serve is retried per the policy
 /// and then fails the prefix's tick: the checkpoint does not move past it,
 /// so the next tick asks for it again and nothing is lost.
@@ -1029,9 +997,7 @@ async fn a_credential_secret_document_supplies_both_keys() {
     let server = MockServer::start().await;
     mount_listing(&server, None, listing_page(&[], None)).await;
     let mut cfg = logs_config(&server);
-    let ObjectStoreBackendConfig::S3(s3) = &mut cfg.backends[0] else {
-        panic!("s3")
-    };
+    let ObjectStoreBackendConfig::S3(s3) = &mut cfg.backends[0];
     s3.access_key_id = None;
     s3.secret_access_key = None;
     s3.credential_secret = Some(

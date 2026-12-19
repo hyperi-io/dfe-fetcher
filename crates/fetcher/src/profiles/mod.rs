@@ -733,7 +733,7 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("{{ key }}")
         );
-        assert!(endpoint.keyset().is_some(), "one request per key");
+        assert!(profile.keyset_of(endpoint).is_some(), "one request per key");
     }
 
     #[test]
@@ -745,9 +745,10 @@ mod tests {
             "/",
             "https://pypi.org",
         );
+        let profile = &shipped()["pypi"];
         assert_eq!(
-            shipped()["pypi"].endpoints[0]
-                .keyset()
+            profile
+                .keyset_of(&profile.endpoints[0])
                 .and_then(|k| k.from.as_deref()),
             Some("{{ vars.packages }}")
         );
@@ -764,8 +765,8 @@ mod tests {
         );
         let profile = &shipped()["crates_io"];
         assert_eq!(
-            profile.endpoints[0]
-                .keyset()
+            profile
+                .keyset_of(&profile.endpoints[0])
                 .and_then(|k| k.from.as_deref()),
             Some("{{ vars.crates }}")
         );
@@ -816,7 +817,7 @@ mod tests {
             Some("{{ key }}")
         );
         assert_eq!(
-            endpoint.keyset().and_then(|k| k.from.as_deref()),
+            profile.keyset_of(endpoint).and_then(|k| k.from.as_deref()),
             Some("{{ vars.modules }}")
         );
         let manifest = profile
@@ -1266,7 +1267,7 @@ mod tests {
         assert_eq!(paginate.strategy, PagerStrategy::Offset);
         assert_eq!(paginate.param.as_deref(), Some("offset"));
         assert_eq!(paginate.total_at.as_deref(), Some("/meta/pagination/total"));
-        let lookup = endpoint.lookup().expect("the entity lookup");
+        let lookup = profile.lookup_of(endpoint).expect("the entity lookup");
         assert_eq!(lookup.batch, 1000, "Falcon's ids-per-POST cap");
         assert_eq!(lookup.request.method_or(Method::Post), Method::Post);
         assert_eq!(lookup.request.path, "/alerts/entities/alerts/v2");
@@ -1400,7 +1401,7 @@ mod tests {
         assert_eq!(rows.builder, Some(RowBuilderKind::ColumnarTable));
         assert_eq!(profile.paginate_of(la).strategy, PagerStrategy::None);
         assert_eq!(
-            la.keyset().and_then(|k| k.from.as_deref()),
+            profile.keyset_of(la).and_then(|k| k.from.as_deref()),
             Some("{{ vars.log_analytics_queries }}")
         );
     }
@@ -1884,15 +1885,17 @@ mod tests {
 
         let guardduty = unit("guardduty");
         assert_eq!(profile.path_of(guardduty), "/detector/{{ key }}/findings");
-        let keyset = guardduty
-            .keyset()
+        let keyset = profile
+            .keyset_of(guardduty)
             .expect("the detectors are a keyset request");
         assert_eq!(
             keyset.request.as_ref().map(|r| (r.method, r.path.as_str())),
             Some((Some(Method::Get), "/detector"))
         );
         assert_eq!(keyset.keys_at.as_deref(), Some("/detectorIds"));
-        let lookup = guardduty.lookup().expect("the findings are a lookup");
+        let lookup = profile
+            .lookup_of(guardduty)
+            .expect("the findings are a lookup");
         assert_eq!(lookup.batch, 50, "GetFindings takes 50 ids");
         assert_eq!(lookup.request.path, "/detector/{{ key }}/findings/get");
         assert_eq!(lookup.rows.at.as_deref(), Some("/findings"));
@@ -1962,7 +1965,9 @@ mod tests {
             "the ListMetrics filter is the key"
         );
         assert_eq!(profile.max_pages_of(metrics), 10);
-        let lookup = metrics.lookup().expect("GetMetricData is the lookup");
+        let lookup = profile
+            .lookup_of(metrics)
+            .expect("GetMetricData is the lookup");
         assert_eq!(lookup.batch, 500);
         assert_eq!(lookup.rows.builder, Some(RowBuilderKind::CloudwatchMetrics));
         assert_eq!(lookup.rows.decoder, DecoderKind::Document);

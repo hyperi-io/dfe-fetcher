@@ -37,7 +37,6 @@
 #![cfg_attr(test, allow(clippy::expect_used))]
 
 pub mod config;
-pub mod credential;
 pub mod cursor;
 pub mod deployment;
 pub mod deployment_catalog;

@@ -22,8 +22,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::future::BoxFuture;
+use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use scalo::governor::{Hysteresis, MemoryPressureSource, PressureSource, UnifiedPressure};
 use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
+use scalo::metrics::{MetricsConfig, MetricsManager};
 use scalo::transport::{MemoryConfig, MemoryTransport, TransportBase, TransportReceiver};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -95,7 +97,9 @@ fn harness(config: Config, buffer_size: usize) -> Harness {
 fn harness_over(config: Config, memory: &MemoryConfig) -> Harness {
     let transport = Arc::new(MemoryTransport::new(memory).expect("memory transport"));
     let shared = SharedConfig::new(config);
-    let metrics = Arc::new(Metrics::new());
+    let metrics = Arc::new(Metrics::with_dfe(&MetricsManager::with_config(
+        MetricsConfig::offline(""),
+    )));
     let state = Arc::new(
         PipelineState::new(
             shared.clone(),
@@ -119,6 +123,21 @@ fn harness_over(config: Config, memory: &MemoryConfig) -> Harness {
         guard,
         shared,
     }
+}
+
+/// The sum of each counter in `names` across its labels, from one snapshot:
+/// a snapshot drains what it reads, so the names are asked together.
+fn counter_totals<const N: usize>(snapshotter: &Snapshotter, names: [&str; N]) -> [u64; N] {
+    let seen = snapshotter.snapshot().into_vec();
+    names.map(|name| {
+        seen.iter()
+            .filter(|(key, _, _, _)| key.key().name() == name)
+            .map(|(_, _, _, value)| match value {
+                DebugValue::Counter(n) => *n,
+                _ => 0,
+            })
+            .sum()
+    })
 }
 
 fn base_config() -> Config {
@@ -204,6 +223,9 @@ fn small() -> AccumulateConfig {
 
 #[tokio::test]
 async fn a_dump_lands_in_the_envelope_with_the_filter_applied_before_the_buffer() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recording = metrics::set_default_local_recorder(&recorder);
     let mut config = base_config();
     config.sources.rest.insert(
         "conn".into(),
@@ -278,8 +300,13 @@ async fn a_dump_lands_in_the_envelope_with_the_filter_applied_before_the_buffer(
     }
     let rebuilt = asm.complete(id.unwrap()).expect("complete snapshot");
     assert_eq!(rebuilt.len(), 2);
-    assert!(h.metrics.render().contains("dfe_records_filtered_total 1"));
-    assert!(h.metrics.render().contains("dfe_records_delivered_total 4"));
+    assert_eq!(
+        counter_totals(
+            &snapshotter,
+            ["records_filtered_total", "records_delivered_total"]
+        ),
+        [1, 4]
+    );
 }
 
 #[tokio::test]
@@ -991,6 +1018,9 @@ fn item_marked(ids: &[&str], blob: usize) -> Vec<Row> {
 /// where it was, so the rows are re-fetched rather than parked.
 #[tokio::test]
 async fn a_transport_wide_failure_aborts_the_tick_with_no_checkpoint_and_no_dead_letter() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recording = metrics::set_default_local_recorder(&recorder);
     let dir = tempfile::TempDir::new().unwrap();
     let store: Arc<dyn CursorStore> = Arc::new(
         dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
@@ -1023,10 +1053,10 @@ async fn a_transport_wide_failure_aborts_the_tick_with_no_checkpoint_and_no_dead
         dlq_entries(dlq_dir.path()).is_empty(),
         "a transport-wide failure dead-letters nothing"
     );
-    assert!(
-        !h.metrics.render().contains("dfe_messages_dlq_total 1"),
-        "{}",
-        h.metrics.render()
+    assert_eq!(
+        counter_totals(&snapshotter, ["records_dlq_total"]),
+        [0],
+        "nothing reached the dead-letter counter"
     );
 }
 
@@ -1596,6 +1626,9 @@ async fn a_unit_that_folds_two_kinds_of_mark_fails_the_tick_and_commits_nothing(
 /// and the tick commits once the output takes the rows.
 #[tokio::test]
 async fn a_full_transport_holds_the_batch_and_the_tick_commits_once_it_is_taken() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recording = metrics::set_default_local_recorder(&recorder);
     let dir = tempfile::TempDir::new().unwrap();
     let store: Arc<dyn CursorStore> = Arc::new(
         dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
@@ -1634,10 +1667,9 @@ async fn a_full_transport_holds_the_batch_and_the_tick_commits_once_it_is_taken(
         store.get("inst.conn.events").await.unwrap().is_none(),
         "no checkpoint while held"
     );
-    let rendered = h.metrics.render();
     assert!(
-        !rendered.contains("dfe_transport_backpressured_total 0\n"),
-        "each held pass counts: {rendered}"
+        counter_totals(&snapshotter, ["transport_backpressured_total"])[0] > 0,
+        "each held pass counts"
     );
 
     let drain = async {

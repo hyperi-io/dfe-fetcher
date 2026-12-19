@@ -46,7 +46,6 @@ pub mod mongo;
 #[cfg(feature = "odbc")]
 pub mod odbc;
 pub mod pump;
-pub mod secret;
 pub mod shape;
 pub mod store;
 

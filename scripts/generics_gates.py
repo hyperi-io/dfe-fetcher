@@ -134,8 +134,7 @@ GATES = (
         "credential resolution",
         r"credential::resolve\(|secrets::resolve\(",
         allowed=(
-            "crates/rest/src/auth.rs",
-            "crates/db/src/",
+            "crates/core/src/secret.rs",
             "crates/fetcher/src/config/resolve.rs",
             "crates/fetcher/src/extractor/container/mod.rs",
         ),

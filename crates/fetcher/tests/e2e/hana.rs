@@ -35,9 +35,9 @@ use serde_json::{Value, json};
 
 use dfe_fetcher_core::batch::{Lease, NoLease};
 use dfe_fetcher_core::error::Error;
+use dfe_fetcher_core::secret::ScaloSecret;
 use dfe_fetcher_core::{Mark, Row};
 use dfe_fetcher_db::hana::HanaStore;
-use dfe_fetcher_db::secret::Secret;
 use dfe_fetcher_db::{BatchSpec, Store};
 
 /// The connection URL of the target, with `password` in place of the login's
@@ -70,10 +70,12 @@ fn connection_string(password: Option<&str>) -> String {
 }
 
 fn store_with(url: &str, query: &str, keys: &[&str], batch: BatchSpec) -> HanaStore {
+    // The app's `main` installs this; a driver over `hdbsqls://` reads it.
+    scalo::tls::install_default_provider();
     let lease: Arc<dyn Lease> = Arc::new(NoLease);
     HanaStore::new(
         "e2e",
-        Arc::new(Secret::new(SensitiveString::from(url.to_owned()))),
+        Arc::new(ScaloSecret::new(SensitiveString::from(url.to_owned()))),
         query.to_owned(),
         keys.iter().map(|k| (*k).to_owned()).collect(),
         batch,

@@ -696,9 +696,7 @@ impl ObjectStoreSourceConfig {
     /// are vars; every prefix of every bucket is a unit of its own,
     /// instantiated from its format's endpoint under its `source_tag`, with
     /// the bucket and prefix as its vars and its own topic when it sets
-    /// one. A GCS or Azure Blob backend is not implemented and is skipped
-    /// with a warning, as before; a block with no S3 backend maps onto no
-    /// instance.
+    /// one. A block with no S3 backend maps onto no instance.
     ///
     /// # Errors
     ///
@@ -710,12 +708,6 @@ impl ObjectStoreSourceConfig {
         for backend in &self.backends {
             match backend {
                 ObjectStoreBackendConfig::S3(config) => s3.push(config),
-                ObjectStoreBackendConfig::Gcs(_) => tracing::warn!(
-                    "sources.object_store: the GCS backend is not implemented and is skipped; use the s3 backend, or an S3-compatible endpoint"
-                ),
-                ObjectStoreBackendConfig::AzureBlob(_) => tracing::warn!(
-                    "sources.object_store: the Azure Blob backend is not implemented and is skipped; use the s3 backend, or an S3-compatible endpoint"
-                ),
             }
         }
         let [backend] = s3.as_slice() else {
@@ -2740,9 +2732,7 @@ mod tests {
 
         let document = {
             let mut cfg = s3_block(vec![]);
-            let ObjectStoreBackendConfig::S3(s3) = &mut cfg.backends[0] else {
-                panic!("s3")
-            };
+            let ObjectStoreBackendConfig::S3(s3) = &mut cfg.backends[0];
             s3.access_key_id = None;
             s3.secret_access_key = None;
             s3.credential_secret = Some("vault:kv/data/s3:credentials".into());
@@ -2756,9 +2746,7 @@ mod tests {
         assert!(b.instance.auth.access_key_id.is_none());
 
         let mut keyless = s3_block(vec![]);
-        let ObjectStoreBackendConfig::S3(s3) = &mut keyless.backends[0] else {
-            panic!("s3")
-        };
+        let ObjectStoreBackendConfig::S3(s3) = &mut keyless.backends[0];
         s3.secret_access_key = None;
         let err = keyless.instances().unwrap_err().to_string();
         assert!(err.contains("secret_access_key"), "{err}");

@@ -1508,19 +1508,6 @@ impl Default for PaginateSpec {
     }
 }
 
-impl PaginateSpec {
-    /// Whether advancing needs the page body as a tree.
-    #[must_use]
-    pub fn reads_body(&self) -> bool {
-        let from_body = self.from.as_deref().is_some_and(|f| f.starts_with("body:"));
-        let stops_on_body = self
-            .stop_when
-            .as_deref()
-            .is_some_and(|s| s.contains("body"));
-        from_body || stops_on_body || self.total_pages_at.is_some() || self.total_at.is_some()
-    }
-}
-
 /// HTTP method of an endpoint.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
@@ -1886,30 +1873,6 @@ impl Default for EndpointSpec {
 }
 
 impl EndpointSpec {
-    /// The unit's own keyset, when it declares one.
-    #[must_use]
-    pub fn keyset(&self) -> Option<&KeysetSpec> {
-        self.construct.as_ref()?.keyset.as_ref()
-    }
-
-    /// The unit's own queue, when it declares one.
-    #[must_use]
-    pub fn queue(&self) -> Option<&QueueSpec> {
-        self.construct.as_ref()?.queue.as_ref()
-    }
-
-    /// The unit's own lookup stage, when it declares one.
-    #[must_use]
-    pub fn lookup(&self) -> Option<&LookupSpec> {
-        self.construct.as_ref()?.lookup.as_ref()
-    }
-
-    /// The unit's own manifest, when it declares one.
-    #[must_use]
-    pub fn manifest(&self) -> Option<&ManifestSpec> {
-        self.construct.as_ref()?.manifest.as_ref()
-    }
-
     /// The scope this unit's token is minted for, when it names one.
     #[must_use]
     pub fn auth_scope(&self) -> Option<&str> {
@@ -3414,7 +3377,9 @@ fn paginate_issues(p: &PaginateSpec, decoder: DecoderKind) -> Vec<(String, Strin
     if p.page_size == Some(0) {
         out.push((".page_size".into(), "must be at least 1".into()));
     }
-    if p.reads_body() && !decoder.is_page_bounded() {
+    if crate::page::Pager::build(p).is_ok_and(|pager| pager.reads_body())
+        && !decoder.is_page_bounded()
+    {
         out.push((
             String::new(),
             format!(
@@ -3965,8 +3930,8 @@ impl RestInstance {
         // A spec the resolver cannot read otherwise reaches the provider as
         // literal text and comes back as a 401 about the credential's value.
         for (field, spec) in self.auth.credential_specs() {
-            if let Some(issue) = dfe_fetcher_core::secret::spec_issue(spec.expose()) {
-                issues.push(Issue::new(format!("auth.{field}"), issue));
+            if let Err(issue) = scalo::secrets::check_spec(spec.expose()) {
+                issues.push(Issue::new(format!("auth.{field}"), issue.to_string()));
             }
         }
         if let Some(expr) = &self.filter
@@ -4232,8 +4197,7 @@ endpoints:
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert_eq!(issues[0].field, "auth.token");
         assert!(
-            issues[0].message.contains("is not a credential spec")
-                && issues[0].message.contains("`secrets-aws`"),
+            issues[0].message.contains("`secrets-aws`"),
             "{:?}",
             issues[0]
         );
@@ -4245,7 +4209,7 @@ endpoints:
 
         for (spec, wanted) in [
             ("Vault:kv/data/x:k", "matched exactly"),
-            ("vault:kv/data/x", "names no key"),
+            ("vault:kv/data/x", "missing a part"),
         ] {
             let issues = bearer(spec);
             assert_eq!(issues.len(), 1, "{spec}: {issues:?}");
@@ -4366,7 +4330,7 @@ endpoints:
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert_eq!(issues[0].field, "auth.credentials.api_key");
         assert!(
-            issues[0].message.contains("is not a credential spec"),
+            issues[0].message.contains("`secrets-aws`"),
             "{:?}",
             issues[0]
         );
@@ -5200,7 +5164,7 @@ endpoints:
             GITHUB.split("endpoints:").next().unwrap()
         );
         let profile = parse(&yaml);
-        let lookup = profile.endpoints[0].lookup().expect("a lookup");
+        let lookup = profile.lookup_of(&profile.endpoints[0]).expect("a lookup");
         assert_eq!(lookup.batch, 1000);
         assert!(lookup.request.method.is_none());
         assert_eq!(
@@ -5669,14 +5633,14 @@ units: { assets: { query: { fields: "id,alive" } }, nope: {} }
         );
         let profile = parse(&yaml);
         assert!(profile.validate().is_empty(), "{:?}", profile.validate());
-        let keyset = profile.endpoints[0].keyset().expect("a keyset");
+        let keyset = profile.keyset_of(&profile.endpoints[0]).expect("a keyset");
         assert!(keyset.from.is_none());
         assert_eq!(
             keyset.request.as_ref().map(|r| (r.method, r.path.as_str())),
             Some((Some(Method::Get), "/detector"))
         );
         assert_eq!(keyset.keys_at.as_deref(), Some("/detectorIds"));
-        let lookup = profile.endpoints[0].lookup().expect("a lookup");
+        let lookup = profile.lookup_of(&profile.endpoints[0]).expect("a lookup");
         assert_eq!(
             lookup.paginate.as_ref().map(|p| p.strategy),
             Some(PagerStrategy::Cursor)

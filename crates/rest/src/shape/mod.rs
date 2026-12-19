@@ -147,17 +147,6 @@ impl RestShape {
         ))
     }
 
-    /// A shape over an already-bound profile.
-    #[must_use]
-    pub fn new(
-        bound: BoundProfile,
-        auth: AuthMode,
-        client: reqwest::Client,
-        maturity: SourceMaturity,
-    ) -> Self {
-        Self::with_scoped_auth(bound, auth, BTreeMap::new(), client, maturity)
-    }
-
     fn with_scoped_auth(
         bound: BoundProfile,
         auth: AuthMode,
@@ -223,12 +212,7 @@ impl RestShape {
         query: &crate::profile::TemplateMap,
         ctx: &TemplateCtx,
     ) -> Result<reqwest::Url> {
-        let path = path.render(ctx)?;
-        let joined = if path.starts_with("http://") || path.starts_with("https://") {
-            path
-        } else {
-            format!("{base_url}/{}", path.trim_start_matches('/'))
-        };
+        let joined = join_url(base_url, path.render(ctx)?);
         let mut url = reqwest::Url::parse(&joined)
             .map_err(|e| Error::Config(format!("request URL `{joined}`: {e}")))?;
         {
@@ -299,7 +283,7 @@ impl RestShape {
             return Ok(());
         };
         let response_headers = response.headers().clone();
-        let stream: ByteStream<'static> = response.bytes_stream().map_err(body_error).boxed();
+        let stream = body_stream(response, self.bytes_counter());
         let page = collect_page(stream, crate::profile::DEFAULT_MAX_PAGE_BYTES).await?;
         let value = serde_json::from_slice::<Value>(&page)
             .map_err(|e| Error::Decode(format!("probe body is not JSON: {e}")))?;
@@ -525,12 +509,7 @@ impl RestShape {
         ctx: &TemplateCtx,
         pairs: &[(String, String)],
     ) -> Result<reqwest::Url> {
-        let path = endpoint.request.path.render(ctx)?;
-        let joined = if path.starts_with("http://") || path.starts_with("https://") {
-            path
-        } else {
-            format!("{}/{}", endpoint.base_url, path.trim_start_matches('/'))
-        };
+        let joined = join_url(&endpoint.base_url, endpoint.request.path.render(ctx)?);
         let mut url = reqwest::Url::parse(&joined)
             .map_err(|e| Error::Config(format!("listing URL `{joined}`: {e}")))?;
         // S3 signs and decodes the query as RFC 3986 (a space is `%20`), so
@@ -791,6 +770,14 @@ impl RestShape {
             .await
     }
 
+    /// `dfe_fetcher_bytes_fetched_total` for this connection.
+    fn bytes_counter(&self) -> metrics::Counter {
+        metrics::counter!(
+            metric_names::BYTES_FETCHED_TOTAL,
+            "source" => self.bound.connection_id.clone()
+        )
+    }
+
     /// The keys of a keyset unit that reads them from a request: the array
     /// at `keys_at` in that response, none for an ignored status.
     async fn fetch_keys(
@@ -813,7 +800,7 @@ impl RestShape {
         else {
             return Ok(Vec::new());
         };
-        let stream: ByteStream<'static> = response.bytes_stream().map_err(body_error).boxed();
+        let stream = body_stream(response, self.bytes_counter());
         let page = collect_page(stream, endpoint.max_page_bytes).await?;
         let value = serde_json::from_slice::<Value>(&page)
             .map_err(|e| Error::Decode(format!("keyset response is not JSON: {e}")))?;
@@ -908,6 +895,15 @@ impl<'a> Stage<'a> {
     }
 }
 
+/// `path` as a whole URL: one that already is stands, anything else is appended to `base_url`.
+fn join_url(base_url: &str, path: String) -> String {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        path
+    } else {
+        format!("{base_url}/{}", path.trim_start_matches('/'))
+    }
+}
+
 /// A response body as a byte stream, counting the bytes as they arrive.
 fn body_stream(response: reqwest::Response, bytes: metrics::Counter) -> ByteStream<'static> {
     response
@@ -925,9 +921,7 @@ fn body_error(e: reqwest::Error) -> Error {
     let timed_out = e.is_timeout();
     let e = e.without_url();
     if timed_out {
-        Error::Source(format!(
-            "response body: timed out waiting for the next bytes: {e}"
-        ))
+        Error::Timeout(format!("response body: waiting for the next bytes: {e}"))
     } else {
         Error::Source(format!("response body: {e}"))
     }

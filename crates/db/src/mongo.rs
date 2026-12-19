@@ -65,8 +65,8 @@ use dfe_fetcher_core::{Mark, Row, RowStream};
 
 use crate::config::{BatchSpec, StoreSpec, TailMode, mongodb_uri_issue};
 use crate::lines::{LeasedBlock, rows_of_blocks};
-use crate::secret::Secret;
 use crate::store::Store;
+use dfe_fetcher_core::secret::ScaloSecret;
 
 /// The driver crate, re-exported so a caller can seed or inspect a
 /// deployment with the client the engine itself speaks through.
@@ -196,7 +196,7 @@ fn resume_token_of(value: &Value) -> Result<ResumeToken> {
 
 /// One store on a MongoDB deployment.
 pub struct MongoStore {
-    uri: Arc<Secret>,
+    uri: Arc<ScaloSecret>,
     client: OnceCell<Client>,
     database: String,
     collection: String,
@@ -216,7 +216,7 @@ impl MongoStore {
     /// its filter is not a BSON document.
     pub fn new(
         spec: &StoreSpec,
-        uri: Arc<Secret>,
+        uri: Arc<ScaloSecret>,
         batch: BatchSpec,
         lease: Arc<dyn Lease>,
     ) -> Result<Self> {
@@ -240,12 +240,6 @@ impl MongoStore {
             lease,
             unit: Arc::from(spec.unit.as_str()),
         })
-    }
-
-    /// The tail mode in force.
-    #[must_use]
-    pub fn tail_mode(&self) -> TailMode {
-        self.tail
     }
 
     async fn client(&self) -> Result<&Client> {
@@ -465,7 +459,7 @@ mod tests {
             scalo::yaml::from_str(spec_yaml, "source.yaml", scalo::yaml::Profile::Config).unwrap();
         MongoStore::new(
             &spec,
-            Arc::new(Secret::new(SensitiveString::from(
+            Arc::new(ScaloSecret::new(SensitiveString::from(
                 "mongodb://localhost:27017".to_owned(),
             ))),
             BatchSpec::default(),
@@ -563,7 +557,7 @@ mod tests {
         let s = store(
             "unit: a\nshape: tail\nmongodb: { database: d, collection: c, tail: keyset, filter: { alive: true } }\n",
         );
-        assert_eq!(s.tail_mode(), TailMode::Keyset);
+        assert_eq!(s.tail, TailMode::Keyset);
         assert_eq!(s.keyset_filter(None).unwrap(), doc! { "alive": true });
         let oid = ObjectId::new();
         let after = serde_json::json!({ "$oid": oid.to_hex() });
@@ -582,13 +576,15 @@ mod tests {
     #[test]
     fn the_default_tail_is_the_change_stream_and_a_bad_filter_is_a_config_error() {
         let s = store("unit: a\nshape: tail\nmongodb: { database: d, collection: c }\n");
-        assert_eq!(s.tail_mode(), TailMode::ChangeStream);
+        assert_eq!(s.tail, TailMode::ChangeStream);
         assert_eq!(s.batch_size, 5000);
         let spec: StoreSpec = scalo::yaml::from_str("unit: a\nmongodb: { database: d, collection: c, filter: { at: { $date: 'not a date' } } }\n", "source.yaml", scalo::yaml::Profile::Config)
         .unwrap();
         let Err(err) = MongoStore::new(
             &spec,
-            Arc::new(Secret::new(SensitiveString::from("mongodb://x".to_owned()))),
+            Arc::new(ScaloSecret::new(SensitiveString::from(
+                "mongodb://x".to_owned(),
+            ))),
             BatchSpec::default(),
             Arc::new(NoLease),
         ) else {
@@ -614,7 +610,7 @@ mod tests {
         .unwrap();
         let s = MongoStore::new(
             &spec,
-            Arc::new(Secret::new(SensitiveString::from(
+            Arc::new(ScaloSecret::new(SensitiveString::from(
                 "mongodb://h/?authMechanism=GSSAPI".to_owned(),
             ))),
             BatchSpec::default(),

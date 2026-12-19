@@ -16,8 +16,11 @@
 //! `seq` is 0-based and monotonic over rows and oversize stubs, so
 //! `end.row_count` equals the number of `row` and `oversize` frames a consumer
 //! must see. A dump that aborts emits no `end`, which is the consumer-side
-//! incompleteness signal; [`Reassembler`] is that check.
+//! incompleteness signal; `Reassembler` is that check. The consumer's read side
+//! (`Head`, `Envelope`, `Status`, `Reassembler`) builds under the `test-support`
+//! feature and in this crate's own tests, since nothing in the fetcher reads a frame back.
 
+#[cfg(any(test, feature = "test-support"))]
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::NumBuffer;
 use std::sync::Arc;
@@ -27,6 +30,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[cfg(any(test, feature = "test-support"))]
 use crate::error::{Error, Result};
 
 /// The four frame kinds of a snapshot, the value of the top-level `kind` field.
@@ -60,6 +64,7 @@ impl Kind {
 }
 
 /// The fields every frame of a snapshot carries.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Head {
     /// The dump this frame belongs to, a `UUIDv7` minted at `snapshot_at`.
@@ -79,6 +84,7 @@ pub struct Head {
 ///
 /// The writer is [`Snapshot`], which builds the bytes without a `Value` tree;
 /// this type is the read side and is exhaustive over [`Kind`].
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Envelope {
@@ -122,6 +128,7 @@ pub enum Envelope {
     },
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Envelope {
     /// Which frame this is.
     #[must_use]
@@ -330,6 +337,7 @@ impl OversizePolicy {
 }
 
 /// Reassembly state of one snapshot as a consumer sees it.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     /// No frame of this snapshot has been offered.
@@ -353,6 +361,7 @@ pub enum Status {
     },
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 struct Partial {
     rows: BTreeMap<u64, serde_json::Value>,
@@ -361,6 +370,7 @@ struct Partial {
     row_count: Option<u64>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Partial {
     fn seen(&self) -> u64 {
         // Both maps are keyed by seq and a seq is either a row or a stub.
@@ -378,11 +388,13 @@ impl Partial {
 /// Frames may arrive in any order and more than once (at-least-once
 /// delivery); a snapshot is complete only when its `end` has arrived and every
 /// `seq` in `0..row_count` is present as a row or a stub.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub struct Reassembler {
     snapshots: HashMap<Uuid, Partial>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Reassembler {
     /// Feed one frame.
     ///

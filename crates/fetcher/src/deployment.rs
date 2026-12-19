@@ -84,7 +84,6 @@ pub fn contract() -> DeploymentContract {
                     "transport-grpc-vector-compat",
                     "spool",
                     "tiered-sink",
-                    "runtime",
                     "secrets",
                     "dlq",
                     "deployment",
@@ -643,8 +642,6 @@ mod tests {
         "secret_access_key",
         "secret_key",
         "token",
-        "account_key",
-        "sas_token",
         "service_account_key",
     ];
 

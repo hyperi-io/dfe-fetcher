@@ -251,6 +251,8 @@ fn apply_config_metrics_addr(app: &mut App) {
 
 #[tokio::main]
 async fn main() {
+    // A TLS client built by any library in the graph (the HANA driver's, reqwest's) reads this default.
+    scalo::tls::install_default_provider();
     let mut app = App::parse();
     apply_config_metrics_addr(&mut app);
 
@@ -473,9 +475,6 @@ async fn run_fetcher_service(
     // Resolve env:/vault: spec strings on opt-in config fields before
     // anyone reads them. See `config::resolve` for the spec syntax.
     dfe_fetcher::config::resolve::resolve_config_specs(&mut config).await?;
-
-    // Warn if deprecated plugin config is present
-    config.extractors.plugins.warn_if_configured();
 
     // Warn if using legacy kafka: config section instead of output.kafka:
     if !config.kafka.brokers.is_empty() && config.output.kafka.is_none() {

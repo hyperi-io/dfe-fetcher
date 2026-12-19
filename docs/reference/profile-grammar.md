@@ -755,7 +755,8 @@ Every secret in `auth` is a credential spec (`vault:<mount>/data/<path>:<key>`,
 `vault:`, `bao:`, `openbao:`, `env:` and `file:` resolve, and the prefix is
 matched exactly: an `aws:` spec, which needs a secrets feature the fetcher does
 not build, or a near miss such as `Vault:`, is refused at load naming the field
-and the prefix rather than reaching the provider as literal text.
+and the prefix rather than reaching the provider as literal text. scalo's
+`check_spec` words the refusal.
 
 `units.<name>` narrows one unit: `enabled`, `endpoint` (instantiate a
 profile endpoint under this name with these overrides, so one endpoint serves

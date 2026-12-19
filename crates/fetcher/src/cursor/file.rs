@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use tracing::{debug, info, warn};
 
@@ -314,56 +314,62 @@ fn sync_directory(_directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[async_trait]
 impl CursorStore for FileCursorStore {
-    async fn get(&self, key: &str) -> Result<Option<CursorValue>> {
-        let normalised = normalize_cursor_key(key);
-        let cache = self.cache.read();
-        Ok(cache.get(&normalised).cloned())
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<CursorValue>>> {
+        Box::pin(async move {
+            let normalised = normalize_cursor_key(key);
+            let cache = self.cache.read();
+            Ok(cache.get(&normalised).cloned())
+        })
     }
 
-    async fn set(&self, key: &str, value: &CursorValue) -> Result<()> {
-        let normalised = normalize_cursor_key(key);
+    fn set<'a>(&'a self, key: &'a str, value: &'a CursorValue) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let normalised = normalize_cursor_key(key);
 
-        {
-            let mut cache = self.cache.write();
-            cache.insert(normalised.clone(), value.clone());
-        }
-
-        if self.read_only {
-            if scalo::logger::log_debounced(&self.read_only_warned_at, READ_ONLY_WARN_EVERY_MS) {
-                warn!(
-                    key,
-                    "Cursor store is read-only, cache updated but not persisted to disk \
-                     (logged at most once a minute)"
-                );
+            {
+                let mut cache = self.cache.write();
+                cache.insert(normalised.clone(), value.clone());
             }
-            return Ok(());
-        }
 
-        self.persist_one(&normalised).await?;
-        debug!(
-            key = normalised,
-            path = %self.cursor_path(&normalised).display(),
-            "Cursor persisted"
-        );
-        Ok(())
+            if self.read_only {
+                if scalo::logger::log_debounced(&self.read_only_warned_at, READ_ONLY_WARN_EVERY_MS)
+                {
+                    warn!(
+                        key,
+                        "Cursor store is read-only, cache updated but not persisted to disk \
+                         (logged at most once a minute)"
+                    );
+                }
+                return Ok(());
+            }
+
+            self.persist_one(&normalised).await?;
+            debug!(
+                key = normalised,
+                path = %self.cursor_path(&normalised).display(),
+                "Cursor persisted"
+            );
+            Ok(())
+        })
     }
 
-    async fn delete(&self, key: &str) -> Result<()> {
-        let normalised = normalize_cursor_key(key);
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let normalised = normalize_cursor_key(key);
 
-        {
-            let mut cache = self.cache.write();
-            cache.remove(&normalised);
-        }
+            {
+                let mut cache = self.cache.write();
+                cache.remove(&normalised);
+            }
 
-        if !self.read_only {
-            self.remove_file(&normalised).await;
-        }
+            if !self.read_only {
+                self.remove_file(&normalised).await;
+            }
 
-        debug!(key = normalised, "Cursor deleted");
-        Ok(())
+            debug!(key = normalised, "Cursor deleted");
+            Ok(())
+        })
     }
 }
 

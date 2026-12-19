@@ -28,12 +28,12 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::resolve::resolve_config_specs;
 use crate::config::{Config, MissingCursor, SchedulerConfig, SharedConfig};
-use crate::credential::CredentialError;
 use crate::cursor::{CursorStore, CursorValue};
 use crate::driver::Driver;
 use crate::error::Error;
 use crate::metrics::Metrics;
 use dfe_fetcher_core::{FetchWindow, SourceMaturity};
+use scalo::secrets::CredentialError;
 
 /// How long a driver gets to stop what it runs: at shutdown, and before a
 /// rebuilt source's new driver starts, so a file tailer's last checkpoint is
@@ -1428,7 +1428,6 @@ mod tests {
                 < 2,
             "the default fetches the lookback window"
         );
-        assert_eq!(cold_starts(&recorder, "fresh"), Some(1));
 
         lookback_window(
             Some(&store),
@@ -1439,7 +1438,11 @@ mod tests {
             "fresh",
         )
         .await;
-        assert_eq!(metrics.cursor_cold_starts(), 2, "every miss counts");
+        assert_eq!(
+            cold_starts(&recorder, "fresh"),
+            Some(2),
+            "every miss counts"
+        );
     }
 
     /// `refuse` fetches nothing without a cursor, so a lost cursor cannot skip
@@ -1502,6 +1505,8 @@ mod tests {
     /// the WARN is logged once per source, not once a tick.
     #[tokio::test]
     async fn a_storeless_source_warns_of_its_cold_start_once() {
+        let recorder = Recorder::new();
+        let _recording = recorder.install();
         let warnings = scheduler_events(tracing::Level::WARN);
         let _guard = tracing::subscriber::set_default(warnings.clone());
         let metrics = Metrics::new();
@@ -1511,7 +1516,11 @@ mod tests {
             logged_tick(None, &metrics, &nostore).await;
         }
         assert_eq!(warnings.count(), 1, "one WARN a source");
-        assert_eq!(metrics.cursor_cold_starts(), 3, "every tick still counts");
+        assert_eq!(
+            cold_starts(&recorder, "nostore"),
+            Some(3),
+            "every tick still counts"
+        );
 
         logged_tick(None, &metrics, &SourceLog::new("nostore-other")).await;
         assert_eq!(warnings.count(), 2, "another source warns of its own");
@@ -1523,22 +1532,30 @@ mod tests {
         failing: AtomicBool,
     }
 
-    #[async_trait::async_trait]
     impl CursorStore for FlakyReads {
-        async fn get(&self, _: &str) -> dfe_fetcher_core::error::Result<Option<CursorValue>> {
-            if self.failing.load(Ordering::Relaxed) {
-                Err(dfe_fetcher_core::Error::Cursor(
-                    "the store is unreachable".into(),
-                ))
-            } else {
-                Ok(None)
-            }
+        fn get<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, dfe_fetcher_core::error::Result<Option<CursorValue>>> {
+            Box::pin(std::future::ready(
+                if self.failing.load(Ordering::Relaxed) {
+                    Err(dfe_fetcher_core::Error::Cursor(
+                        "the store is unreachable".into(),
+                    ))
+                } else {
+                    Ok(None)
+                },
+            ))
         }
-        async fn set(&self, _: &str, _: &CursorValue) -> dfe_fetcher_core::error::Result<()> {
-            Ok(())
+        fn set<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a CursorValue,
+        ) -> BoxFuture<'a, dfe_fetcher_core::error::Result<()>> {
+            Box::pin(std::future::ready(Ok(())))
         }
-        async fn delete(&self, _: &str) -> dfe_fetcher_core::error::Result<()> {
-            Ok(())
+        fn delete<'a>(&'a self, _: &'a str) -> BoxFuture<'a, dfe_fetcher_core::error::Result<()>> {
+            Box::pin(std::future::ready(Ok(())))
         }
     }
 
@@ -1548,6 +1565,8 @@ mod tests {
     /// not as a cold start, and a failure that repeats at once is debounced.
     #[tokio::test]
     async fn a_read_failure_refuses_the_tick_even_under_lookback() {
+        let recorder = Recorder::new();
+        let _recording = recorder.install();
         let errors = scheduler_events(tracing::Level::ERROR);
         let _guard = tracing::subscriber::set_default(errors.clone());
         let metrics = Metrics::new();
@@ -1555,7 +1574,6 @@ mod tests {
         let flaky = SourceLog::new("flaky");
 
         logged_tick(Some(&store), &metrics, &flaky).await;
-        assert_eq!(metrics.cursor_cold_starts(), 1);
 
         store.failing.store(true, Ordering::Relaxed);
         let tick = || {
@@ -1580,11 +1598,19 @@ mod tests {
             .expect_err("refused while the read keeps failing");
         assert_eq!(errors.count(), 1, "a repeat within the window is debounced");
         assert_eq!(
-            metrics.cursor_read_failures(),
-            2,
-            "every failed read counts"
+            recorder.counters(&[
+                (
+                    "dfe_fetcher_cursor_read_failures_total",
+                    &[("source", "flaky")]
+                ),
+                (
+                    "dfe_fetcher_cursor_cold_start_total",
+                    &[("source", "flaky")]
+                ),
+            ]),
+            [Some(2), Some(1)],
+            "every failed read counts, and none as a cold start (the one is the first tick)"
         );
-        assert_eq!(metrics.cursor_cold_starts(), 1, "and none as a cold start");
     }
 
     /// A store holding one cursor whose next read fails while `fail_next` is set.
@@ -1593,22 +1619,31 @@ mod tests {
         fail_next: AtomicBool,
     }
 
-    #[async_trait::async_trait]
     impl CursorStore for FailsOneRead {
-        async fn get(&self, _: &str) -> dfe_fetcher_core::error::Result<Option<CursorValue>> {
-            if self.fail_next.swap(false, Ordering::Relaxed) {
-                return Err(dfe_fetcher_core::Error::Cursor(
-                    "the cursor volume did not answer".into(),
-                ));
-            }
-            Ok(Some(self.cursor.lock().unwrap().clone()))
+        fn get<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, dfe_fetcher_core::error::Result<Option<CursorValue>>> {
+            Box::pin(std::future::ready(
+                if self.fail_next.swap(false, Ordering::Relaxed) {
+                    Err(dfe_fetcher_core::Error::Cursor(
+                        "the cursor volume did not answer".into(),
+                    ))
+                } else {
+                    Ok(Some(self.cursor.lock().unwrap().clone()))
+                },
+            ))
         }
-        async fn set(&self, _: &str, value: &CursorValue) -> dfe_fetcher_core::error::Result<()> {
+        fn set<'a>(
+            &'a self,
+            _: &'a str,
+            value: &'a CursorValue,
+        ) -> BoxFuture<'a, dfe_fetcher_core::error::Result<()>> {
             *self.cursor.lock().unwrap() = value.clone();
-            Ok(())
+            Box::pin(std::future::ready(Ok(())))
         }
-        async fn delete(&self, _: &str) -> dfe_fetcher_core::error::Result<()> {
-            Ok(())
+        fn delete<'a>(&'a self, _: &'a str) -> BoxFuture<'a, dfe_fetcher_core::error::Result<()>> {
+            Box::pin(std::future::ready(Ok(())))
         }
     }
 
@@ -1617,6 +1652,8 @@ mod tests {
     /// left it rather than sliding forward to the default lookback.
     #[tokio::test]
     async fn a_failed_cursor_read_leaves_the_window_at_the_stored_cursor() {
+        let recorder = Recorder::new();
+        let _recording = recorder.install();
         tokio::time::pause();
 
         let mut cfg = test_config_no_jitter();
@@ -1664,8 +1701,14 @@ mod tests {
         shutdown.cancel();
         tokio::task::yield_now().await;
 
-        assert_eq!(metrics.cursor_read_failures(), 1, "the one read failed");
-        assert_eq!(metrics.cursor_cold_starts(), 0, "and was not a cold start");
+        assert_eq!(
+            recorder.counters(&[
+                ("dfe_fetcher_cursor_read_failures_total", &[]),
+                ("dfe_fetcher_cursor_cold_start_total", &[]),
+            ]),
+            [Some(1), None],
+            "the one read failed and was not a cold start"
+        );
         let seen = seen.lock().unwrap().clone();
         let first = seen
             .first()
@@ -2344,23 +2387,31 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
     impl CursorStore for GatedStore {
-        async fn get(&self, _: &str) -> dfe_fetcher_core::error::Result<Option<CursorValue>> {
-            Ok(self.cursor.lock().unwrap().clone())
+        fn get<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, dfe_fetcher_core::error::Result<Option<CursorValue>>> {
+            Box::pin(std::future::ready(Ok(self.cursor.lock().unwrap().clone())))
         }
-        async fn set(&self, _: &str, value: &CursorValue) -> dfe_fetcher_core::error::Result<()> {
-            if self.hold.load(Ordering::SeqCst) {
-                self.held.fetch_add(1, Ordering::SeqCst);
-                self.gate.acquire().await.unwrap().forget();
-                self.held.fetch_sub(1, Ordering::SeqCst);
-            }
-            self.ends.lock().unwrap().push(value.last_fetch_end);
-            *self.cursor.lock().unwrap() = Some(value.clone());
-            Ok(())
+        fn set<'a>(
+            &'a self,
+            _: &'a str,
+            value: &'a CursorValue,
+        ) -> BoxFuture<'a, dfe_fetcher_core::error::Result<()>> {
+            Box::pin(async move {
+                if self.hold.load(Ordering::SeqCst) {
+                    self.held.fetch_add(1, Ordering::SeqCst);
+                    self.gate.acquire().await.unwrap().forget();
+                    self.held.fetch_sub(1, Ordering::SeqCst);
+                }
+                self.ends.lock().unwrap().push(value.last_fetch_end);
+                *self.cursor.lock().unwrap() = Some(value.clone());
+                Ok(())
+            })
         }
-        async fn delete(&self, _: &str) -> dfe_fetcher_core::error::Result<()> {
-            Ok(())
+        fn delete<'a>(&'a self, _: &'a str) -> BoxFuture<'a, dfe_fetcher_core::error::Result<()>> {
+            Box::pin(std::future::ready(Ok(())))
         }
     }
 
@@ -2661,10 +2712,23 @@ mod tests {
 
         // Cancelled as soon as the first tick is recorded failed, a second away.
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while !metrics
-            .render()
-            .contains("dfe_fetcher_fetches_total{status=\"error\"} 1")
-        {
+        // Each read drains the recorder, so the API errors are summed across reads.
+        let mut api_errors = 0;
+        loop {
+            let [failed_ticks, failed_units] = recorder
+                .counters(&[
+                    ("dfe_fetcher_fetches_total", &[("status", "error")]),
+                    (
+                        "dfe_fetcher_api_errors_total",
+                        &[("source", "counted"), ("code", "5xx")],
+                    ),
+                ])
+                .try_into()
+                .expect("two counters asked for");
+            api_errors += failed_units.unwrap_or(0);
+            if failed_ticks.is_some_and(|ticks| ticks > 0) {
+                break;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
                 "the tick never failed"
@@ -2674,11 +2738,7 @@ mod tests {
         shutdown.cancel();
 
         assert_eq!(
-            recorder.counter(
-                "dfe_fetcher_api_errors_total",
-                &[("source", "counted"), ("code", "5xx")]
-            ),
-            Some(2),
+            api_errors, 2,
             "one per failed unit, not one per unit plus one per tick"
         );
     }
@@ -3010,6 +3070,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_write_cursor_no_store_is_noop() {
+        let recorder = Recorder::new();
+        let _recording = recorder.install();
         let metrics = Metrics::new();
         let window = FetchWindow {
             start: Utc::now() - chrono::Duration::hours(1),
@@ -3018,15 +3080,13 @@ mod tests {
         // Must not panic, must not touch metrics
         write_cursor(None, "some.key", &window, 42, &metrics).await;
 
-        // Verify no cursor write counters were incremented
-        let rendered = metrics.render();
-        assert!(
-            rendered.contains("dfe_fetcher_cursor_writes_total 0"),
-            "write with no store must not increment success counter: \n{rendered}"
-        );
-        assert!(
-            rendered.contains("dfe_fetcher_cursor_write_failures_total 0"),
-            "write with no store must not increment failure counter: \n{rendered}"
+        assert_eq!(
+            recorder.counters(&[
+                ("dfe_fetcher_cursor_writes_total", &[]),
+                ("dfe_fetcher_cursor_write_failures_total", &[]),
+            ]),
+            [None, None],
+            "a write with no store counts neither a success nor a failure"
         );
     }
 
@@ -3034,6 +3094,8 @@ mod tests {
     async fn test_write_cursor_with_store_increments_metric() {
         use crate::cursor::file::FileCursorStore;
 
+        let recorder = Recorder::new();
+        let _recording = recorder.install();
         let dir = tempfile::TempDir::new().unwrap();
         let store = FileCursorStore::new(dir.path().to_str().unwrap()).unwrap();
         let metrics = Metrics::new();
@@ -3043,10 +3105,10 @@ mod tests {
         };
         write_cursor(Some(&store), "source.test", &window, 7, &metrics).await;
 
-        let rendered = metrics.render();
-        assert!(
-            rendered.contains("dfe_fetcher_cursor_writes_total 1"),
-            "successful write must increment success counter: \n{rendered}"
+        assert_eq!(
+            recorder.counter("dfe_fetcher_cursor_writes_total", &[]),
+            Some(1),
+            "a successful write counts"
         );
 
         // And the cursor is readable back with the written values
@@ -3223,6 +3285,8 @@ mod tests {
     async fn refuse_never_fetches_a_source_with_no_cursor() {
         use crate::cursor::file::FileCursorStore;
 
+        let recorder = Recorder::new();
+        let _recording = recorder.install();
         let errors = scheduler_events(tracing::Level::ERROR);
         let _guard = tracing::subscriber::set_default(errors.clone());
         tokio::time::pause();
@@ -3264,20 +3328,25 @@ mod tests {
         shutdown.cancel();
 
         assert_eq!(ticks.load(Ordering::Relaxed), 0, "nothing is fetched");
-        assert!(
-            metrics.cursor_cold_starts() >= 2,
-            "every refused tick is a counted cold start, got {}",
-            metrics.cursor_cold_starts()
-        );
         assert_eq!(
             errors.count(),
             1,
             "the refusal is logged once in its window, not once a tick"
         );
-        let rendered = metrics.render();
+        let [cold_starts, failed_fetches] = recorder
+            .counters(&[
+                ("dfe_fetcher_cursor_cold_start_total", &[]),
+                ("dfe_fetcher_fetches_total", &[("status", "error")]),
+            ])
+            .try_into()
+            .expect("two counters asked for");
         assert!(
-            !rendered.contains("dfe_fetcher_fetches_total{status=\"error\"} 0\n"),
-            "a refused tick counts as a failed fetch:\n{rendered}"
+            cold_starts.is_some_and(|n| n >= 2),
+            "every refused tick is a counted cold start, got {cold_starts:?}"
+        );
+        assert!(
+            failed_fetches.is_some_and(|n| n >= 1),
+            "a refused tick counts as a failed fetch, got {failed_fetches:?}"
         );
     }
 

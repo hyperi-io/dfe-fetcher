@@ -45,7 +45,6 @@ pub mod vector;
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 
 use dfe_fetcher_core::batch::{AccumulateConfig, Batcher, Lease, Outbound};
@@ -55,31 +54,6 @@ use crate::emit::{EmitReport, Emitter};
 use crate::error::Result;
 use crate::metrics::Metrics;
 use crate::pipeline::PipelineState;
-
-/// Trait for external extractors (containers, vector instances).
-///
-/// Unlike a framework driver, which pulls, extractors are managed processes
-/// that push data to the fetcher. The fetcher starts/stops/monitors them.
-#[async_trait]
-pub trait Extractor: Send + Sync {
-    /// Human-readable extractor name.
-    fn name(&self) -> &str;
-
-    /// Unique instance ID (for multiple instances of same extractor type).
-    fn instance_id(&self) -> &str;
-
-    /// Start the extractor process.
-    async fn start(&self) -> Result<()>;
-
-    /// Stop the extractor process gracefully.
-    async fn stop(&self) -> Result<()>;
-
-    /// Check if the extractor is running.
-    fn is_running(&self) -> bool;
-
-    /// Check if the extractor is healthy.
-    async fn health_check(&self) -> Result<bool>;
-}
 
 /// Where an extractor's records go: enriched by the pipeline, buffered on
 /// the memory guard, and emitted through the driver's own emit path.
