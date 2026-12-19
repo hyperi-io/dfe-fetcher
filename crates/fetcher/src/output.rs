@@ -104,15 +104,10 @@ fn retry_rank(e: &Error) -> u8 {
         Error::Config(_)
         | Error::Source(_)
         | Error::Credential(_)
-        | Error::Kafka(_)
         | Error::Io(_)
-        | Error::Scheduler(_)
-        | Error::Pipeline(_)
         | Error::Transport(_)
         | Error::Cursor(_)
-        | Error::Filter(_)
         | Error::Shutdown
-        | Error::Secrets(_)
         | Error::Dlq(_)
         | Error::Framework(_) => 2,
     }
@@ -404,8 +399,9 @@ impl OutputManager {
                 "output.routes names a destination but none are declared".into(),
             ));
         };
-        // Walked here, not through `RoutedSender::send_fanout`, which answers
-        // `Ok` for a destination's `FilteredDlq` and so loses the record.
+        // Walked here, not through `RoutedSender::send_fanout`, which keeps no
+        // `taken` mask, so a re-send would reach destinations that already took
+        // the record, and which gives every destination one topic.
         let mut refused: Vec<String> = Vec::new();
         let mut backpressured: Option<Error> = None;
         for (position, destination) in destinations.iter().enumerate() {
@@ -1677,7 +1673,7 @@ mod tests {
             ..GrpcConfig::client(&default_ep)
         });
         config.dlq.enabled = false;
-        let (sink, metrics) = Box::pin(sink_over(config)).await;
+        let (sink, _metrics) = Box::pin(sink_over(config)).await;
 
         let report = sink
             .emit(vec![
@@ -1696,7 +1692,6 @@ mod tests {
             }
         );
         assert_eq!(received_ids(&default_rx).await, ["clean"]);
-        assert_eq!(metrics.dead_letters_dropped(), 1);
         assert_eq!(
             recorder.counter(
                 "pipeline_dead_letters_dropped_total",

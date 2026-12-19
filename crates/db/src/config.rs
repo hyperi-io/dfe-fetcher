@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use dfe_fetcher_core::UnitShape;
 use dfe_fetcher_core::batch::AccumulateConfig;
-use dfe_fetcher_core::secret::{is_reference, spec_issue};
+use dfe_fetcher_core::validate::{row_key_issue, unit_name_issue};
+use scalo::secrets::{check_spec, is_reference};
 
 use crate::store::Dialect;
 
@@ -447,7 +448,7 @@ impl DbInstance {
         }
         // A spec the resolver cannot read otherwise reaches the driver as
         // literal text and fails about the DSN, not the credential.
-        if let Some(issue) = spec_issue(self.connection_string.expose()) {
+        if let Err(issue) = check_spec(self.connection_string.expose()) {
             issues.push(format!("connection_string: {issue}"));
         }
         if !self.engine.is_built() {
@@ -516,21 +517,7 @@ impl DbInstance {
         let mut seen = BTreeSet::new();
         for (i, store) in self.stores.iter().enumerate() {
             let at = |f: &str| format!("stores[{i}].{f}");
-            if store.unit.trim().is_empty() {
-                issues.push(format!("{}: is required", at("unit")));
-            } else if !seen.insert(store.unit.to_lowercase()) {
-                issues.push(format!(
-                    "{}: `{}` is declared twice (unit names compare without case, like cursor keys)",
-                    at("unit"),
-                    store.unit
-                ));
-            } else if store.unit.contains('.') {
-                issues.push(format!(
-                    "{}: `{}` cannot contain `.`, which separates the connection from the unit",
-                    at("unit"),
-                    store.unit
-                ));
-            }
+            issues.extend(unit_name_issue(&at("unit"), &store.unit, &mut seen));
             if self.engine.is_sql() {
                 issues.extend(
                     sql_store_issues(store)
@@ -550,13 +537,8 @@ impl DbInstance {
             if store.shape == StoreShape::Tail && store.max_pages_per_tick == 0 {
                 issues.push(format!("{}: must be at least 1", at("max_pages_per_tick")));
             }
-            if let Some(pointer) = &store.row_key
-                && !pointer.starts_with('/')
-            {
-                issues.push(format!(
-                    "{}: `{pointer}` is not a JSON pointer (must start with `/`)",
-                    at("row_key")
-                ));
+            if let Some(pointer) = &store.row_key {
+                issues.extend(row_key_issue(&at("row_key"), pointer));
             }
         }
         if let Some(acc) = &self.accumulate
@@ -775,7 +757,7 @@ stores:
                 "`{spec}` is a spec the resolver reads, so nothing is wrong with it"
             );
         }
-        // Not derived from the consts under test, so emptying one fails here.
+        // Written out, so a change in what scalo refuses fails here.
         for (spec, secret) in [
             ("aws:prod/team/db", "team/db"),
             ("aws:prod/team/db:dsn", "team/db"),
@@ -810,7 +792,7 @@ stores:
         ] {
             assert!(
                 !spec_issues(spec).is_empty(),
-                "`{spec}` names no key, so it must be refused at load"
+                "`{spec}` is missing its key, so it must be refused at load"
             );
         }
     }

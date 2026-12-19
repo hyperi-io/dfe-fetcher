@@ -22,7 +22,30 @@
 //! Oracle, PostgreSQL, Snowflake and SQLite with `"..."`, MySQL, ClickHouse,
 //! BigQuery and Databricks with backticks.
 
+use futures::StreamExt;
+use serde_json::Value;
+
+use dfe_fetcher_core::RowStream;
+use dfe_fetcher_core::error::Error;
+
 use crate::store::Dialect;
+
+/// The one-error stream a keyset tail answers with when it cannot start, or
+/// `None` when it can: the unit names no key column, or the checkpoint holds
+/// a different number of values than the key list now has.
+#[must_use]
+pub fn refuse_tail(keys: usize, after: Option<&[Value]>) -> Option<RowStream<'static>> {
+    let refusal = if keys == 0 {
+        Error::Config("tail on a store with no key columns".into())
+    } else {
+        let values = after.map(<[Value]>::len).filter(|len| *len != keys)?;
+        Error::Cursor(format!(
+            "checkpoint has {values} values for {keys} key columns; the key list changed under \
+             a live checkpoint"
+        ))
+    };
+    Some(futures::stream::once(async move { Err(refusal) }).boxed())
+}
 
 /// How a dialect delimits an identifier that is not a plain name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,6 +310,35 @@ mod tests {
 
     fn odbc(dialect: Dialect, query: &str, keys: &[&str], has_after: bool, limit: u32) -> String {
         tail_sql(dialect, query, keys, has_after, limit, &question_mark)
+    }
+
+    /// A tail with no key column, or a checkpoint of another width than the key
+    /// list, answers one error and reads nothing.
+    #[tokio::test]
+    async fn a_tail_that_cannot_start_answers_one_error() {
+        type Case<'a> = (usize, Option<&'a [Value]>, Option<&'a str>);
+        let one = [serde_json::json!(1)];
+        let two = [serde_json::json!(1), serde_json::json!(2)];
+        let cases: [Case<'_>; 5] = [
+            (0, None, Some("no key columns")),
+            (2, Some(&one), Some("1 values for 2 key columns")),
+            (1, Some(&two), Some("2 values for 1 key columns")),
+            (2, Some(&two), None),
+            (2, None, None),
+        ];
+        for (keys, after, wanted) in cases {
+            let refused = refuse_tail(keys, after);
+            match (refused, wanted) {
+                (Some(mut stream), Some(text)) => {
+                    let first = stream.next().await.expect("one item");
+                    let err = first.expect_err("the tail is refused").to_string();
+                    assert!(err.contains(text), "{keys} keys, {after:?}: {err}");
+                    assert!(stream.next().await.is_none(), "only the one error");
+                }
+                (None, None) => {}
+                (got, _) => panic!("{keys} keys, {after:?}: got a refusal {}", got.is_some()),
+            }
+        }
     }
 
     #[test]

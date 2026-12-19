@@ -11,8 +11,6 @@
 //! Uses `thiserror` for ergonomic error derivation with automatic
 //! `From` implementations for common conversions.
 
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use thiserror::Error;
 
 /// Main error type for dfe-fetcher.
@@ -30,21 +28,9 @@ pub enum Error {
     #[error("credential error: {0}")]
     Credential(String),
 
-    /// Kafka producer error.
-    #[error("Kafka error: {0}")]
-    Kafka(String),
-
     /// I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-
-    /// Scheduling error.
-    #[error("scheduler error: {0}")]
-    Scheduler(String),
-
-    /// Pipeline processing error.
-    #[error("pipeline error: {0}")]
-    Pipeline(String),
 
     /// The transport is unusable for every record: closed, timed out, the
     /// broker or topic gone, not authorised. The tick aborts with no
@@ -71,17 +57,9 @@ pub enum Error {
     #[error("cursor error: {0}")]
     Cursor(String),
 
-    /// Filter/expression evaluation error.
-    #[error("filter error: {0}")]
-    Filter(String),
-
     /// Shutdown requested.
     #[error("shutdown requested")]
     Shutdown,
-
-    /// Secrets management error.
-    #[error("secrets error: {0}")]
-    Secrets(#[from] scalo::SecretsError),
 
     /// Dead letter queue error.
     #[error("DLQ error: {0}")]
@@ -142,51 +120,6 @@ impl From<scalo::secrets::CredentialError> for Error {
     }
 }
 
-/// Convert errors to HTTP responses for axum health/metrics handlers.
-impl IntoResponse for Error {
-    fn into_response(self) -> Response {
-        let (status, message) = match &self {
-            Error::Config(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
-            Error::Source(msg) => (StatusCode::BAD_GATEWAY, msg.clone()),
-            Error::Credential(msg) => (StatusCode::UNAUTHORIZED, msg.clone()),
-            Error::Kafka(_) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "kafka unavailable".to_string(),
-            ),
-            Error::Transport(msg) | Error::TransportRecord(msg) | Error::Backpressured(msg) => {
-                (StatusCode::SERVICE_UNAVAILABLE, msg.clone())
-            }
-            Error::Cursor(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
-            Error::Filter(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
-            Error::Shutdown => (StatusCode::SERVICE_UNAVAILABLE, "shutting down".to_string()),
-            Error::Framework(inner) => match inner {
-                dfe_fetcher_core::Error::Backpressured(_) => {
-                    (StatusCode::SERVICE_UNAVAILABLE, inner.to_string())
-                }
-                dfe_fetcher_core::Error::Credential(_) => {
-                    (StatusCode::UNAUTHORIZED, inner.to_string())
-                }
-                dfe_fetcher_core::Error::Api { .. }
-                | dfe_fetcher_core::Error::Source(_)
-                | dfe_fetcher_core::Error::OriginRefused(_) => {
-                    (StatusCode::BAD_GATEWAY, inner.to_string())
-                }
-                _ => (StatusCode::INTERNAL_SERVER_ERROR, inner.to_string()),
-            },
-            _ => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal error".to_string(),
-            ),
-        };
-
-        let body = serde_json::json!({
-            "error": message,
-        });
-
-        (status, axum::Json(body)).into_response()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,12 +157,6 @@ mod tests {
     }
 
     #[test]
-    fn test_display_kafka() {
-        let err = Error::Kafka("broker unreachable".to_string());
-        assert_eq!(err.to_string(), "Kafka error: broker unreachable");
-    }
-
-    #[test]
     fn test_display_transport() {
         let err = Error::Transport("gRPC channel closed".to_string());
         assert_eq!(err.to_string(), "transport error: gRPC channel closed");
@@ -242,27 +169,9 @@ mod tests {
     }
 
     #[test]
-    fn test_display_filter() {
-        let err = Error::Filter("invalid CEL".to_string());
-        assert_eq!(err.to_string(), "filter error: invalid CEL");
-    }
-
-    #[test]
     fn test_display_shutdown() {
         let err = Error::Shutdown;
         assert_eq!(err.to_string(), "shutdown requested");
-    }
-
-    #[test]
-    fn test_display_pipeline() {
-        let err = Error::Pipeline("enrichment failed".to_string());
-        assert_eq!(err.to_string(), "pipeline error: enrichment failed");
-    }
-
-    #[test]
-    fn test_display_scheduler() {
-        let err = Error::Scheduler("tick overflow".to_string());
-        assert_eq!(err.to_string(), "scheduler error: tick overflow");
     }
 
     #[test]
@@ -321,109 +230,5 @@ mod tests {
     fn test_from_owned_string() {
         let err: Error = String::from("owned error").into();
         assert!(matches!(err, Error::Config(ref s) if s == "owned error"));
-    }
-
-    // --- IntoResponse status code tests ---
-
-    fn extract_status_and_body(err: Error) -> (StatusCode, serde_json::Value) {
-        let response = err.into_response();
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX);
-        // Use a blocking approach since these are sync tests -- build a mini runtime.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("build runtime");
-        let bytes = rt.block_on(body).expect("read body");
-        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("parse response JSON");
-        (status, json)
-    }
-
-    #[test]
-    fn test_into_response_config() {
-        let (status, body) = extract_status_and_body(Error::Config("bad".into()));
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body["error"], "bad");
-    }
-
-    #[test]
-    fn test_into_response_source() {
-        let (status, body) = extract_status_and_body(Error::Source("api fail".into()));
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
-        assert_eq!(body["error"], "api fail");
-    }
-
-    #[test]
-    fn test_into_response_credential() {
-        let (status, body) = extract_status_and_body(Error::Credential("bad token".into()));
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(body["error"], "bad token");
-    }
-
-    #[test]
-    fn test_into_response_kafka() {
-        let (status, body) = extract_status_and_body(Error::Kafka("down".into()));
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body["error"], "kafka unavailable");
-    }
-
-    #[test]
-    fn test_into_response_transport() {
-        let (status, body) = extract_status_and_body(Error::Transport("broken".into()));
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body["error"], "broken");
-    }
-
-    #[test]
-    fn test_into_response_cursor() {
-        let (status, body) = extract_status_and_body(Error::Cursor("corrupt".into()));
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body["error"], "corrupt");
-    }
-
-    #[test]
-    fn test_into_response_filter() {
-        let (status, body) = extract_status_and_body(Error::Filter("bad CEL".into()));
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body["error"], "bad CEL");
-    }
-
-    #[test]
-    fn test_into_response_shutdown() {
-        let (status, body) = extract_status_and_body(Error::Shutdown);
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body["error"], "shutting down");
-    }
-
-    #[test]
-    fn test_into_response_io_wildcard() {
-        let io_err = std::io::Error::other("disk full");
-        let (status, body) = extract_status_and_body(Error::Io(io_err));
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body["error"], "internal error");
-    }
-
-    #[test]
-    fn test_into_response_pipeline() {
-        let (status, body) = extract_status_and_body(Error::Pipeline("broken pipe".into()));
-        // Pipeline falls through to the wildcard arm
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body["error"], "internal error");
-    }
-
-    #[test]
-    fn test_into_response_scheduler() {
-        let (status, body) = extract_status_and_body(Error::Scheduler("overrun".into()));
-        // Scheduler falls through to the wildcard arm
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body["error"], "internal error");
-    }
-
-    #[test]
-    fn test_into_response_body_has_error_key() {
-        let (_, body) = extract_status_and_body(Error::Config("test".into()));
-        assert!(
-            body.get("error").is_some(),
-            "response must contain 'error' key"
-        );
     }
 }

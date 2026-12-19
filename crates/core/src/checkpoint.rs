@@ -18,8 +18,8 @@
 //! checkpoint is `version: 2` with the [`CheckpointValue`] encoded as JSON in
 //! `api_cursor`, so one store and one file format carry both.
 
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_core::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use crate::Mark;
@@ -68,28 +68,27 @@ impl CursorValue {
 }
 
 /// Trait for cursor persistence backends.
-#[async_trait]
 pub trait CursorStore: Send + Sync {
     /// Get the cursor value for a key, or `None` if no cursor exists.
     ///
     /// # Errors
     ///
     /// Returns [`crate::Error::Cursor`] when the backend cannot be read.
-    async fn get(&self, key: &str) -> Result<Option<CursorValue>>;
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<CursorValue>>>;
 
     /// Persist a cursor value for a key.
     ///
     /// # Errors
     ///
     /// Returns [`crate::Error::Cursor`] when the value cannot be written.
-    async fn set(&self, key: &str, value: &CursorValue) -> Result<()>;
+    fn set<'a>(&'a self, key: &'a str, value: &'a CursorValue) -> BoxFuture<'a, Result<()>>;
 
     /// Delete a cursor for a key.
     ///
     /// # Errors
     ///
     /// Returns [`crate::Error::Cursor`] when the backend refuses the delete.
-    async fn delete(&self, key: &str) -> Result<()>;
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<()>>;
 }
 
 /// Normalise a cursor key to lowercase for consistent lookups.
@@ -231,12 +230,6 @@ impl Checkpoint {
             version: CHECKPOINT_CURSOR_VERSION,
         })
     }
-
-    /// The version-2 cursor to write, or `None` when nothing was folded.
-    #[must_use]
-    pub fn into_cursor(self, now: DateTime<Utc>, records: u64) -> Option<CursorValue> {
-        self.cursor(now, records)
-    }
 }
 
 #[cfg(test)]
@@ -369,7 +362,7 @@ mod tests {
         let mut cp = Checkpoint::new("inst.db.events");
         cp.fold(Mark::Keyset(smallvec![json!(7), json!("z")]));
         let cursor = cp
-            .into_cursor(at(500), 12)
+            .cursor(at(500), 12)
             .expect("a folded mark yields a cursor");
         assert_eq!(cursor.version, 2);
         assert_eq!(cursor.cursor_key, "inst.db.events");
@@ -388,7 +381,6 @@ mod tests {
     fn a_checkpoint_with_nothing_folded_writes_no_cursor() {
         let cp = Checkpoint::new("inst.rest.dump");
         assert!(cp.cursor(at(1), 0).is_none());
-        assert!(cp.into_cursor(at(1), 0).is_none());
     }
 
     #[test]

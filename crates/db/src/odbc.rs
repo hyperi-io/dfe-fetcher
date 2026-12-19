@@ -73,8 +73,8 @@ use crate::config::BatchSpec;
 use crate::keyset;
 use crate::lines::{LeasedBlock, rows_of_blocks};
 use crate::pump::{classify_sqlstate, pump};
-use crate::secret::Secret;
 use crate::store::{Dialect, Store};
+use dfe_fetcher_core::secret::ScaloSecret;
 
 /// RFC 3339 with the fraction the value carries and an explicit UTC marker.
 const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.fZ";
@@ -348,7 +348,7 @@ impl Job {
 
 /// One store on an ODBC connection.
 pub struct OdbcStore {
-    connection_string: Arc<Secret>,
+    connection_string: Arc<ScaloSecret>,
     dialect: Dialect,
     query: String,
     /// The key columns as configured, written into the SQL.
@@ -370,7 +370,7 @@ impl OdbcStore {
     #[must_use]
     pub fn new(
         unit: &str,
-        connection_string: Arc<Secret>,
+        connection_string: Arc<ScaloSecret>,
         dialect: Dialect,
         query: String,
         keys: Vec<String>,
@@ -435,23 +435,11 @@ impl Store for OdbcStore {
     }
 
     fn tail(&self, after: Option<Vec<Value>>, limit: u32) -> RowStream<'_> {
-        if self.keys.is_empty() {
-            return futures::stream::once(async {
-                Err(Error::Config("tail on a store with no key columns".into()))
-            })
-            .boxed();
+        if let Some(refused) = keyset::refuse_tail(self.keys.len(), after.as_deref()) {
+            return refused;
         }
         let sql = self.tail_sql(after.is_some(), limit);
         let params = match after {
-            Some(values) if values.len() != self.keys.len() => {
-                let problem = format!(
-                    "checkpoint has {} values for {} key columns; the key list changed under a \
-                     live checkpoint",
-                    values.len(),
-                    self.keys.len()
-                );
-                return futures::stream::once(async move { Err(Error::Cursor(problem)) }).boxed();
-            }
             Some(values) => keyset::bind_order(self.dialect, self.keys.len())
                 .into_iter()
                 .map(|i| values[i].clone())
@@ -609,7 +597,7 @@ mod tests {
     fn the_tail_statement_wraps_the_query_and_binds_in_dialect_order() {
         let store = OdbcStore::new(
             "events",
-            Arc::new(Secret::new(SensitiveString::from("x".to_owned()))),
+            Arc::new(ScaloSecret::new(SensitiveString::from("x".to_owned()))),
             Dialect::Postgres,
             "SELECT ts, id, body FROM events".into(),
             vec!["ts".into(), "id".into()],
@@ -631,7 +619,7 @@ mod tests {
     fn a_delimited_key_is_written_as_given_and_its_mark_read_under_the_bare_column() {
         let store = OdbcStore::new(
             "events",
-            Arc::new(Secret::new(SensitiveString::from("x".to_owned()))),
+            Arc::new(ScaloSecret::new(SensitiveString::from("x".to_owned()))),
             Dialect::Mssql,
             "SELECT * FROM events".into(),
             vec!["[Order Date]".into(), "id".into()],

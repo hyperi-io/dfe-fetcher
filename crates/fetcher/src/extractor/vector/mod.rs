@@ -781,6 +781,8 @@ mod tests {
     /// then do they count as received.
     #[tokio::test]
     async fn a_push_is_answered_once_its_events_are_delivered() {
+        let recorder = crate::metrics::recorded::Recorder::new();
+        let _recording = recorder.install();
         let output = memory_output();
         let (state, metrics) = pipeline_over(&output);
         let shutdown = CancellationToken::new();
@@ -802,7 +804,10 @@ mod tests {
         let rows = delivered(&output).await;
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!(rows[0]["_source_fetcher"], "vector");
-        assert_eq!(metrics.extractor_records_failed(), 0);
+        assert_eq!(
+            recorder.counter("dfe_fetcher_extractor_records_failed_total", &[]),
+            None
+        );
         shutdown.cancel();
     }
 
@@ -810,6 +815,8 @@ mod tests {
     /// and the events count as failed for retry, never as received.
     #[tokio::test]
     async fn a_push_whose_events_cannot_be_delivered_is_answered_for_retry() {
+        let recorder = crate::metrics::recorded::Recorder::new();
+        let _recording = recorder.install();
         let output = memory_output();
         output.close().await.expect("close");
         let (state, metrics) = pipeline_over(&output);
@@ -831,12 +838,13 @@ mod tests {
             err.to_string().contains("Unavailable") || err.to_string().contains("unavailable"),
             "{err}"
         );
-        assert_eq!(metrics.extractor_records_failed(), 1);
-        assert!(
-            metrics
-                .render()
-                .contains("dfe_fetcher_extractor_records_total 0"),
-            "a failed event is never counted received"
+        assert_eq!(
+            recorder.counters(&[
+                ("dfe_fetcher_extractor_records_failed_total", &[]),
+                ("dfe_fetcher_extractor_records_total", &[]),
+            ]),
+            [Some(1), None],
+            "a failed event is counted failed, never received"
         );
         shutdown.cancel();
     }

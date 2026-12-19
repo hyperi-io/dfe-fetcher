@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use dfe_fetcher_core::UnitShape;
 use dfe_fetcher_core::autoparse::AutoparseConfig;
 use dfe_fetcher_core::batch::AccumulateConfig;
+use dfe_fetcher_core::validate::{row_key_issue, unit_name_issue};
 
 use crate::dump::DumpSpec;
 use crate::tail::TailSpec;
@@ -135,21 +136,7 @@ impl FileInstance {
         let mut seen = BTreeSet::new();
         for (i, unit) in self.units.iter().enumerate() {
             let at = |f: &str| format!("units[{i}].{f}");
-            if unit.unit.trim().is_empty() {
-                issues.push(format!("{}: is required", at("unit")));
-            } else if !seen.insert(unit.unit.to_lowercase()) {
-                issues.push(format!(
-                    "{}: `{}` is declared twice (unit names compare without case, like cursor keys)",
-                    at("unit"),
-                    unit.unit
-                ));
-            } else if unit.unit.contains('.') {
-                issues.push(format!(
-                    "{}: `{}` cannot contain `.`, which separates the connection from the unit",
-                    at("unit"),
-                    unit.unit
-                ));
-            }
+            issues.extend(unit_name_issue(&at("unit"), &unit.unit, &mut seen));
             match (&unit.dump, &unit.tail) {
                 (None, None) => issues.push(format!(
                     "{}: a unit is a `dump` or a `tail`; neither is set",
@@ -182,13 +169,8 @@ impl FileInstance {
                     }
                 }
             }
-            if let Some(pointer) = &unit.row_key
-                && !pointer.starts_with('/')
-            {
-                issues.push(format!(
-                    "{}: `{pointer}` is not a JSON pointer (must start with `/`)",
-                    at("row_key")
-                ));
+            if let Some(pointer) = &unit.row_key {
+                issues.extend(row_key_issue(&at("row_key"), pointer));
             }
         }
         if let Some(acc) = &self.accumulate

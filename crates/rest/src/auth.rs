@@ -70,7 +70,7 @@ use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 use dfe_fetcher_core::error::{Error, Result};
-use dfe_fetcher_core::secret::{ResolveSecret, Secret as SecretCell};
+use dfe_fetcher_core::secret::{ResolveSecret, ScaloSecrets, Secret as SecretCell};
 
 use crate::profile::template::{Template, TemplateCtx};
 use crate::profile::{
@@ -93,20 +93,6 @@ const CLIENT_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type
 /// A credential acquisition's own result: scalo's error rather than the
 /// framework's, so a refusal keeps its status all the way to the executor.
 type Acquired<T> = std::result::Result<T, AuthError>;
-
-/// scalo's secret resolver (`vault:...`, `env:VAR`, or a literal) as the
-/// core cell's resolver.
-#[derive(Debug)]
-pub struct ScaloSecrets;
-
-impl ResolveSecret for ScaloSecrets {
-    async fn resolve(spec: &str) -> Result<SensitiveString> {
-        scalo::secrets::resolve(spec)
-            .await
-            .map(SensitiveString::from)
-            .map_err(|e| Error::Credential(e.to_string()))
-    }
-}
 
 /// A credential spec resolved on first use.
 pub type Secret = SecretCell<ScaloSecrets>;
@@ -439,8 +425,9 @@ enum OAuth2Source {
     },
     /// A JWT the fetcher signs with the instance's private key, posted as
     /// `client_assertion` (RFC 7523 s2.2). The key is read inside the exchange,
-    /// so there is nothing left to build lazily.
-    Assertion(Cached<AssertionExchange>),
+    /// so there is nothing left to build lazily. Boxed like the other arm's
+    /// exchange, so the arm not taken costs a pointer.
+    Assertion(Box<Cached<TokenPost>>),
 }
 
 /// An OAuth2 client-credentials exchange behind scalo's cache.
@@ -639,49 +626,6 @@ impl ClientAssertion {
         header.kid.clone_from(&self.key_id);
         jsonwebtoken::encode(&header, &Value::Object(claims), key)
             .map_err(|e| Error::Credential(format!("client assertion signing: {e}")))
-    }
-}
-
-/// One client-assertion exchange: a fresh assertion, posted as the grant's form.
-///
-/// The assertion is minted per acquisition rather than held, so a renewal signs
-/// again -- and carries a new `jti` -- instead of replaying the last one.
-struct AssertionExchange {
-    assertion: Arc<ClientAssertion>,
-    scope: Option<String>,
-    reading: TokenReading,
-    http: Arc<ExchangeClients>,
-}
-
-/// Hand-written because the exchange client has no `Debug`.
-impl fmt::Debug for AssertionExchange {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AssertionExchange")
-            .field("assertion", &self.assertion)
-            .field("scope", &self.scope)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Exchange for AssertionExchange {
-    async fn acquire(&self) -> Acquired<Credential> {
-        let assertion = self.assertion.mint().await.map_err(unavailable)?;
-        let client = self
-            .http
-            .for_url(&self.assertion.token_url)
-            .map_err(unavailable)?;
-        let mut post = TokenPost::new(&client, self.assertion.token_url.as_str())?
-            .with_form_field("grant_type", CLIENT_CREDENTIALS_GRANT)
-            .with_form_field("client_assertion_type", CLIENT_ASSERTION_TYPE)
-            .with_form_field("client_assertion", assertion);
-        if let Some(scope) = &self.scope {
-            post = post.with_form_field("scope", scope.as_str());
-        }
-        post.with_reading(self.reading.clone()).acquire().await
-    }
-
-    fn timeout(&self) -> Duration {
-        exchange_deadline(&self.http.config())
     }
 }
 
@@ -1694,7 +1638,7 @@ impl SigV4 {
             .await
             .map_err(|e| Error::Source(format!("sigv4 signing failed: {e}")))?;
         *request.headers_mut() = parts.headers;
-        *request.url_mut() = url::Url::parse(&parts.uri.to_string())
+        *request.url_mut() = reqwest::Url::parse(&parts.uri.to_string())
             .map_err(|e| Error::Source(format!("sigv4 signed URI is not a URL: {e}")))?;
         Ok(())
     }
@@ -2142,21 +2086,35 @@ impl AuthMode {
                             );
                             claims.push((name.clone(), compile_at_bind(&field, value)?));
                         }
-                        OAuth2Source::Assertion(cached(AssertionExchange {
-                            assertion: Arc::new(ClientAssertion {
-                                token_url: token_url.clone(),
-                                client_id: client_id.clone(),
-                                key_id: identity.private_key_id.clone(),
-                                claims,
-                                ttl: Duration::from_secs(assertion.ttl_secs),
-                                private_key: Secret::new(pem.clone()),
-                                key: OnceCell::new(),
-                                ctx: ctx.clone(),
-                            }),
-                            scope: scope.clone(),
-                            reading: reading.clone(),
-                            http: Arc::clone(&http),
-                        }))
+                        let signer = Arc::new(ClientAssertion {
+                            token_url: token_url.clone(),
+                            client_id: client_id.clone(),
+                            key_id: identity.private_key_id.clone(),
+                            claims,
+                            ttl: Duration::from_secs(assertion.ttl_secs),
+                            private_key: Secret::new(pem.clone()),
+                            key: OnceCell::new(),
+                            ctx: ctx.clone(),
+                        });
+                        let client = http.for_url(&token_url)?;
+                        // A fresh assertion per acquisition, so a renewal signs
+                        // again and carries a new `jti`.
+                        let mut post = TokenPost::minted(&client, token_url.as_str(), move || {
+                            let signer = Arc::clone(&signer);
+                            async move {
+                                let assertion = signer.mint().await.map_err(unavailable)?;
+                                Ok(vec![("client_assertion".to_owned(), assertion)])
+                            }
+                        })
+                        .map_err(|e| Error::Config(format!("auth.oauth2_client_credentials: {e}")))?
+                        .with_form_field("grant_type", CLIENT_CREDENTIALS_GRANT)
+                        .with_form_field("client_assertion_type", CLIENT_ASSERTION_TYPE);
+                        if let Some(scope) = &scope {
+                            post = post.with_form_field("scope", scope.as_str());
+                        }
+                        OAuth2Source::Assertion(Box::new(cached(
+                            post.with_reading(reading.clone()),
+                        )))
                     }
                     (_, None, Some(_)) => OAuth2Source::Secret {
                         client_secret: need("client_secret", identity.client_secret.as_ref())?,
@@ -2555,11 +2513,8 @@ pub fn credential_error(error: SignError) -> Error {
         SignError::Auth(unreachable @ AuthError::Unreachable { .. }) => {
             Error::Source(unreachable.to_string())
         }
-        // The message is written here rather than taken from the variant's
-        // Display so the metric reads `timeout`: the category of a failure that
-        // is not an HTTP answer comes off its text.
         SignError::Auth(AuthError::TimedOut { secs }) => {
-            Error::Source(format!("credential exchange timed out after {secs}s"))
+            Error::Timeout(format!("credential exchange after {secs}s"))
         }
         // A waiter on an exchange that could not be reached or ran out of time
         // reports what that one exchange reported, under the same category the
@@ -3927,7 +3882,7 @@ mod tests {
         // the USUAL hang, because the acquisition's deadline is the exchange
         // client's own timeout and fires first.
         let timed_out = credential_error(SignError::from(AuthError::TimedOut { secs: 30 }));
-        assert!(matches!(timed_out, Error::Source(_)), "{timed_out:?}");
+        assert!(matches!(timed_out, Error::Timeout(_)), "{timed_out:?}");
         assert_eq!(timed_out.api_error_code(), "timeout");
 
         // A caller that waited on one in-flight exchange is counted under the

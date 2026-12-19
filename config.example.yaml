@@ -371,15 +371,12 @@ sources:
     # filter: '_dfe_fetcher_pubsub.subscription.contains("audit")'  # hot-reloaded
 
   # ---------------------------------------------------------------------------
-  # Object-store source family (S3 / GCS / Azure Blob)
+  # Object-store source (S3 and S3-compatible stores)
   #
   # Polls bucket prefixes for new objects, parses gzipped JSON-lines / JSON /
   # plain text, and emits one record per line. Used for log feeds that only
   # deliver via bucket (CloudTrail, VPC Flow Logs, WAF, Cloud Logging storage
   # sinks, Azure diagnostic-to-blob).
-  #
-  # The S3 backend is implemented. GCS and Azure Blob are stubs that log and
-  # skip, so enabling them fetches nothing.
   #
   # Formats: json_gz | jsonl | json | xml | text_gz | text
   # ---------------------------------------------------------------------------
@@ -389,7 +386,7 @@ sources:
     topic: "object_store"
     # filter: '_dfe_fetcher_object.bucket == "my-cloudtrail-bucket"'
     backends: []
-      # --- S3 example (live) ---
+      # --- S3 example ---
       # - provider: s3
       #   region: ap-southeast-2
       #   access_key_id: "env:AWS_ACCESS_KEY_ID"
@@ -409,27 +406,6 @@ sources:
       #         - prefix: "AWSLogs/123456789012/vpcflowlogs/"
       #           format: json_gz
       #           source_tag: "aws_vpc_flow"
-      #
-      # --- GCS example (PHASE 2 STUB - do not enable today) ---
-      # - provider: gcs
-      #   service_account_key: "/etc/gcp/sa-key.json"
-      #   buckets:
-      #     - bucket: my-cloudaudit-export
-      #       prefixes:
-      #         - prefix: "cloudaudit.googleapis.com/activity/"
-      #           format: json_gz
-      #           source_tag: "gcp_audit_sink"
-      #
-      # --- Azure Blob example (PHASE 2 STUB - do not enable today) ---
-      # - provider: azure_blob
-      #   account: mydiagstorage
-      #   account_key: "vault:kv/data/azure-blob:account-key"
-      #   buckets:
-      #     - bucket: insights-activity-logs   # blob container
-      #       prefixes:
-      #         - prefix: "resourceId=.../y=2026/"
-      #           format: json_gz
-      #           source_tag: "azure_activity_sink"
 
   # ---------------------------------------------------------------------------
   # Salesforce audit (SetupAuditTrail, LoginHistory, EventLogFile)

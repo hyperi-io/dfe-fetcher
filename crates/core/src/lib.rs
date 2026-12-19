@@ -35,6 +35,7 @@ pub mod frame;
 pub mod metric_names;
 pub mod rules;
 pub mod secret;
+pub mod validate;
 
 use std::sync::Arc;
 

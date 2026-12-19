@@ -164,9 +164,6 @@
       "$ref": "#/$defs/ExtractorsConfig",
       "default": {
         "containers": [],
-        "plugins": {
-          "directory": null
-        },
         "vector": {
           "enabled": false,
           "grpc_bind_address": "0.0.0.0:6000",
@@ -3096,7 +3093,7 @@
       ]
     },
     "ObjectStoreSourceConfig": {
-      "description": "Object-store source family configuration.\n\nPolls one or more bucket prefixes across S3 / GCS / Azure Blob,\nemitting one record per line of every new object since the cursor.\n\nOnly the S3 backend is implemented. GCS and Azure Blob compile but their\n`list_new_objects` / `get_object` calls return a not-implemented error, so\nconfiguring one is safe (the source skips it with a warning) and fetches\nnothing.",
+      "description": "Object-store source family configuration.\n\nPolls one or more bucket prefixes on an S3 or S3-compatible store,\nemitting one record per line of every new object since the cursor.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -3137,7 +3134,7 @@
       }
     },
     "ObjectStoreBackendConfig": {
-      "description": "One backend: provider + auth + buckets/containers to tail.\n\nProvider is selected by the `provider` discriminator (serde-tagged\nenum). Each provider variant carries its own auth shape; only S3 is\nimplemented.",
+      "description": "One backend: provider + auth + buckets/containers to tail.\n\nProvider is selected by the `provider` discriminator (serde-tagged\nenum). S3 is the only provider.",
       "oneOf": [
         {
           "description": "Amazon S3 (or S3-compatible: MinIO, R2, B2 via endpoint_override).",
@@ -3152,43 +3149,15 @@
           "required": [
             "provider"
           ]
-        },
-        {
-          "description": "Google Cloud Storage. **Not implemented** - listing and fetching both\nreturn an error.",
-          "type": "object",
-          "properties": {
-            "provider": {
-              "type": "string",
-              "const": "gcs"
-            }
-          },
-          "$ref": "#/$defs/GcsBackendConfig",
-          "required": [
-            "provider"
-          ]
-        },
-        {
-          "description": "Azure Blob Storage. **Not implemented** - listing and fetching both\nreturn an error.",
-          "type": "object",
-          "properties": {
-            "provider": {
-              "type": "string",
-              "const": "azure_blob"
-            }
-          },
-          "$ref": "#/$defs/AzureBlobBackendConfig",
-          "required": [
-            "provider"
-          ]
         }
       ]
     },
     "ObjectStoreBucket": {
-      "description": "One bucket / container to tail, plus its prefixes.",
+      "description": "One bucket to tail, plus its prefixes.",
       "type": "object",
       "properties": {
         "bucket": {
-          "description": "Bucket (S3, GCS) or container (Azure Blob) name.",
+          "description": "Bucket name.",
           "type": "string"
         },
         "prefixes": {
@@ -3326,107 +3295,6 @@
       },
       "required": [
         "region",
-        "buckets"
-      ]
-    },
-    "GcsBackendConfig": {
-      "description": "GCS backend configuration. **Not implemented.**",
-      "type": "object",
-      "properties": {
-        "service_account_key": {
-          "description": "The service-account key JSON, or the path of its file.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-scalo-secret": true,
-          "writeOnly": true
-        },
-        "credential_secret": {
-          "description": "Vault secret spec for the SA key.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "buckets": {
-          "description": "Buckets + prefixes to tail.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ObjectStoreBucket"
-          }
-        }
-      },
-      "required": [
-        "buckets"
-      ]
-    },
-    "AzureBlobBackendConfig": {
-      "description": "Azure Blob backend configuration. **Not implemented.**",
-      "type": "object",
-      "properties": {
-        "account": {
-          "description": "Storage account name (the `<name>` in\n`https://<name>.blob.core.windows.net`).",
-          "type": "string"
-        },
-        "account_key": {
-          "description": "Shared Key (account key). May be a `vault:` or `env:` spec.\nMutually exclusive with `sas_token` and `tenant_id`/`client_*`.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-scalo-secret": true,
-          "writeOnly": true
-        },
-        "sas_token": {
-          "description": "SAS token (without leading `?`). Mutually exclusive with\n`account_key` and SP credentials.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-scalo-secret": true,
-          "writeOnly": true
-        },
-        "tenant_id": {
-          "description": "Entra Service-Principal tenant ID (for OAuth2 bearer auth).",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "client_id": {
-          "description": "Entra Service-Principal client ID (for OAuth2 bearer auth).",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "client_secret": {
-          "description": "Entra Service-Principal client secret (for OAuth2 bearer auth).",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-scalo-secret": true,
-          "writeOnly": true
-        },
-        "credential_secret": {
-          "description": "Vault secret spec for whichever auth method is in use.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "buckets": {
-          "description": "Blob containers + prefixes to tail. The `bucket` field on each\nentry is the container name.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/ObjectStoreBucket"
-          }
-        }
-      },
-      "required": [
-        "account",
         "buckets"
       ]
     },
@@ -7510,13 +7378,6 @@
           },
           "default": []
         },
-        "plugins": {
-          "description": "Deprecated plugin config (kept for backwards-compatible deserialisation).",
-          "$ref": "#/$defs/PluginsConfig",
-          "default": {
-            "directory": null
-          }
-        },
         "vector": {
           "description": "Vector.dev extractor integration.",
           "$ref": "#/$defs/VectorExtractorConfig",
@@ -7664,20 +7525,6 @@
         "image",
         "topic"
       ]
-    },
-    "PluginsConfig": {
-      "description": "Deprecated plugin configuration -- logs warning if non-empty values present.",
-      "type": "object",
-      "properties": {
-        "directory": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        }
-      },
-      "additionalProperties": true
     },
     "VectorExtractorConfig": {
       "description": "Vector.dev extractor configuration.",

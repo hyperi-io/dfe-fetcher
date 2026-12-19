@@ -12,18 +12,18 @@
 //! Supports image pulling, stderr capture, timeouts, and health monitoring.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bytes::Bytes;
+use scalo::backoff::Backoff;
 use tokio::process::{Child, ChildStdout, Command};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::config::ContainerExtractorConfig;
 use crate::error::{Error, Result};
-use crate::extractor::{Extractor, ExtractorSink};
+use crate::extractor::ExtractorSink;
 use crate::metrics::{ExtractorFailure, Metrics};
 use crate::pipeline::PipelineState;
 
@@ -35,10 +35,13 @@ use lines::{BoundedLines, Line};
 /// up on: the grace `docker stop --time 10` gives the container.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
-/// First pause before a held stdout line is sent again; it doubles each time.
-const HOLD_PAUSE_MIN: Duration = Duration::from_secs(1);
-/// Longest pause between two attempts at a held stdout line.
-const HOLD_PAUSE_MAX: Duration = Duration::from_secs(30);
+/// The pause before a held stdout line is sent again: 1 s doubling to 30 s,
+/// spread by scalo's jitter.
+const HOLD_BACKOFF: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+/// First wait before a stopped container is restarted; it doubles from here.
+const RESTART_BACKOFF_BASE: Duration = Duration::from_secs(2);
+/// Longest restart wait whatever `max_restart_backoff_secs` says.
+const RESTART_BACKOFF_CEILING_SECS: u64 = 64;
 /// Least time between two warnings that a line is still held.
 const HOLD_WARN_EVERY_MS: u64 = 60_000;
 /// Longest stderr line logged; a longer one is discarded to its newline.
@@ -69,7 +72,6 @@ async fn until(deadline: Option<tokio::time::Instant>) {
 /// Container-based extractor.
 pub struct ContainerExtractor {
     config: ContainerExtractorConfig,
-    running: Arc<AtomicBool>,
     sink: ExtractorSink,
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
@@ -88,7 +90,6 @@ impl ContainerExtractor {
     ) -> Self {
         Self {
             config,
-            running: Arc::new(AtomicBool::new(false)),
             sink: ExtractorSink::new(pipeline, Arc::clone(&metrics)),
             metrics,
             shutdown,
@@ -221,7 +222,7 @@ impl ContainerExtractor {
         if line.is_empty() {
             return false;
         }
-        let mut pause = HOLD_PAUSE_MIN;
+        let mut failures: u32 = 0;
         let mut held = false;
         loop {
             let e = match self.deliver_line(Bytes::copy_from_slice(line)).await {
@@ -251,6 +252,8 @@ impl ContainerExtractor {
                 }
                 return false;
             }
+            failures = failures.saturating_add(1);
+            let pause = HOLD_BACKOFF.delay(failures);
             if !held || scalo::logger::log_debounced(&self.held_warned_at, HOLD_WARN_EVERY_MS) {
                 warn!(
                     name = %self.config.name,
@@ -264,7 +267,6 @@ impl ContainerExtractor {
                 () = self.shutdown.cancelled() => {}
                 () = tokio::time::sleep(pause) => {}
             }
-            pause = pause.saturating_mul(2).min(HOLD_PAUSE_MAX);
         }
     }
 
@@ -330,7 +332,7 @@ impl ContainerExtractor {
         let mut command = Command::new(self.runtime_cmd());
         command.args(self.build_run_args());
         for (key, spec) in &self.config.env {
-            let value = crate::credential::resolve(spec).await.map_err(|e| {
+            let value = scalo::secrets::resolve(spec).await.map_err(|e| {
                 Error::Credential(format!(
                     "container extractor '{}' env {key}: {e}",
                     self.config.name
@@ -593,7 +595,6 @@ impl ContainerExtractor {
                 loop {
                     tokio::select! {
                         _ = interval.tick() => {
-                            self.running.store(true, Ordering::Relaxed);
                             match self.run_scheduled().await {
                                 Ok(()) => self.metrics.inc_extractor_run_for(&name, "success"),
                                 Err(e) => {
@@ -601,7 +602,6 @@ impl ContainerExtractor {
                                     error!(name = %name, error = %e, "Scheduled extraction failed");
                                 }
                             }
-                            self.running.store(false, Ordering::Relaxed);
                         }
                         _ = self.shutdown.cancelled() => {
                             info!(name = %name, "Scheduled extractor shutting down");
@@ -613,7 +613,6 @@ impl ContainerExtractor {
                 let mut attempt = 0u32;
                 loop {
                     let start = std::time::Instant::now();
-                    self.running.store(true, Ordering::Relaxed);
 
                     match self.run_continuous().await {
                         Ok(()) => {
@@ -625,7 +624,6 @@ impl ContainerExtractor {
                             error!(name = %name, error = %e, attempt, "Continuous extractor failed");
                         }
                     }
-                    self.running.store(false, Ordering::Relaxed);
                     if self.shutdown.is_cancelled() {
                         break;
                     }
@@ -650,10 +648,7 @@ impl ContainerExtractor {
                         break;
                     }
 
-                    // Exponential backoff: 2s, 4s, 8s, ... up to 64s or max_restart_backoff_secs
-                    let backoff_secs =
-                        (1u64 << attempt.min(6)).min(self.config.max_restart_backoff_secs);
-                    let backoff = std::time::Duration::from_secs(backoff_secs);
+                    let backoff = restart_backoff(self.config.max_restart_backoff_secs).delay(attempt);
 
                     info!(
                         name = %name,
@@ -675,84 +670,13 @@ impl ContainerExtractor {
     }
 }
 
-/// Calculate exponential backoff delay for container restart.
-///
-/// Formula: `min(2^attempt, max_backoff_secs)` seconds.
-/// Attempt 1 = 2s, 2 = 4s, 3 = 8s, ... capped at `max_backoff_secs`.
-pub fn restart_backoff_secs(attempt: u32, max_backoff_secs: u64) -> u64 {
-    (1u64 << attempt.min(6)).min(max_backoff_secs)
-}
-
-/// Determine whether backoff counter should reset based on how long the
-/// container ran before failing.
-pub fn should_reset_backoff(run_duration_secs: u64, stable_after_secs: u64) -> bool {
-    run_duration_secs >= stable_after_secs
-}
-
-/// Determine whether restart attempts are exhausted.
-pub fn restart_exhausted(attempt: u32, max_attempts: u32) -> bool {
-    max_attempts > 0 && attempt > max_attempts
-}
-
-#[async_trait]
-impl Extractor for ContainerExtractor {
-    fn name(&self) -> &str {
-        &self.config.name
-    }
-    fn instance_id(&self) -> &str {
-        &self.config.name
-    }
-
-    async fn start(&self) -> Result<()> {
-        if self.running.load(Ordering::Relaxed) {
-            warn!(name = %self.config.name, "Container extractor already running");
-            return Ok(());
-        }
-        info!(name = %self.config.name, image = %self.config.image, mode = %self.config.mode, "Starting container extractor");
-        self.running.store(true, Ordering::Relaxed);
-        Ok(())
-    }
-
-    async fn stop(&self) -> Result<()> {
-        if !self.running.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        info!(name = %self.config.name, "Stopping container extractor");
-        let runtime = self.runtime_cmd().to_string();
-        let container_name = self.container_name();
-        let output = Command::new(&runtime)
-            .args(["stop", "--time", "10", &container_name])
-            .output()
-            .await
-            .map_err(|e| Error::Source(format!("failed to stop container: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            error!(name = %self.config.name, stderr = %stderr, "Failed to stop container cleanly");
-        }
-        self.running.store(false, Ordering::Relaxed);
-        Ok(())
-    }
-
-    fn is_running(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
-    }
-
-    async fn health_check(&self) -> Result<bool> {
-        if !self.running.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        let output = Command::new(self.runtime_cmd())
-            .args([
-                "inspect",
-                "--format",
-                "{{.State.Running}}",
-                &self.container_name(),
-            ])
-            .output()
-            .await
-            .map_err(|e| Error::Source(format!("failed to inspect container: {e}")))?;
-        Ok(String::from_utf8_lossy(&output.stdout).trim() == "true")
-    }
+/// The restart schedule: 2 s doubling to 64 s, or to `max_restart_backoff_secs`
+/// when that is lower, spread by scalo's jitter.
+fn restart_backoff(max_restart_backoff_secs: u64) -> Backoff {
+    Backoff::new(
+        RESTART_BACKOFF_BASE,
+        Duration::from_secs(max_restart_backoff_secs.min(RESTART_BACKOFF_CEILING_SECS)),
+    )
 }
 
 #[cfg(test)]
@@ -761,43 +685,28 @@ mod tests {
 
     use super::*;
 
+    /// Each wait sits inside scalo's +/-20% band around the doubled base, and
+    /// no wait passes the lower of 64 s and the configured ceiling.
     #[test]
-    fn test_restart_backoff_exponential() {
-        assert_eq!(restart_backoff_secs(1, 60), 2);
-        assert_eq!(restart_backoff_secs(2, 60), 4);
-        assert_eq!(restart_backoff_secs(3, 60), 8);
-        assert_eq!(restart_backoff_secs(4, 60), 16);
-        assert_eq!(restart_backoff_secs(5, 60), 32);
-        assert_eq!(restart_backoff_secs(6, 60), 60); // capped
-        assert_eq!(restart_backoff_secs(7, 60), 60); // still capped
-        assert_eq!(restart_backoff_secs(100, 60), 60); // way past cap
-    }
-
-    #[test]
-    fn test_restart_backoff_low_cap() {
-        assert_eq!(restart_backoff_secs(1, 3), 2);
-        assert_eq!(restart_backoff_secs(2, 3), 3); // capped at 3
-        assert_eq!(restart_backoff_secs(3, 3), 3);
-    }
-
-    #[test]
-    fn test_should_reset_backoff() {
-        assert!(should_reset_backoff(300, 300)); // exactly at threshold
-        assert!(should_reset_backoff(301, 300)); // above threshold
-        assert!(!should_reset_backoff(299, 300)); // below threshold
-        assert!(!should_reset_backoff(0, 300)); // just started
-    }
-
-    #[test]
-    fn test_restart_exhausted() {
-        // max_attempts = 0 means unlimited
-        assert!(!restart_exhausted(1, 0));
-        assert!(!restart_exhausted(100, 0));
-
-        // max_attempts = 5
-        assert!(!restart_exhausted(1, 5));
-        assert!(!restart_exhausted(5, 5));
-        assert!(restart_exhausted(6, 5));
+    fn the_restart_wait_doubles_and_stops_at_the_ceiling() {
+        let within = |wait: Duration, centre_ms: u64| {
+            let low = centre_ms * 80 / 100;
+            let high = centre_ms * 120 / 100;
+            (low..=high).contains(&u64::try_from(wait.as_millis()).unwrap_or(u64::MAX))
+        };
+        let schedule = restart_backoff(60);
+        for (attempt, centre_ms) in [(1, 2_000), (2, 4_000), (3, 8_000), (4, 16_000), (5, 32_000)] {
+            let wait = schedule.delay(attempt);
+            assert!(within(wait, centre_ms), "attempt {attempt}: {wait:?}");
+        }
+        for attempt in [6, 7, 100] {
+            assert!(
+                schedule.delay(attempt) <= Duration::from_secs(60),
+                "attempt {attempt}"
+            );
+        }
+        assert!(restart_backoff(600).delay(100) <= Duration::from_secs(64));
+        assert!(restart_backoff(3).delay(2) <= Duration::from_secs(3));
     }
 
     #[test]
@@ -1105,6 +1014,9 @@ mod tests {
     async fn a_line_is_held_through_an_output_outage_not_dropped() {
         use scalo::transport::{MemoryConfig, MemoryTransport, TransportReceiver, TransportSender};
 
+        let recorder = crate::metrics::recorded::Recorder::new();
+        let _recording = recorder.install();
+
         let output = Arc::new(
             MemoryTransport::new(&MemoryConfig {
                 buffer_size: 1,
@@ -1117,7 +1029,7 @@ mod tests {
             TransportSender::send(&*output, "filler", Bytes::from_static(b"{}")).await,
             scalo::transport::SendResult::Ok
         ));
-        let (ext, metrics) = extractor_over(Some(&output), CancellationToken::new());
+        let (ext, _metrics) = extractor_over(Some(&output), CancellationToken::new());
         let ext = Arc::new(ext);
         let held = tokio::spawn({
             let ext = Arc::clone(&ext);
@@ -1126,7 +1038,11 @@ mod tests {
 
         tokio::time::sleep(Duration::from_secs(30)).await;
         assert!(!held.is_finished(), "still held 30 s into the outage");
-        assert_eq!(metrics.extractor_records_failed(), 0, "nothing dropped");
+        assert_eq!(
+            recorder.counter("dfe_fetcher_extractor_records_failed_total", &[]),
+            None,
+            "nothing dropped"
+        );
 
         let filler = output.recv(1).await.expect("recv");
         assert_eq!(filler.records.len(), 1, "the outage ends");
@@ -1139,14 +1055,19 @@ mod tests {
         let row: serde_json::Value =
             serde_json::from_slice(&batch.records[0].payload).expect("json");
         assert_eq!(row["n"], 1);
-        assert_eq!(metrics.extractor_records_failed(), 0);
+        assert_eq!(
+            recorder.counter("dfe_fetcher_extractor_records_failed_total", &[]),
+            None
+        );
     }
 
     /// A line the outputs refuse cannot be read again from the pipe: it is
     /// counted dropped and never counted received.
     #[tokio::test]
     async fn an_undelivered_line_is_counted_dropped_not_received() {
-        let (ext, metrics) = extractor_over(None, CancellationToken::new());
+        let recorder = crate::metrics::recorded::Recorder::new();
+        let _recording = recorder.install();
+        let (ext, _metrics) = extractor_over(None, CancellationToken::new());
 
         assert!(!ext.deliver_counted(&whole(r#"{"event":"x"}"#)).await);
         assert!(
@@ -1154,12 +1075,13 @@ mod tests {
             "a blank line is skipped"
         );
 
-        assert_eq!(metrics.extractor_records_failed(), 1);
-        assert!(
-            metrics
-                .render()
-                .contains("dfe_fetcher_extractor_records_total 0"),
-            "never counted received"
+        assert_eq!(
+            recorder.counters(&[
+                ("dfe_fetcher_extractor_records_failed_total", &[]),
+                ("dfe_fetcher_extractor_records_total", &[]),
+            ]),
+            [Some(1), None],
+            "counted dropped, never received"
         );
     }
 
@@ -1167,12 +1089,14 @@ mod tests {
     /// the way out is delivered, not left in the pipe.
     #[tokio::test]
     async fn shutdown_delivers_what_the_container_still_writes() {
+        let recorder = crate::metrics::recorded::Recorder::new();
+        let _recording = recorder.install();
         let output = Arc::new(
             scalo::transport::MemoryTransport::new(&scalo::transport::MemoryConfig::default())
                 .expect("memory transport"),
         );
         let shutdown = CancellationToken::new();
-        let (ext, metrics) = extractor_over(Some(&output), shutdown.clone());
+        let (ext, _metrics) = extractor_over(Some(&output), shutdown.clone());
 
         let mut child = Command::new("sh")
             .args([
@@ -1201,7 +1125,10 @@ mod tests {
             },
             "every line written after the shutdown too"
         );
-        assert_eq!(metrics.extractor_records_failed(), 0);
+        assert_eq!(
+            recorder.counter("dfe_fetcher_extractor_records_failed_total", &[]),
+            None
+        );
         let batch = scalo::transport::TransportReceiver::recv(&*output, 10)
             .await
             .expect("recv");
@@ -1213,6 +1140,8 @@ mod tests {
     /// line after it is delivered.
     #[tokio::test]
     async fn a_stdout_line_past_max_record_bytes_is_refused_and_the_pump_reads_on() {
+        let recorder = crate::metrics::recorded::Recorder::new();
+        let _recording = recorder.install();
         let output = Arc::new(
             scalo::transport::MemoryTransport::new(&scalo::transport::MemoryConfig::default())
                 .expect("memory transport"),
@@ -1252,8 +1181,8 @@ mod tests {
 
         assert_eq!(pumped.delivered, 1, "only the line within the bound");
         assert_eq!(
-            metrics.extractor_records_failed(),
-            1,
+            recorder.counter("dfe_fetcher_extractor_records_failed_total", &[]),
+            Some(1),
             "the long line, counted"
         );
         let batch = scalo::transport::TransportReceiver::recv(&*output, 10)

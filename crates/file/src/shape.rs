@@ -128,15 +128,6 @@ impl FileShape {
         })
     }
 
-    /// The reader behind a unit name.
-    #[must_use]
-    pub fn unit(&self, unit: &str) -> Option<&UnitKind> {
-        self.bound
-            .iter()
-            .find(|b| &*b.unit.name == unit)
-            .map(|b| &b.kind)
-    }
-
     /// Stop every tailer, writing its final checkpoints; a no-op for dumps.
     ///
     /// Boxed like [`RowSource::probe`] so the signature is the same whether
@@ -275,8 +266,6 @@ units:
             assert_eq!(units[1].shape, UnitShape::Incremental);
             assert_eq!(&*units[1].topic, "exports");
             assert!(!units[1].snapshots_per_item());
-            assert!(shape.unit("assets").is_some());
-            assert!(shape.unit("nope").is_none());
             let mut shared = inst.clone();
             shared.topic_per_dump_unit = false;
             let shape =

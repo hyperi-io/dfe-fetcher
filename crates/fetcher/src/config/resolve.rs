@@ -28,7 +28,7 @@
 use scalo::config::sensitive::SensitiveString;
 
 use crate::config::Config;
-use crate::credential::{CredentialError, resolve};
+use scalo::secrets::{CredentialError, resolve};
 
 /// Resolve all `env:`/`vault:` spec strings on opted-in config fields.
 ///

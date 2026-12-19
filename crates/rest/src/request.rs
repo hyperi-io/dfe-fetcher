@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use scalo::backoff::{Backoff, hinted_delay, parse_retry_after};
+use scalo::crypto::CryptoProfile;
 use scalo::http_client::{HttpClientConfig, RequestSigner};
 use scalo::tls::{ClientTlsConfig, TlsException, TrustChoice};
 
@@ -270,6 +271,8 @@ fn public_rest_exception() -> TlsException {
 
 /// `tls` with [`public_rest_exception`] added when it names no exception, its
 /// profile takes one, and it trusts the stock OS CA roots and no CA file.
+/// `public-web` already offers what the exception adds, and scalo refuses an
+/// exception that adds nothing to its profile, so that profile takes none.
 fn rest_client_tls(tls: &ClientTlsConfig) -> ClientTlsConfig {
     with_public_rest(tls, os_roots_replaced())
 }
@@ -288,7 +291,11 @@ fn with_public_rest(tls: &ClientTlsConfig, os_roots_replaced: bool) -> ClientTls
     let public_roots_only = matches!(tls.trust, TrustChoice::Native | TrustChoice::Platform)
         && tls.ca_paths.is_empty()
         && !os_roots_replaced;
-    if public_roots_only && tls.exception.is_none() && tls.profile.takes_exceptions() {
+    if public_roots_only
+        && tls.exception.is_none()
+        && tls.profile.takes_exceptions()
+        && tls.profile != CryptoProfile::PublicWeb
+    {
         tls.exception = Some(public_rest_exception());
     }
     tls
@@ -503,7 +510,13 @@ impl RequestExecutor {
                 Err(e) => {
                     // reqwest's Display appends the request URL, which carries
                     // the credential under `auth.api_key.query`.
-                    let error = Error::Source(format!("request failed: {}", e.without_url()));
+                    let timed_out = e.is_timeout();
+                    let text = format!("request failed: {}", e.without_url());
+                    let error = if timed_out {
+                        Error::Timeout(text)
+                    } else {
+                        Error::Source(text)
+                    };
                     if !may_retry {
                         return Err(error);
                     }
@@ -806,6 +819,15 @@ mod tests {
                 false,
                 None,
             ),
+            (
+                "public-web",
+                ClientTlsConfig {
+                    profile: CryptoProfile::PublicWeb,
+                    ..ClientTlsConfig::default()
+                },
+                false,
+                None,
+            ),
         ];
         for (case, tls, replaced, want) in cases {
             let tls = with_public_rest(&tls, replaced);
@@ -815,6 +837,18 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// `public-web` on the stock OS roots builds a client: the exception the
+    /// default adds on `cnsa2` would add nothing here, and scalo refuses it.
+    #[test]
+    fn a_public_web_client_on_the_os_roots_builds() {
+        let tls = ClientTlsConfig {
+            profile: CryptoProfile::PublicWeb,
+            ..ClientTlsConfig::default()
+        };
+
+        http_client(&tls).expect("public-web on the OS roots builds a client");
     }
 
     #[test]

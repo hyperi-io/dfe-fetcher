@@ -21,7 +21,7 @@ db-clickhouse = ["dfe-fetcher/db-clickhouse"]
 
 [dependencies]
 dfe-fetcher = { path = "../crates/fetcher" }
-dfe-fetcher-core = { path = "../crates/core" }
+dfe-fetcher-core = { path = "../crates/core", features = ["test-support"] }
 dfe-fetcher-db = { path = "../crates/db" }
 dfe-fetcher-rest = { path = "../crates/rest" }
 libfuzzer-sys = ">=0.4.13, <0.5"

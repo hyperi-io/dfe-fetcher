@@ -1734,6 +1734,8 @@ mod tests {
     /// counted and the loss is warned of, debounced to one line.
     #[tokio::test]
     async fn an_oversize_row_with_no_dlq_is_counted_and_warned_of() {
+        let recorder = Recorder::new();
+        let _recording = recorder.install();
         let warnings = crate::logged::Events::at(tracing::Level::WARN, "dfe_fetcher::driver");
         let _guard = tracing::subscriber::set_default(warnings.clone());
         let (rx, endpoint) = listener().await;
@@ -1762,8 +1764,8 @@ mod tests {
             "only the small row is sent"
         );
         assert_eq!(
-            d.metrics.dead_letters_dropped(),
-            2,
+            recorder.counter("pipeline_dead_letters_dropped_total", &[]),
+            Some(2),
             "each dropped row is counted"
         );
         assert_eq!(

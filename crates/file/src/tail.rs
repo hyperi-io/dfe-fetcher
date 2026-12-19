@@ -365,12 +365,6 @@ mod tailer {
     /// cannot read, would otherwise write one warning per line or per pass.
     const LOG_EVERY: u64 = 1000;
 
-    /// The running count when this occurrence should be logged.
-    fn sampled(seen: &AtomicU64) -> Option<u64> {
-        let n = seen.fetch_add(1, Ordering::Relaxed) + 1;
-        (n == 1 || n.is_multiple_of(LOG_EVERY)).then_some(n)
-    }
-
     /// The tailer's event hooks, as log lines tagged with the unit.
     #[derive(Clone)]
     struct Events {
@@ -416,7 +410,8 @@ mod tailer {
             debug!(unit = %self.unit, count, "file tail: files open");
         }
         fn emit_path_globbing_failed(&self, path: &std::path::Path, error: &std::io::Error) {
-            if let Some(total) = sampled(&self.unreadable) {
+            if scalo::logger::log_sampled(&self.unreadable, LOG_EVERY) {
+                let total = self.unreadable.load(Ordering::Relaxed);
                 warn!(unit = %self.unit, path = %path.display(), %error, total, "file tail: glob entry unreadable (1 in 1000 logged)");
             }
         }
@@ -426,7 +421,8 @@ mod tailer {
             configured_limit: usize,
             encountered_size_so_far: usize,
         ) {
-            if let Some(total) = sampled(&self.long_lines) {
+            if scalo::logger::log_sampled(&self.long_lines, LOG_EVERY) {
+                let total = self.long_lines.load(Ordering::Relaxed);
                 warn!(unit = %self.unit, limit = configured_limit, seen = encountered_size_so_far, total, "file tail: line over max_line_bytes dropped (1 in 1000 logged)");
             }
         }

@@ -13,10 +13,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use tokio_util::sync::CancellationToken;
 
 use dfe_fetcher::config::{Config, ContainerExtractorConfig, SharedConfig};
-use dfe_fetcher::extractor::Extractor;
 use dfe_fetcher::extractor::container::ContainerExtractor;
 use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::pipeline::PipelineState;
@@ -109,12 +109,8 @@ async fn test_scheduled_container_outputs_json_lines() {
         shutdown,
     );
 
-    // run_scheduled is private, so exercise via the spawn/start path.
-    // Instead, directly call start() and verify it does not error.
-    // The full scheduled run happens inside spawn(), which we can test
-    // by creating an Arc and calling spawn, then waiting briefly.
+    // run_scheduled is private, so the scheduled run is exercised through spawn().
     let ext = Arc::new(extractor);
-    ext.start().await.expect("start should succeed");
 
     // Spawn the extractor task -- it will run one scheduled cycle immediately
     Arc::clone(&ext).spawn();
@@ -155,8 +151,6 @@ async fn test_container_timeout_kills_process() {
     );
 
     let ext = Arc::new(extractor);
-    ext.start().await.expect("start should succeed");
-
     Arc::clone(&ext).spawn();
 
     // Wait long enough for the timeout (2s) plus some margin for image pull,
@@ -181,6 +175,9 @@ async fn test_container_timeout_kills_process() {
 #[tokio::test]
 #[ignore = "requires Docker runtime"]
 async fn test_container_nonexistent_image_fails() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recording = metrics::set_default_local_recorder(&recorder);
     let mut config = test_container_config(
         "bad-image",
         "nonexistent-image-12345:latest",
@@ -203,8 +200,6 @@ async fn test_container_nonexistent_image_fails() {
     );
 
     let ext = Arc::new(extractor);
-    ext.start().await.expect("start should succeed");
-
     Arc::clone(&ext).spawn();
 
     // Give time for the pull attempt to fail
@@ -215,7 +210,22 @@ async fn test_container_nonexistent_image_fails() {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
     // The extractor should have recorded an error run
-    let error_count = metrics.extractor_runs_error();
+    let error_count: u64 = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, _, _, _)| {
+            key.key().name() == "dfe_fetcher_extractor_runs_total"
+                && key
+                    .key()
+                    .labels()
+                    .any(|label| label.key() == "status" && label.value() == "error")
+        })
+        .map(|(_, _, _, value)| match value {
+            DebugValue::Counter(n) => n,
+            _ => 0,
+        })
+        .sum();
     assert!(
         error_count > 0,
         "Nonexistent image should cause at least one extractor error (got {error_count})"

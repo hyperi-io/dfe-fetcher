@@ -303,8 +303,7 @@ A log file the fetcher can read is a `sources.file` tail unit, not a container. 
 
 | Metric | Healthy when |
 |---|---|
-| `dfe_fetcher_active_extractors` | Matches the extractors configured |
-| `dfe_fetcher_extractor_runs_error_total` | Flat. A rise is a container exiting non-zero |
+| `dfe_fetcher_extractor_runs_total{name,status}` | `status="error"` stays flat. A rise is a container exiting non-zero |
 | `dfe_fetcher_extractor_restart_exhausted_total` | Zero. Any count is a container stopped for good |
 | `dfe_fetcher_extractor_records_failed_total{extractor,outcome}` | No `dropped` outcomes |
 | `dfe_fetcher_ingest_requests_total` | `503`s stay rare |
