@@ -203,24 +203,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         == 0
 }
 
-/// Bearer token authentication middleware.
-///
-/// Skips auth for the K8s probe endpoints. When no token is configured, all
-/// requests pass through.
+/// Bearer token authentication middleware over the two `/ingest` routes. The
+/// probe routes scalo's `HttpServer` serves sit outside it. When no token is
+/// configured, all requests pass through.
 async fn auth_middleware(
     State(state): State<Arc<IngestState>>,
     request: Request<Body>,
     next: Next,
 ) -> impl IntoResponse {
-    // Probe endpoints are always exempt: kubelet sends no Authorization header,
-    // so a 401 here fails the liveness probe and restarts the pod in a loop.
-    // `/livez` and `/readyz` are the contract's probe paths (see
-    // deployment::contract); `/health` is kept for older callers.
-    let path = request.uri().path();
-    if path.starts_with("/health") || path.starts_with("/livez") || path.starts_with("/readyz") {
-        return next.run(request).await;
-    }
-
     let Some(ref expected_token) = state.auth_token else {
         // No auth configured -- pass through
         return next.run(request).await;
@@ -372,17 +362,12 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
-    use axum::routing::get;
     use tower::ServiceExt;
 
     use crate::config::Config;
     use crate::config::SharedConfig;
 
     /// Build a test app with optional auth token.
-    ///
-    /// Adds `/livez` and `/readyz` manually to match
-    /// what scalo `HttpServer::build_router` adds in production
-    /// (that method is private, so we replicate the routes here).
     fn test_app_with_auth(auth_token: Option<String>) -> (Router, Arc<PipelineState>) {
         test_app_over(None, auth_token)
     }
@@ -425,8 +410,6 @@ mod tests {
         let app = Router::new()
             .route("/ingest/{source}", post(handle_ingest))
             .route("/ingest/{source}/{topic}", post(handle_ingest_with_topic))
-            .route("/livez", get(|| async { "OK" }))
-            .route("/readyz", get(|| async { "OK" }))
             .with_state(state.clone())
             .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
 
@@ -608,23 +591,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_health_endpoint() {
-        let (app, _) = test_app();
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/livez")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
     async fn test_ingest_empty_body_rejected() {
         let (app, _) = test_app();
 
@@ -739,23 +705,6 @@ mod tests {
         // Should NOT be 401 -- passed auth. May be OK or SERVICE_UNAVAILABLE
         // depending on pipeline/kafka state.
         assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn test_health_exempt_from_auth() {
-        let (app, _) = test_app_with_auth(Some("secret-token-123".to_string()));
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/livez")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

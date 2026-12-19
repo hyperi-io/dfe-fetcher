@@ -153,7 +153,7 @@ impl DbShape {
         if !issues.is_empty() {
             return Err(Error::Config(issues.join("; ")));
         }
-        let secret = Arc::new(crate::secret::Secret::new(
+        let secret = Arc::new(dfe_fetcher_core::secret::ScaloSecret::new(
             instance.connection_string.clone(),
         ));
         let mut bound = Vec::with_capacity(instance.stores.len());
@@ -183,15 +183,6 @@ impl DbShape {
             bound,
         })
     }
-
-    /// The store behind a unit name.
-    #[must_use]
-    pub fn store(&self, unit: &str) -> Option<&StoreKind> {
-        self.bound
-            .iter()
-            .find(|b| &*b.unit.name == unit)
-            .map(|b| &b.store)
-    }
 }
 
 /// The store for `spec` on the instance's engine; an engine this binary was
@@ -199,7 +190,7 @@ impl DbShape {
 fn build_store(
     instance: &DbInstance,
     spec: &crate::config::StoreSpec,
-    secret: &Arc<crate::secret::Secret>,
+    secret: &Arc<dfe_fetcher_core::secret::ScaloSecret>,
     lease: &Arc<dyn Lease>,
 ) -> Result<StoreKind> {
     #[cfg(not(any(
@@ -484,8 +475,6 @@ stores:
             assert_eq!(units[0].row_key.as_deref(), Some("/id"));
             assert_eq!(units[1].shape, UnitShape::Incremental);
             assert_eq!(&*units[1].topic, "inventory");
-            assert!(shape.store("hosts").is_some());
-            assert!(shape.store("nope").is_none());
             let mut shared = inst.clone();
             shared.topic_per_dump_unit = false;
             let shape = DbShape::from_instance(&shared, "inv", &no_lease()).expect("odbc is built");

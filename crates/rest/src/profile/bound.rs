@@ -14,7 +14,6 @@
 //! with the instance's field path, so a bad profile never reaches a tick.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use dfe_fetcher_core::autoparse::Autoparsers;
 use dfe_fetcher_core::batch::AccumulateConfig;
@@ -293,14 +292,6 @@ pub struct BoundLookup {
     pub pager: Pager,
     /// Page ceiling per batch.
     pub max_pages: u32,
-}
-
-impl BoundEndpoint {
-    /// Whether a non-2xx may be retried.
-    #[must_use]
-    pub fn idempotent(&self) -> bool {
-        self.request.idempotent()
-    }
 }
 
 /// The health-check request with its templates compiled.
@@ -1054,12 +1045,6 @@ impl BoundProfile {
     #[must_use]
     pub fn endpoint(&self, unit: &str) -> Option<&BoundEndpoint> {
         self.endpoints.iter().find(|e| &*e.unit.name == unit)
-    }
-
-    /// The units as shared specs.
-    #[must_use]
-    pub fn unit_names(&self) -> Vec<Arc<str>> {
-        self.units.iter().map(|u| Arc::clone(&u.name)).collect()
     }
 }
 

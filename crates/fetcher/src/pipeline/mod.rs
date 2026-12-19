@@ -19,14 +19,13 @@
 use std::fmt::NumBuffer;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use dfe_fetcher_core::batch::{Outbound, Tenancy};
-use dfe_fetcher_core::frame::scan::trim_range;
 use dfe_fetcher_core::frame::split_array;
 use scalo::dlq::{Dlq, DlqConfig, DlqEntry};
+use scalo::framing::{DecodeLimits, Framing, JsonConcat};
 use scalo::grippo::json::{Edit, KeyIndex, Park, Spliced, Text};
 use scalo::logger::security;
 use scalo::transport::KafkaConfig as ScaloKafkaConfig;
@@ -218,54 +217,25 @@ fn split_objects(payload: &Bytes, start: usize) -> Option<Vec<Bytes>> {
         .then_some(elements)
 }
 
-/// Whether `payload` carries a record boundary: a closing brace meeting the
-/// next record's opening brace with only whitespace between, in a body with a
-/// newline. The same scan as the loader's `has_ndjson_boundary`.
-fn has_ndjson_boundary(payload: &[u8]) -> bool {
-    // A raw newline is illegal inside a JSON string, so one compact record has none.
-    if memchr::memchr(b'\n', payload).is_none() {
-        return false;
-    }
-    let mut closed = false;
-    for &b in payload {
-        match b {
-            b'}' => closed = true,
-            b'{' if closed => return true,
-            b if b.is_ascii_whitespace() => {}
-            _ => closed = false,
-        }
-    }
-    false
-}
-
-/// The records of `payload[start..]` when it is two or more whitespace-separated
-/// JSON objects and nothing else, as slices of `payload` trimmed of the
-/// whitespace between them: what the loader's `split_ndjson` fans out. `None`
-/// for anything else, which the loader keeps whole too.
+/// The records of `payload[start..]` when it is two or more JSON objects back
+/// to back with whitespace between them and nothing else, as slices of
+/// `payload`: what the loader's `split_ndjson` fans out. `None` for anything
+/// else, which the loader keeps whole too.
 fn split_ndjson(payload: &Bytes, start: usize) -> Option<Vec<Bytes>> {
     let body = &payload[start..];
-    if !has_ndjson_boundary(body) {
+    // A raw newline is illegal inside a JSON string, so one compact record has none.
+    memchr::memchr(b'\n', body)?;
+    let decoded = JsonConcat.decode(body, &DecodeLimits::UNBOUNDED).ok()?;
+    let records = decoded.records;
+    if records.len() < 2 || records.iter().any(|record| record.first() != Some(&b'{')) {
         return None;
     }
-    let mut records = Vec::new();
-    let mut consumed = 0;
-    let mut stream =
-        serde_json::Deserializer::from_slice(body).into_iter::<serde::de::IgnoredAny>();
-    while let Some(item) = stream.next() {
-        item.ok()?;
-        let end = stream.byte_offset();
-        let (from, to) = trim_range(&body[consumed..end]);
-        let record = payload.slice(start + consumed + from..start + consumed + to);
-        if record.first() != Some(&b'{') {
-            return None;
-        }
-        records.push(record);
-        consumed = end;
-    }
-    if body[consumed..].iter().any(|b| !b.is_ascii_whitespace()) {
-        return None;
-    }
-    (records.len() > 1).then_some(records)
+    Some(
+        records
+            .into_iter()
+            .map(|record| payload.slice_ref(record))
+            .collect(),
+    )
 }
 
 /// One stamped object per record of a split body, each record a JSON object
@@ -473,7 +443,6 @@ pub struct PipelineState {
     memory_guard: Arc<MemoryGuard>,
     dlq: Option<Dlq>,
     metrics: Arc<Metrics>,
-    ready: AtomicBool,
     /// The extractor tasks shutdown waits for before the outputs close.
     intake: TaskTracker,
     /// Cancelled at shutdown, when a batch held for a backpressured output stops waiting.
@@ -521,7 +490,6 @@ impl PipelineState {
             memory_guard,
             dlq,
             metrics,
-            ready: AtomicBool::new(true),
             intake: TaskTracker::new(),
             shutdown,
         })
@@ -549,7 +517,6 @@ impl PipelineState {
             )),
             dlq: None,
             metrics,
-            ready: AtomicBool::new(true),
             intake: TaskTracker::new(),
             shutdown: CancellationToken::new(),
         }
@@ -615,22 +582,14 @@ impl PipelineState {
         true
     }
 
-    /// What `/readyz` answers: startup state and pressure, NOT output health.
+    /// What `/readyz` answers: memory pressure, NOT output health.
     ///
     /// Every replica shares the output, so failing the probe on it fails them
     /// all at once -- and an unready pod blocks a Deployment rollout, so an
     /// output outage during a rollout stalls it indefinitely. Stalling the
     /// fetch loop is [`Self::is_ready`]'s job and stays where it is.
     pub fn probe_ready(&self) -> bool {
-        if !self.ready.load(Ordering::Relaxed) {
-            return false;
-        }
-
-        if self.memory_guard.under_pressure() {
-            return false;
-        }
-
-        true
+        !self.memory_guard.under_pressure()
     }
 
     /// The org every record this instance emits belongs to: the configured
@@ -1045,6 +1004,8 @@ mod rewrite_equivalence;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
     use crate::config::OutputType;
 
@@ -1320,6 +1281,16 @@ mod tests {
             "each record counts its own bytes, the separators none"
         );
 
+        // Braces inside a string and a nested object are not record boundaries.
+        let Enriched::Split(parts) = state.enrich_record(
+            Bytes::from("{\"a\": \"}{\", \"n\": {\"x\": 1}}\n{\"b\": 2}"),
+            "ingest",
+            "ingest.source",
+        ) else {
+            panic!("two records split");
+        };
+        assert_eq!(parts.len(), 2);
+
         // What the loader leaves whole stays one row here too.
         for raw in [
             "{\n  \"a\": 1\n}\n",
@@ -1454,7 +1425,6 @@ mod tests {
             })),
             dlq: None,
             metrics,
-            ready: AtomicBool::new(true),
             intake: TaskTracker::new(),
             shutdown: CancellationToken::new(),
         };
@@ -1812,7 +1782,6 @@ mod tests {
             .expect("a refusal is not a DLQ failure");
 
         assert_eq!(outcome, DeadLettered::Held { dropped: 1 });
-        assert_eq!(metrics.dead_letters_dropped(), 1);
         assert_eq!(
             recorder.counter(
                 "pipeline_dead_letters_dropped_total",
@@ -1826,6 +1795,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_metrics_writes_memory_gauges() {
+        let recorder = crate::metrics::recorded::Recorder::new();
+        let _recording = recorder.install();
         let config = Config::default();
         let shared = SharedConfig::new(config);
         let metrics = Arc::new(Metrics::new());
@@ -1844,7 +1815,6 @@ mod tests {
             )),
             dlq: None,
             metrics: Arc::clone(&metrics),
-            ready: AtomicBool::new(true),
             intake: TaskTracker::new(),
             shutdown: CancellationToken::new(),
         };
@@ -1853,15 +1823,12 @@ mod tests {
         state.memory_guard.add_bytes(4096);
         state.update_metrics(&metrics).await;
 
-        // Verify the gauges were written by rendering the prom output
-        let rendered = metrics.render();
-        assert!(
-            rendered.contains("dfe_fetcher_memory_limit_bytes 524288000"),
-            "limit gauge should be updated: \n{rendered}"
-        );
-        assert!(
-            rendered.contains("dfe_fetcher_memory_used_bytes 4096"),
-            "used gauge should be updated: \n{rendered}"
+        assert_eq!(
+            recorder.gauges(&[
+                ("dfe_fetcher_memory_limit_bytes", &[]),
+                ("dfe_fetcher_memory_used_bytes", &[]),
+            ]),
+            [Some(524_288_000.0), Some(4096.0)]
         );
     }
 

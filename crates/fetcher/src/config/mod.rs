@@ -30,17 +30,14 @@
 
 pub mod builtin;
 pub mod resolve;
-mod shared;
 
 pub use builtin::{Block, BuiltinInstance, REGISTRY};
-pub use shared::SharedConfig;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use dfe_fetcher_core::autoparse::explain_duplicate;
 use dfe_fetcher_core::batch::AccumulateConfig;
 use dfe_fetcher_core::envelope::OversizePolicy;
-use dfe_fetcher_core::secret::spec_issue;
 use dfe_fetcher_db::DbInstance;
 use dfe_fetcher_file::FileInstance;
 use dfe_fetcher_rest::RestInstance;
@@ -56,6 +53,9 @@ use crate::error::{Error, Result};
 
 /// Environment variable prefix for configuration.
 pub const ENV_PREFIX: &str = "DFE_FETCHER";
+
+/// The hot-reloadable config handle every component holds.
+pub type SharedConfig = scalo::config::shared::SharedConfig<Config>;
 
 /// Main configuration struct.
 ///
@@ -641,7 +641,7 @@ impl Config {
                 // the resolver cannot read reaches the tool as literal text
                 // and comes back as that tool's auth error, not ours.
                 for (key, value) in &container.env {
-                    if let Some(issue) = spec_issue(value) {
+                    if let Err(issue) = scalo::secrets::check_spec(value) {
                         return Err(Error::Config(format!(
                             "container extractor '{}' env '{key}': {issue}",
                             container.name
@@ -4219,13 +4219,8 @@ fn default_pubsub_return_immediately() -> bool {
 
 /// Object-store source family configuration.
 ///
-/// Polls one or more bucket prefixes across S3 / GCS / Azure Blob,
+/// Polls one or more bucket prefixes on an S3 or S3-compatible store,
 /// emitting one record per line of every new object since the cursor.
-///
-/// Only the S3 backend is implemented. GCS and Azure Blob compile but their
-/// `list_new_objects` / `get_object` calls return a not-implemented error, so
-/// configuring one is safe (the source skips it with a warning) and fetches
-/// nothing.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ObjectStoreSourceConfig {
@@ -4263,21 +4258,12 @@ impl Default for ObjectStoreSourceConfig {
 /// One backend: provider + auth + buckets/containers to tail.
 ///
 /// Provider is selected by the `provider` discriminator (serde-tagged
-/// enum). Each provider variant carries its own auth shape; only S3 is
-/// implemented.
+/// enum). S3 is the only provider.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "provider", rename_all = "snake_case")]
 pub enum ObjectStoreBackendConfig {
     /// Amazon S3 (or S3-compatible: MinIO, R2, B2 via endpoint_override).
     S3(S3BackendConfig),
-
-    /// Google Cloud Storage. **Not implemented** - listing and fetching both
-    /// return an error.
-    Gcs(GcsBackendConfig),
-
-    /// Azure Blob Storage. **Not implemented** - listing and fetching both
-    /// return an error.
-    AzureBlob(AzureBlobBackendConfig),
 }
 
 /// S3 backend configuration.
@@ -4314,63 +4300,10 @@ pub struct S3BackendConfig {
     pub buckets: Vec<ObjectStoreBucket>,
 }
 
-/// GCS backend configuration. **Not implemented.**
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct GcsBackendConfig {
-    /// The service-account key JSON, or the path of its file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_account_key: Option<SensitiveString>,
-
-    /// Vault secret spec for the SA key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
-
-    /// Buckets + prefixes to tail.
-    pub buckets: Vec<ObjectStoreBucket>,
-}
-
-/// Azure Blob backend configuration. **Not implemented.**
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct AzureBlobBackendConfig {
-    /// Storage account name (the `<name>` in
-    /// `https://<name>.blob.core.windows.net`).
-    pub account: String,
-
-    /// Shared Key (account key). May be a `vault:` or `env:` spec.
-    /// Mutually exclusive with `sas_token` and `tenant_id`/`client_*`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_key: Option<SensitiveString>,
-
-    /// SAS token (without leading `?`). Mutually exclusive with
-    /// `account_key` and SP credentials.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sas_token: Option<SensitiveString>,
-
-    /// Entra Service-Principal tenant ID (for OAuth2 bearer auth).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<String>,
-
-    /// Entra Service-Principal client ID (for OAuth2 bearer auth).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_id: Option<String>,
-
-    /// Entra Service-Principal client secret (for OAuth2 bearer auth).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_secret: Option<SensitiveString>,
-
-    /// Vault secret spec for whichever auth method is in use.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
-
-    /// Blob containers + prefixes to tail. The `bucket` field on each
-    /// entry is the container name.
-    pub buckets: Vec<ObjectStoreBucket>,
-}
-
-/// One bucket / container to tail, plus its prefixes.
+/// One bucket to tail, plus its prefixes.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ObjectStoreBucket {
-    /// Bucket (S3, GCS) or container (Azure Blob) name.
+    /// Bucket name.
     pub bucket: String,
 
     /// Prefixes within the bucket to poll. At least one is required.
@@ -4477,9 +4410,6 @@ pub struct ExtractorsConfig {
     /// Container-based extractors.
     pub containers: Vec<ContainerExtractorConfig>,
 
-    /// Deprecated plugin config (kept for backwards-compatible deserialisation).
-    pub plugins: PluginsConfig,
-
     /// Vector.dev extractor integration.
     pub vector: VectorExtractorConfig,
 }
@@ -4488,7 +4418,6 @@ impl Default for ExtractorsConfig {
     fn default() -> Self {
         Self {
             containers: vec![],
-            plugins: PluginsConfig::default(),
             vector: VectorExtractorConfig::default(),
         }
     }
@@ -4617,28 +4546,6 @@ fn reserved_container_env_issue(name: &str) -> Option<String> {
         );
     }
     None
-}
-
-/// Deprecated plugin configuration -- logs warning if non-empty values present.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct PluginsConfig {
-    #[serde(default)]
-    pub directory: Option<String>,
-    #[serde(flatten, default)]
-    #[allow(clippy::pub_underscore_fields)]
-    pub _rest: serde_json::Map<String, serde_json::Value>,
-}
-
-impl PluginsConfig {
-    #[allow(
-        clippy::used_underscore_binding,
-        reason = "_rest is the serde catch-all for unknown plugin keys"
-    )]
-    pub fn warn_if_configured(&self) {
-        if self.directory.is_some() || !self._rest.is_empty() {
-            tracing::warn!("extractors.plugins is deprecated -- use container extractors instead");
-        }
-    }
 }
 
 /// Vector.dev extractor configuration.
@@ -6048,7 +5955,6 @@ mod tests {
         assert!(
             err.contains("sources.okta")
                 && err.contains("auth.key")
-                && err.contains("is not a credential spec")
                 && err.contains("`secrets-aws`"),
             "{err}"
         );
@@ -6275,7 +6181,6 @@ mod tests {
         assert!(
             err.contains("env-spec-test")
                 && err.contains("AWS_SECRET_ACCESS_KEY")
-                && err.contains("is not a credential spec")
                 && err.contains("`secrets-aws`"),
             "{err}"
         );
@@ -7279,39 +7184,7 @@ sources:
     }
 
     // =========================================================================
-    // 6. PluginsConfig.warn_if_configured()
-    // =========================================================================
-
-    #[test]
-    fn test_plugins_warn_empty_no_panic() {
-        let plugins = PluginsConfig::default();
-        // Should not panic when no directory or extra fields set
-        plugins.warn_if_configured();
-    }
-
-    #[test]
-    fn test_plugins_warn_with_directory_no_panic() {
-        let plugins = PluginsConfig {
-            directory: Some("/old/plugins".to_string()),
-            _rest: serde_json::Map::new(),
-        };
-        // Should log a warning but not panic
-        plugins.warn_if_configured();
-    }
-
-    #[test]
-    fn test_plugins_warn_with_extra_fields_no_panic() {
-        let mut rest = serde_json::Map::new();
-        rest.insert("extra_field".to_string(), serde_json::Value::Bool(true));
-        let plugins = PluginsConfig {
-            directory: None,
-            _rest: rest,
-        };
-        plugins.warn_if_configured();
-    }
-
-    // =========================================================================
-    // 7. Config serialization roundtrip
+    // 6. Config serialization roundtrip
     // =========================================================================
 
     #[test]

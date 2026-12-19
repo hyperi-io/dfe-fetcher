@@ -25,6 +25,10 @@ pub enum Error {
     #[error("source error: {0}")]
     Source(String),
 
+    /// A request, a response body or a credential exchange ran out of time.
+    #[error("timed out: {0}")]
+    Timeout(String),
+
     /// A rendered request URL named a host the unit may not address, so the
     /// request was refused before its credential was applied.
     #[error("request refused: {0}")]
@@ -119,8 +123,9 @@ impl Error {
     ///
     /// An [`Error::Api`] classifies from its TYPED status (an S3 `SlowDown`
     /// is a 503 that means throttle) or from the profile's declared
-    /// throttle; anything else is not an HTTP answer, so it is a timeout or
-    /// a network failure by its text.
+    /// throttle, and an [`Error::Timeout`] is a timeout. Any other failure is
+    /// not an HTTP answer, so a driver or transport that has no typed
+    /// timeout is a timeout or a network failure by its text.
     #[must_use]
     pub fn api_error_code(&self) -> &'static str {
         match self {
@@ -135,6 +140,7 @@ impl Error {
                 500..=599 => "5xx",
                 _ => "network",
             },
+            Error::Timeout(_) => "timeout",
             Error::OriginRefused(_) => "origin_refused",
             Error::OversizePage { .. } => "oversize_page",
             Error::PageCeiling { .. } => "page_ceiling",
@@ -233,6 +239,10 @@ mod tests {
         );
         assert_eq!(
             Error::Source("request timed out".into()).api_error_code(),
+            "timeout"
+        );
+        assert_eq!(
+            Error::Timeout("credential exchange after 30s".into()).api_error_code(),
             "timeout"
         );
         assert_eq!(

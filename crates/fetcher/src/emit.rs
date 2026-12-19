@@ -52,6 +52,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use scalo::backoff::Backoff;
 use tracing::{debug, warn};
 
 use dfe_fetcher_core::batch::{Batch, Outbound, Tenancy};
@@ -61,10 +62,9 @@ use crate::metrics::{DroppedDeadLetter, Metrics};
 use crate::output::Taken;
 use crate::pipeline::{DeadLetter, DeadLettered, PipelineState};
 
-/// First wait before a held subset is re-sent; doubles up to [`BACKPRESSURE_BACKOFF_MAX`].
-const BACKPRESSURE_BACKOFF: Duration = Duration::from_millis(200);
-/// Longest wait between two re-sends of a held subset.
-const BACKPRESSURE_BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// The wait before a held subset is re-sent: 200 ms doubling to 5 s, spread by scalo's jitter.
+const BACKPRESSURE_BACKOFF: Backoff =
+    Backoff::new(Duration::from_millis(200), Duration::from_secs(5));
 /// How long a held subset is still re-sent once shutdown is signalled.
 const SHUTDOWN_RESEND_FOR: Duration = Duration::from_secs(6);
 /// How long a batch is held before it is warned of, and the least time between two such warnings.
@@ -217,7 +217,7 @@ impl Emitter {
             .count();
         let shutdown = self.state.shutdown();
         let held_since = tokio::time::Instant::now();
-        let mut backoff = BACKPRESSURE_BACKOFF;
+        let mut failures: u32 = 0;
         let mut attempts: u32 = 0;
         let mut give_up_at: Option<tokio::time::Instant> = None;
         while !pending.is_empty() {
@@ -229,8 +229,10 @@ impl Emitter {
             }
             // An output that took part of the subset is draining, so the next pass comes soon.
             if pending.len() < before {
-                backoff = BACKPRESSURE_BACKOFF;
+                failures = 0;
             }
+            failures = failures.saturating_add(1);
+            let backoff = BACKPRESSURE_BACKOFF.delay(failures);
             self.metrics.inc_transport_backpressured();
             if hold == Hold::Once {
                 return Err(Error::Backpressured(format!(
@@ -269,7 +271,6 @@ impl Emitter {
                     () = tokio::time::sleep(backoff) => {}
                 }
             }
-            backoff = backoff.saturating_mul(2).min(BACKPRESSURE_BACKOFF_MAX);
         }
         drop(batch);
         // Counted only once the batch is through, so an aborted tick counts its rows on the re-fetch alone, as received does
@@ -329,7 +330,6 @@ impl Emitter {
                 // (truncation is the oversize policy, not this path) and the
                 // batch goes on.
                 Err(Error::TransportRecord(e)) => {
-                    self.metrics.inc_transport_send_errors();
                     refused.push(DeadLetter {
                         topic: row.topic,
                         payload: row.payload,
@@ -338,10 +338,7 @@ impl Emitter {
                 }
                 // Anything else is the transport's own failure: no record is
                 // dead-lettered and the tick aborts with no checkpoint.
-                Err(e) => {
-                    self.metrics.inc_transport_send_errors();
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             }
         }
         self.dead_letter(refused, DroppedDeadLetter::TransportRefused, report)
@@ -422,7 +419,7 @@ mod tests {
     use scalo::transport::{MemoryConfig, MemoryTransport};
 
     use crate::config::{Config, SharedConfig};
-    use crate::metrics::recorded::Recorder;
+    use crate::metrics::recorded::{Recorder, observed};
     use crate::output::OutputManager;
 
     /// An emitter over an in-process transport built from `memory`, with no
@@ -436,8 +433,16 @@ mod tests {
 
     /// An emitter over `transport`, with no DLQ, under the config `yaml`.
     fn emitter_on(yaml: &str, transport: Arc<MemoryTransport>) -> Emitter {
+        emitter_counting(yaml, transport, Arc::new(Metrics::new()))
+    }
+
+    /// [`emitter_on`] reporting through `metrics`.
+    fn emitter_counting(
+        yaml: &str,
+        transport: Arc<MemoryTransport>,
+        metrics: Arc<Metrics>,
+    ) -> Emitter {
         let (config, _) = Config::parse_yaml(yaml, "fetcher.yaml").expect("config");
-        let metrics = Arc::new(Metrics::new());
         let state = Arc::new(PipelineState::for_tests(
             SharedConfig::new(config),
             Arc::clone(&metrics),
@@ -652,6 +657,8 @@ mod tests {
     /// refused is not one of them.
     #[tokio::test]
     async fn processed_counts_the_rows_enrichment_let_through() {
+        let recorder = Recorder::new();
+        let _recording = recorder.install();
         let emitter = emitter_over("org_id: acme\n", &MemoryConfig::default());
         let mut batcher = Batcher::new(AccumulateConfig::default(), Arc::new(NoLease));
         batcher.push(
@@ -666,11 +673,7 @@ mod tests {
 
         emitter.emit(batcher.take()).await.expect("sent");
 
-        let output = emitter.metrics.render();
-        assert!(
-            output.contains("dfe_records_processed_total 2\n"),
-            "{output}"
-        );
+        assert_eq!(recorder.counter("records_processed_total", &[]), Some(2));
     }
 
     /// A transport with a channel of one, already full: every send is
@@ -728,14 +731,12 @@ mod tests {
                 }
             }
             assert_eq!(
-                recorder.counter("usage_ingested_bytes_total", &[("org_id", "default")]),
-                None,
+                recorder.counters(&[
+                    ("usage_ingested_bytes_total", &[("org_id", "default")]),
+                    ("records_processed_total", &[]),
+                ]),
+                [None, None],
                 "{hold:?}"
-            );
-            let output = emitter.metrics.render();
-            assert!(
-                output.contains("dfe_records_processed_total 0\n"),
-                "{hold:?}: {output}"
             );
         }
     }
@@ -794,8 +795,10 @@ mod tests {
     async fn held_until_taken(shut_down_first: bool) {
         use scalo::transport::TransportReceiver;
 
+        let recorder = Recorder::new();
+        let _recording = recorder.install();
         let transport = full_transport().await;
-        let emitter = emitter_on("{}\n", Arc::clone(&transport));
+        let emitter = emitter_counting("{}\n", Arc::clone(&transport), Arc::new(observed()));
         let guard = Arc::clone(emitter.state().memory_guard());
         let mut batcher = Batcher::new(
             AccumulateConfig::default(),
@@ -813,11 +816,10 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert!(!held.is_finished(), "still held 60 s into the outage");
         assert_eq!(guard.current_bytes(), 14, "the held batch keeps its lease");
-        let output = emitter.metrics.render();
+        let passes = recorder.counter("transport_backpressured_total", &[("transport", "output")]);
         assert!(
-            !output.contains("dfe_transport_backpressured_total 0\n")
-                && !output.contains("dfe_transport_backpressured_total 1\n"),
-            "each held pass counts: {output}"
+            passes.is_some_and(|n| n >= 2),
+            "each held pass counts: {passes:?}"
         );
         if shut_down_first {
             emitter.state().shutdown().cancel();

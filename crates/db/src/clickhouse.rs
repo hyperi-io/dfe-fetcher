@@ -59,8 +59,8 @@ use dfe_fetcher_core::error::{Error, Result};
 use crate::config::url_part_decoded;
 use crate::keyset;
 use crate::lines::{LeasedBlock, rows_of_blocks};
-use crate::secret::Secret;
 use crate::store::{Dialect, Store};
+use dfe_fetcher_core::secret::ScaloSecret;
 
 /// Largest `DESCRIBE` answer read, room for tens of thousands of columns.
 const MAX_DESCRIBE_BYTES: usize = 1024 * 1024;
@@ -251,7 +251,7 @@ fn parameter_value(placeholder: &str, value: Value) -> Result<Value> {
 
 /// One store on a ClickHouse HTTP endpoint.
 pub struct ChStore {
-    url: Arc<Secret>,
+    url: Arc<ScaloSecret>,
     client: OnceCell<Client>,
     query: String,
     /// The key columns as configured, written into the SQL.
@@ -270,7 +270,7 @@ impl ChStore {
     #[must_use]
     pub fn new(
         unit: &str,
-        url: Arc<Secret>,
+        url: Arc<ScaloSecret>,
         query: String,
         keys: Vec<String>,
         lease: Arc<dyn Lease>,
@@ -371,22 +371,8 @@ impl Store for ChStore {
     }
 
     fn tail(&self, after: Option<Vec<Value>>, limit: u32) -> RowStream<'_> {
-        if self.keys.is_empty() {
-            return futures::stream::once(async {
-                Err(Error::Config("tail on a store with no key columns".into()))
-            })
-            .boxed();
-        }
-        if let Some(values) = &after
-            && values.len() != self.keys.len()
-        {
-            let problem = format!(
-                "checkpoint has {} values for {} key columns; the key list changed under a live \
-                 checkpoint",
-                values.len(),
-                self.keys.len()
-            );
-            return futures::stream::once(async move { Err(Error::Cursor(problem)) }).boxed();
+        if let Some(refused) = keyset::refuse_tail(self.keys.len(), after.as_deref()) {
+            return refused;
         }
         let start = async move {
             let key_types = self.key_types().await?;
@@ -451,7 +437,9 @@ mod tests {
         use scalo::SensitiveString;
         let store = ChStore::new(
             "audit",
-            Arc::new(Secret::new(SensitiveString::from("http://x".to_owned()))),
+            Arc::new(ScaloSecret::new(SensitiveString::from(
+                "http://x".to_owned(),
+            ))),
             "SELECT ts, id, body FROM audit".into(),
             vec!["ts".into(), "id".into()],
             Arc::new(NoLease),

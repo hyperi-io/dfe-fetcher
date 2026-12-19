@@ -148,15 +148,6 @@ impl Template {
         self.parts.iter().all(|p| matches!(p, Part::Literal(_)))
     }
 
-    /// The literal text when the template has no holes.
-    #[must_use]
-    pub fn literal(&self) -> Option<&str> {
-        match self.parts.as_slice() {
-            [Part::Literal(s)] => Some(s),
-            _ => None,
-        }
-    }
-
     /// Whether any hole reads the top-level variable `var`.
     #[must_use]
     pub fn references(&self, var: &str) -> bool {
@@ -439,7 +430,6 @@ mod tests {
     fn a_literal_stays_literal_and_never_evaluates() {
         let t = Template::compile("/orgs/audit-log").unwrap();
         assert!(t.is_literal());
-        assert_eq!(t.literal(), Some("/orgs/audit-log"));
         assert_eq!(t.render(&ctx()).unwrap(), "/orgs/audit-log");
         assert!(!t.references("vars"));
     }

@@ -17,6 +17,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use scalo::transport::{MemoryConfig, MemoryTransport, TransportReceiver};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -203,31 +204,30 @@ struct FailOnce {
     fail_next_set: std::sync::atomic::AtomicBool,
 }
 
-#[async_trait::async_trait]
 impl CursorStore for FailOnce {
-    async fn get(
-        &self,
-        key: &str,
-    ) -> dfe_fetcher_core::Result<Option<dfe_fetcher_core::CursorValue>> {
-        self.inner.get(key).await
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, dfe_fetcher_core::Result<Option<dfe_fetcher_core::CursorValue>>> {
+        self.inner.get(key)
     }
-    async fn set(
-        &self,
-        key: &str,
-        value: &dfe_fetcher_core::CursorValue,
-    ) -> dfe_fetcher_core::Result<()> {
+    fn set<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a dfe_fetcher_core::CursorValue,
+    ) -> BoxFuture<'a, dfe_fetcher_core::Result<()>> {
         if self
             .fail_next_set
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            return Err(dfe_fetcher_core::Error::Cursor(
+            return Box::pin(std::future::ready(Err(dfe_fetcher_core::Error::Cursor(
                 "scripted write failure".into(),
-            ));
+            ))));
         }
-        self.inner.set(key, value).await
+        self.inner.set(key, value)
     }
-    async fn delete(&self, key: &str) -> dfe_fetcher_core::Result<()> {
-        self.inner.delete(key).await
+    fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, dfe_fetcher_core::Result<()>> {
+        self.inner.delete(key)
     }
 }
 

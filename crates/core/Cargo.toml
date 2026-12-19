@@ -23,7 +23,6 @@ doctest = false
 workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 futures-core = { workspace = true }
@@ -31,7 +30,7 @@ memchr = { workspace = true }
 metrics = { workspace = true }
 # Autoparse takes `parse`, `grippo-record` and the `grippo-format-*` it detects.
 # `config-schema` gives grippo's XmlConfig, the `xml` block, its JsonSchema.
-scalo = { workspace = true, features = ["expression", "rules", "grippo-framing", "grippo-json", "grippo-format-csv", "grippo-xml", "config-schema", "parse", "grippo-record", "grippo-format-syslog", "grippo-format-cef", "grippo-format-leef", "grippo-format-xml", "grippo-format-gelf"] }
+scalo = { workspace = true, features = ["expression", "rules", "secrets", "grippo-framing", "grippo-json", "grippo-format-csv", "grippo-xml", "config-schema", "parse", "grippo-record", "grippo-format-syslog", "grippo-format-cef", "grippo-format-leef", "grippo-format-xml", "grippo-format-gelf"] }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -45,3 +44,8 @@ uuid = { workspace = true, features = ["v7", "serde"] }
 futures = { workspace = true }
 metrics-util = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
+
+[features]
+default = []
+# The envelope's read side: `Head`, `Envelope`, `Status` and `Reassembler`, which only tests and the fuzz targets use.
+test-support = []

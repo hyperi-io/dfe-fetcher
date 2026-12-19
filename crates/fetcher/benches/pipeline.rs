@@ -71,6 +71,15 @@ fn bench_enrich_record(c: &mut Criterion) {
         b.iter(|| state.enrich_record(black_box(large.clone()), "audit", "gcp.audit"));
     });
 
+    // One body of 100 newline-delimited records, which the pipeline splits
+    // and stamps one at a time.
+    let line = make_json_payload(100);
+    let ndjson = Bytes::from(vec![std::str::from_utf8(&line).unwrap(); 100].join("\n"));
+    group.throughput(Throughput::Elements(100));
+    group.bench_function("ndjson_100x100b", |b| {
+        b.iter(|| state.enrich_record(black_box(ndjson.clone()), "audit", "m365.audit"));
+    });
+
     // Batch of 1000 small records
     group.throughput(Throughput::Elements(1_000));
     group.bench_function("batch_1000_small", |b| {

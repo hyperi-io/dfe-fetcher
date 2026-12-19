@@ -1,48 +1,12 @@
 // Project:   dfe-fetcher
 // File:      crates/fetcher/tests/integration/deployment.rs
-// Purpose:   Deployment contract, output mapping, error types, cursor selection, metrics
+// Purpose:   Deployment contract, output mapping, cursor selection
 // Language:  Rust
 //
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 use dfe_fetcher::config::Config;
-use dfe_fetcher::metrics::Metrics;
-
-// =============================================================================
-// Metrics rendering
-// =============================================================================
-
-#[test]
-fn test_metrics_render_prometheus_format() {
-    let metrics = Metrics::new();
-    metrics.inc_fetches_success();
-    metrics.add_records_fetched(42);
-    metrics.add_bytes_fetched(1024);
-
-    let output = metrics.render();
-
-    assert!(output.contains("dfe_fetcher_fetches_total{status=\"success\"} 1"));
-    assert!(output.contains("dfe_fetcher_fetches_total{status=\"error\"} 0"));
-    assert!(output.contains("dfe_records_received_total 42"));
-    assert!(output.contains("dfe_fetcher_bytes_received_total 1024"));
-}
-
-#[test]
-fn test_metrics_extractor_counters() {
-    let metrics = Metrics::new();
-    metrics.inc_extractor_runs_total();
-    metrics.inc_extractor_runs_total();
-    metrics.inc_extractor_runs_success();
-    metrics.inc_extractor_runs_error();
-    metrics.add_extractor_records(100);
-
-    let output = metrics.render();
-    assert!(output.contains("dfe_fetcher_extractor_runs_total 2"));
-    assert!(output.contains("dfe_fetcher_extractor_runs_success_total 1"));
-    assert!(output.contains("dfe_fetcher_extractor_runs_error_total 1"));
-    assert!(output.contains("dfe_fetcher_extractor_records_total 100"));
-}
 
 // =============================================================================
 // Buffer manager
@@ -229,37 +193,6 @@ fn test_output_config_mode_helpers() {
     };
     assert!(both.includes_kafka());
     assert!(both.includes_grpc());
-}
-
-// =============================================================================
-// Error type coverage
-// =============================================================================
-
-/// Verify IntoResponse status code mapping for all error variants.
-#[test]
-fn test_error_into_response_status_codes() {
-    use axum::response::IntoResponse;
-    use dfe_fetcher::error::Error;
-
-    let cases: Vec<(Error, u16)> = vec![
-        (Error::Config("bad".into()), 500),
-        (Error::Source("fail".into()), 502),
-        (Error::Credential("denied".into()), 401),
-        (Error::Pipeline("stall".into()), 500),
-        (Error::Transport("down".into()), 503),
-        (Error::Cursor("lost".into()), 500),
-        (Error::Filter("invalid".into()), 500),
-        (Error::Kafka("timeout".into()), 503),
-    ];
-
-    for (error, expected_status) in cases {
-        let response = error.into_response();
-        assert_eq!(
-            response.status().as_u16(),
-            expected_status,
-            "Error variant should map to HTTP {expected_status}"
-        );
-    }
 }
 
 // =============================================================================
