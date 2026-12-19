@@ -17,7 +17,7 @@
 use super::common;
 use crate::skip_if_no_kafka;
 
-use dfe_fetcher::config::OutputConfig;
+use dfe_fetcher::config::{OutputConfig, OutputType};
 
 /// Verify that OutputManager can send a message to Kafka without error.
 #[tokio::test]
@@ -29,7 +29,7 @@ async fn test_output_transport_kafka_send() {
     let topic = common::test_topic("output");
 
     let output_config = OutputConfig {
-        output_type: "kafka".to_string(),
+        output_type: OutputType::Kafka,
         kafka: Some(kf.to_scalo_config()),
         grpc: None,
         topic_suffix: None,

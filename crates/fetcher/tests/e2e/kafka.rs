@@ -23,7 +23,7 @@ use serde_json::json;
 
 use scalo::transport::{TransportBase, TransportReceiver};
 
-use dfe_fetcher::config::{Config, OutputConfig, SharedConfig};
+use dfe_fetcher::config::{Config, OutputConfig, OutputType, SharedConfig};
 use dfe_fetcher::cursor::file::FileCursorStore;
 use dfe_fetcher::cursor::{CursorStore, CursorValue};
 use dfe_fetcher::metrics::Metrics;
@@ -41,7 +41,7 @@ async fn test_e2e_produce_consume_roundtrip() {
 
     // Create OutputManager pointed at real Kafka
     let output_config = OutputConfig {
-        output_type: "kafka".to_string(),
+        output_type: OutputType::Kafka,
         kafka: Some(kf.to_scalo_config()),
         grpc: None,
         topic_suffix: None,
@@ -126,7 +126,7 @@ async fn test_e2e_enriched_record_in_kafka() {
     // Create a PipelineState with real Kafka output
     let mut config = Config {
         output: OutputConfig {
-            output_type: "kafka".to_string(),
+            output_type: OutputType::Kafka,
             kafka: Some(kf.to_scalo_config()),
             grpc: None,
             topic_suffix: Some(String::new()), // no suffix -- use topic as-is

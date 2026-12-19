@@ -317,10 +317,6 @@ impl OutputManager {
             transports.push(OutputTransport::Grpc(Box::new(transport)));
         }
 
-        if transports.is_empty() {
-            return Err(Error::Config("no output transports configured".into()));
-        }
-
         let destinations = build_destinations(output, legacy_kafka).await?;
 
         debug!(
@@ -1109,14 +1105,14 @@ mod tests {
     #[test]
     fn test_output_config_includes_kafka() {
         let kafka_only = OutputConfig {
-            output_type: "kafka".to_string(),
+            output_type: OutputType::Kafka,
             ..Default::default()
         };
         assert!(kafka_only.includes_kafka());
         assert!(!kafka_only.includes_grpc());
 
         let both = OutputConfig {
-            output_type: "both".to_string(),
+            output_type: OutputType::Both,
             ..Default::default()
         };
         assert!(both.includes_kafka());
@@ -1126,14 +1122,14 @@ mod tests {
     #[test]
     fn test_output_config_includes_grpc() {
         let grpc_only = OutputConfig {
-            output_type: "grpc".to_string(),
+            output_type: OutputType::Grpc,
             ..Default::default()
         };
         assert!(!grpc_only.includes_kafka());
         assert!(grpc_only.includes_grpc());
 
         let both = OutputConfig {
-            output_type: "both".to_string(),
+            output_type: OutputType::Both,
             ..Default::default()
         };
         assert!(both.includes_kafka());
@@ -1142,40 +1138,12 @@ mod tests {
 
     // -- OutputManager construction paths --
 
-    /// `OutputManager::new` with `output_type = "invalid"` must fail with
-    /// `Error::Config("no output transports configured")` because neither
-    /// `includes_kafka()` nor `includes_grpc()` returns true.
-    #[tokio::test]
-    async fn test_output_manager_no_transports_configured() {
-        let output = OutputConfig {
-            output_type: "invalid".to_string(),
-            kafka: None,
-            grpc: None,
-            topic_suffix: None,
-            ..Default::default()
-        };
-        let legacy = KafkaConfig::default();
-
-        let result = OutputManager::new(&output, &legacy).await;
-
-        match result {
-            Err(Error::Config(msg)) => {
-                assert!(
-                    msg.contains("no output transports configured"),
-                    "unexpected error message: {msg}"
-                );
-            }
-            Err(other) => panic!("expected Error::Config, got {other:?}"),
-            Ok(_) => panic!("expected construction to fail"),
-        }
-    }
-
     /// `OutputManager::new` with `output_type = "grpc"` but `output.grpc = None`
     /// must fail with `Error::Config` mentioning that grpc config is required.
     #[tokio::test]
     async fn test_output_manager_grpc_type_missing_config() {
         let output = OutputConfig {
-            output_type: "grpc".to_string(),
+            output_type: OutputType::Grpc,
             kafka: None,
             grpc: None,
             topic_suffix: None,
@@ -1204,7 +1172,7 @@ mod tests {
     #[tokio::test]
     async fn test_output_manager_kafka_legacy_fallback_bogus_brokers() {
         let output = OutputConfig {
-            output_type: "kafka".to_string(),
+            output_type: OutputType::Kafka,
             kafka: None, // force legacy path
             grpc: None,
             topic_suffix: None,
@@ -1244,7 +1212,7 @@ mod tests {
     )]
     async fn production_starts_a_plaintext_producer_only_with_the_opt_in() {
         let output = OutputConfig {
-            output_type: "kafka".to_string(),
+            output_type: OutputType::Kafka,
             kafka: None,
             ..Default::default()
         };
@@ -1358,7 +1326,7 @@ mod tests {
     #[tokio::test]
     async fn test_output_transport_name_via_manager() {
         let output = OutputConfig {
-            output_type: "kafka".to_string(),
+            output_type: OutputType::Kafka,
             kafka: None,
             grpc: None,
             topic_suffix: None,
@@ -1494,7 +1462,7 @@ mod tests {
     /// A gRPC default output over `default_endpoint`, plus named destinations.
     fn grpc_output(default_endpoint: &str, destinations: Vec<(&str, DestinationSpec)>) -> Config {
         let mut config = Config::default();
-        config.output.output_type = "grpc".into();
+        config.output.output_type = OutputType::Grpc;
         config.output.grpc = Some(scalo::transport::GrpcConfig::client(default_endpoint));
         config.output.destinations = destinations
             .into_iter()
@@ -1597,7 +1565,7 @@ mod tests {
 
         let (_default_rx, default_ep) = grpc_listener().await;
         let mut config = Config::default();
-        config.output.output_type = "grpc".into();
+        config.output.output_type = OutputType::Grpc;
         config.output.grpc = Some(GrpcConfig {
             filters_out: vec![FilterRule {
                 expression: r#"id == "poison""#.into(),
@@ -1641,7 +1609,7 @@ mod tests {
         let (_rx, endpoint) = grpc_listener().await;
         let mut config = Config::default();
         config.dlq.enabled = false;
-        config.output.output_type = "grpc".into();
+        config.output.output_type = OutputType::Grpc;
         config.output.grpc = Some(scalo::transport::GrpcConfig::client(&endpoint));
         let grpc = OutputManager::new(&config.output, &config.kafka)
             .await
@@ -1700,7 +1668,7 @@ mod tests {
         let _recording = recorder.install();
         let (default_rx, default_ep) = grpc_listener().await;
         let mut config = Config::default();
-        config.output.output_type = "grpc".into();
+        config.output.output_type = OutputType::Grpc;
         config.output.grpc = Some(GrpcConfig {
             filters_out: vec![FilterRule {
                 expression: r#"id == "poison""#.into(),
@@ -1893,18 +1861,13 @@ mod tests {
                 Err(Error::Config(_))
             ));
         }
-        // A default endpoint under an output type that names no transport fails startup.
-        let refused = Box::pin(crate::pipeline::Orchestrator::new(
-            parse(
-                format!(
-                    "output:\n  type: none\n  grpc:\n    endpoint: http://127.0.0.1:1\n{destinations}"
-                ),
-                usize::MAX,
+        // A default endpoint under an output type that names no transport does not load.
+        let refused = Config::parse_yaml(
+            &format!(
+                "output:\n  type: none\n  grpc:\n    endpoint: http://127.0.0.1:1\n{destinations}"
             ),
-            Arc::new(crate::metrics::Metrics::new()),
-            tokio_util::sync::CancellationToken::new(),
-        ))
-        .await;
+            "fetcher.yaml",
+        );
         assert!(matches!(refused, Err(Error::Config(_))));
     }
 

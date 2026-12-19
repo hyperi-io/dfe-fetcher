@@ -27,7 +27,7 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
-use dfe_fetcher::config::{Config, OutputConfig, SharedConfig};
+use dfe_fetcher::config::{Config, OutputConfig, OutputType, SharedConfig};
 use dfe_fetcher::driver::{Driver, DriverParts, Shape};
 use dfe_fetcher::emit::Emitter;
 use dfe_fetcher::metrics::Metrics;
@@ -110,7 +110,7 @@ async fn the_batcher_and_concurrent_emit_measured_against_real_kafka() {
 
     let mut config = Config::default();
     config.output = OutputConfig {
-        output_type: "kafka".to_string(),
+        output_type: OutputType::Kafka,
         kafka: Some(kf.to_scalo_config()),
         grpc: None,
         topic_suffix: Some(suffix.clone()),

@@ -8595,8 +8595,8 @@
       "type": "object",
       "properties": {
         "type": {
-          "description": "Transport type: \"kafka\", \"grpc\", or \"both\".",
-          "type": "string",
+          "description": "Transport type: `kafka`, `grpc` or `both`.",
+          "$ref": "#/$defs/OutputType",
           "default": "kafka"
         },
         "kafka": {
@@ -8648,6 +8648,26 @@
           "default": []
         }
       }
+    },
+    "OutputType": {
+      "description": "The default transports a record is delivered over. Any other value stops\nstartup.",
+      "oneOf": [
+        {
+          "description": "The bus, a topic per source.",
+          "type": "string",
+          "const": "kafka"
+        },
+        {
+          "description": "Direct gRPC to a DFE service's Push listener.",
+          "type": "string",
+          "const": "grpc"
+        },
+        {
+          "description": "Both the bus and direct gRPC.",
+          "type": "string",
+          "const": "both"
+        }
+      ]
     },
     "KafkaConfig2": {
       "description": "Kafka transport configuration.\n\nUses a profile-based system where profiles provide opinionated defaults,\nand `librdkafka_overrides` allows overriding any setting.",
