@@ -136,7 +136,7 @@ mod tests {
         let debug = format!("{secret:?}");
         assert!(
             !debug.contains("Server=y") && !debug.contains("SERVER=Y"),
-            "neither the spec nor the value is printed: {debug}"
+            "neither the spec nor the value is printed"
         );
     }
 
@@ -157,8 +157,14 @@ mod tests {
     async fn a_spec_that_does_not_resolve_is_the_resolvers_error_every_time() {
         let secret: Secret<Upper> = Secret::new(SensitiveString::from("missing:VAR".to_owned()));
         let err = secret.value().await.unwrap_err();
-        assert!(matches!(err, Error::Credential(_)), "{err:?}");
-        assert!(err.to_string().contains("`VAR` is not set"), "{err}");
+        assert!(
+            matches!(err, Error::Credential(_)),
+            "an unresolved spec is a credential error"
+        );
+        assert!(
+            err.to_string().contains("`VAR` is not set"),
+            "the error names the unset variable"
+        );
         assert!(
             secret.value().await.is_err(),
             "a failed resolution is not cached as a value"
