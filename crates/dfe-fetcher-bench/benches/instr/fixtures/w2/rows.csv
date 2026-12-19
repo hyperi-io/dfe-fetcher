@@ -1,0 +1,9 @@
+host,user,action,status,note
+web-01,alice,login,ok,first row
+web-02,bob,logout,ok,"quoted, with a comma"
+db-01,svc-etl,query,denied,"says ""no"""
+web-03,carol,login,failed,wrong password
+db-02,dave,update,ok,batch of 3
+web-01,erin,download,ok,file report.csv
+app-01,frank,login,ok,mfa passed
+app-02,grace,delete,denied,not the owner

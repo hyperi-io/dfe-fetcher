@@ -1,0 +1,8 @@
+{"host":"web-01","user":"alice","action":"login","status":"ok","note":"first row"}
+{"host":"web-02","user":"bob","action":"logout","status":"ok","note":"quoted, with a comma"}
+{"host":"db-01","user":"svc-etl","action":"query","status":"denied","note":"says \"no\""}
+{"host":"web-03","user":"carol","action":"login","status":"failed","note":"wrong password"}
+{"host":"db-02","user":"dave","action":"update","status":"ok","note":"batch of 3"}
+{"host":"web-01","user":"erin","action":"download","status":"ok","note":"file report.csv"}
+{"host":"app-01","user":"frank","action":"login","status":"ok","note":"mfa passed"}
+{"host":"app-02","user":"grace","action":"delete","status":"denied","note":"not the owner"}

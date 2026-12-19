@@ -14,7 +14,18 @@ members = [
     "crates/db",
     "crates/file",
     "crates/fetcher",
+    "crates/dfe-fetcher-bench",
     # Vector's file tailer, copied in: third-party/README.md.
+    "third-party/vector-file-source",
+    "third-party/vector-file-source-common",
+]
+# Every member but the bench crate, which never ships.
+default-members = [
+    "crates/core",
+    "crates/rest",
+    "crates/db",
+    "crates/file",
+    "crates/fetcher",
     "third-party/vector-file-source",
     "third-party/vector-file-source-common",
 ]
