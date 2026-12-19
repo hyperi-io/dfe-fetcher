@@ -1966,6 +1966,7 @@ dependencies = [
 name = "dfe-fetcher-core"
 version = "1.3.0"
 dependencies = [
+ "async-compression",
  "bytes",
  "chrono",
  "flate2",
