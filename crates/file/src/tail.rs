@@ -1338,6 +1338,32 @@ mod tailer_tests {
         tail.stop().await;
     }
 
+    /// A glob that reaches a file through a directory whose name is not UTF-8
+    /// is read like any other. The release profile aborts on a panic, so the
+    /// vendored tailer must not convert such a path with `expect` or `unwrap`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_path_that_is_not_utf8_is_tailed_and_does_not_end_the_process() {
+        use std::os::unix::ffi::OsStrExt;
+
+        for with_exclude in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let logs = dir.path().join("logs");
+            let odd = logs.join(std::ffi::OsStr::from_bytes(b"host-\xff"));
+            std::fs::create_dir_all(&odd).unwrap();
+            append(&odd.join("app.log"), &["{\"n\":1}"]);
+            let mut s = spec(&dir);
+            s.include = vec![format!("{}/**/app.log", logs.display())];
+            if with_exclude {
+                s.exclude = vec![format!("{}/**/*.tmp", logs.display())];
+            }
+            let tail = FileTail::new("logs", s, no_lease()).unwrap();
+            let (rows, _) = tick_until(&tail, None, 1).await;
+            assert_eq!(texts(&rows), ["{\"n\":1}"], "exclude={with_exclude}");
+            tail.stop().await;
+        }
+    }
+
     /// Truncate a file in place, keeping its inode, and write `lines`.
     fn truncate_and_write(path: &std::path::Path, lines: &[&str]) {
         let mut f = std::fs::OpenOptions::new()
