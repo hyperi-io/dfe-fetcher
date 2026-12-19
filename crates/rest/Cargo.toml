@@ -25,7 +25,6 @@ workspace = true
 [dependencies]
 dfe-fetcher-core = { workspace = true }
 
-async-compression = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
@@ -38,7 +37,6 @@ metrics = { workspace = true }
 opentelemetry-proto = { workspace = true }
 percent-encoding = { workspace = true }
 prost = { workspace = true }
-quick-xml = { workspace = true }
 reqsign = { workspace = true }
 # sha1 for Duo's legacy scheme, sha2 for every current one.
 sha1 = { workspace = true }
@@ -46,7 +44,7 @@ sha2 = { workspace = true }
 reqwest = { workspace = true, features = ["charset", "http2", "system-proxy", "json", "form", "rustls", "gzip", "brotli", "stream"] }
 # config-schema carries the secret marker into the app's config schema.
 # grippo-expr: the variables a template reads.
-scalo = { workspace = true, features = ["expression", "grippo-expr", "secrets", "secrets-vault", "http", "auth", "config-schema", "tls"] }
+scalo = { workspace = true, features = ["expression", "grippo-expr", "grippo-json", "grippo-xml", "secrets", "secrets-vault", "http", "auth", "config-schema", "tls"] }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }

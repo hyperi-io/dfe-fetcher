@@ -1190,6 +1190,7 @@ dependencies = [
 name = "dfe-fetcher-core"
 version = "1.3.0"
 dependencies = [
+ "async-compression",
  "bytes",
  "chrono",
  "futures-core",
@@ -1230,7 +1231,6 @@ dependencies = [
 name = "dfe-fetcher-file"
 version = "1.3.0"
 dependencies = [
- "async-compression",
  "bytes",
  "chrono",
  "dfe-fetcher-core",
@@ -1262,7 +1262,6 @@ dependencies = [
 name = "dfe-fetcher-rest"
 version = "1.3.0"
 dependencies = [
- "async-compression",
  "base64 0.23.1",
  "bytes",
  "chrono",
@@ -1276,7 +1275,6 @@ dependencies = [
  "opentelemetry-proto",
  "percent-encoding",
  "prost",
- "quick-xml",
  "reqsign",
  "reqwest",
  "scalo",

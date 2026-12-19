@@ -19,6 +19,7 @@
 //! that is not a JSON object lands unchanged.
 
 use bytes::Bytes;
+use scalo::grippo::json::{Edit, KeyIndex, Park, Spliced, Text};
 use serde_json::Value;
 
 use dfe_fetcher_core::error::{Error, Result};
@@ -38,10 +39,14 @@ pub(super) fn expand(row: &[u8], ctx: &TemplateCtx) -> Result<Vec<Bytes>> {
     if row.trim_ascii_start().first() != Some(&b'{') {
         return unchanged();
     }
-    let Ok(Value::Object(mut event)) = serde_json::from_slice::<Value>(row) else {
+    let mut index = KeyIndex::new();
+    let Ok(mut members) = index.read(row) else {
         return unchanged();
     };
-    let mut stamped = false;
+    if members.check().is_err() {
+        return unchanged();
+    }
+    let mut edits = Vec::with_capacity(STAMPS.len());
     for (key, var) in STAMPS {
         let value = ctx
             .get("vars")
@@ -49,18 +54,26 @@ pub(super) fn expand(row: &[u8], ctx: &TemplateCtx) -> Result<Vec<Bytes>> {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty());
         if let Some(value) = value
-            && !event.contains_key(key)
+            && members.count(key) == 0
         {
-            event.insert(key.to_owned(), Value::String(value.to_owned()));
-            stamped = true;
+            edits.push(Edit::set(key, Text::string(value), Park::Never));
         }
     }
-    if !stamped {
+    if edits.is_empty() {
         return unchanged();
     }
-    serde_json::to_vec(&event)
-        .map(|bytes| vec![Bytes::from(bytes)])
-        .map_err(|e| Error::Decode(format!("cloudwatch_logs: {e}")))
+    let mut out = Vec::with_capacity(row.len() + 128);
+    let written = matches!(
+        members
+            .splice(&edits, &mut out)
+            .map_err(|e| Error::Decode(format!("cloudwatch_logs: {e}")))?,
+        Spliced::Written(_)
+    );
+    if written {
+        Ok(vec![Bytes::from(out)])
+    } else {
+        unchanged()
+    }
 }
 
 #[cfg(test)]
@@ -124,6 +137,19 @@ mod tests {
         for (name, row, vars) in cases {
             assert_eq!(expanded(&row, vars), row.as_bytes(), "{name}");
         }
+    }
+
+    /// The members the stamp does not name keep their bytes: an integer past
+    /// `u64` and a number's trailing zero survive a `serde_json` round trip
+    /// only as other digits.
+    #[test]
+    fn a_stamped_row_keeps_every_other_member_byte_for_byte() {
+        let row = r#"{"eventId":"x","big":12345678901234567890123,"ratio":1.50}"#;
+        let out = expanded(row, json!({"region": "ap-southeast-2"}));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            r#"{"eventId":"x","big":12345678901234567890123,"ratio":1.50,"awsRegion":"ap-southeast-2"}"#
+        );
     }
 
     #[test]
