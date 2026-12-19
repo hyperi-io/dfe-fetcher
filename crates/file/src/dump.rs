@@ -290,9 +290,7 @@ async fn open(path: &Path) -> Result<Box<dyn AsyncRead + Send + Unpin>> {
         .await
         .map_err(|e| Error::Source(format!("file dump: cannot read {}: {e}", path.display())))?;
     if head.starts_with(GZIP_MAGIC) {
-        let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(reader);
-        decoder.multiple_members(true);
-        Ok(Box::new(decoder))
+        Ok(Box::new(dfe_fetcher_core::frame::gunzip_reader(reader)))
     } else {
         Ok(Box::new(reader))
     }

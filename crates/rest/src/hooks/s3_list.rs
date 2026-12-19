@@ -31,8 +31,8 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use quick_xml::Reader;
-use quick_xml::events::{BytesRef, Event};
+use scalo::grippo::xml::{Paths, RecordSpec, Slot, Slots, XmlConfig, XmlPath, to_records};
+use serde_json::Value;
 
 use dfe_fetcher_core::error::{Error, Result};
 
@@ -217,36 +217,68 @@ impl Lister {
     }
 }
 
-/// Every element of an S3 XML answer as `(name, text)` at its closing tag, in
-/// document order. `protocol` names the call in errors.
+/// What an S3 XML answer holds: its records as the JSON objects grippo reads
+/// them into, and the text of each single element asked for, `None` for one
+/// the page lacks.
+pub(super) struct Page {
+    /// The elements at the record path, in document order.
+    pub(super) records: Vec<Value>,
+    /// One entry for each of the `singles` asked for, in that order.
+    pub(super) singles: Vec<Option<String>>,
+}
+
+/// Read an S3 XML answer: the elements at the slash path `record`, and the text
+/// of each dotted path in `singles` from the root. `protocol` names the call in
+/// errors.
 ///
-/// An element's text arrives in one event per run between entity references,
-/// so it is accumulated untrimmed and handed over whole: a key carrying `&` or
-/// `<` would otherwise keep only its last fragment, or lose a space beside one.
-pub(super) fn each_element(
+/// Text is kept as it is spelled, so a key with a space at either end keeps it,
+/// and `&amp;` and the other entities read as the characters they stand for.
+///
+/// # Errors
+///
+/// Returns [`Error::Decode`] when the body is not the XML the protocol documents.
+pub(super) fn read_page(
     xml: &[u8],
     protocol: &str,
-    mut close: impl FnMut(&str, String) -> Result<()>,
-) -> Result<()> {
-    let text = std::str::from_utf8(xml)
-        .map_err(|e| Error::Decode(format!("{protocol} page is not UTF-8: {e}")))?;
-    let mut reader = Reader::from_str(text);
-    let mut value = String::new();
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(_)) => value.clear(),
-            Ok(Event::End(e)) => close(e.name().into_inner(), std::mem::take(&mut value))?,
-            Ok(Event::Text(t)) => value.push_str(&t),
-            Ok(Event::GeneralRef(r)) => value.push(entity_char(&r)?),
-            Ok(Event::Eof) => return Ok(()),
-            Ok(_) => {}
-            Err(e) => {
-                return Err(Error::Decode(format!(
-                    "{protocol} page is not the XML the protocol documents: {e}"
-                )));
-            }
-        }
-    }
+    record: &str,
+    singles: &[&str],
+) -> Result<Page> {
+    let decode = |e: &dyn std::fmt::Display| {
+        Error::Decode(format!(
+            "{protocol} page is not the XML the protocol documents: {e}"
+        ))
+    };
+    let mut config = XmlConfig::default();
+    config.record = RecordSpec::try_from(record.to_owned()).map_err(|e| decode(&e))?;
+    config.trim_text = false;
+    config.meta_key = None;
+    let records = to_records(xml, &config)
+        .map_err(|e| decode(&e))?
+        .iter()
+        .map(|record| serde_json::from_slice::<Value>(record).map_err(|e| decode(&e)))
+        .collect::<Result<Vec<_>>>()?;
+    let paths = Paths::new(
+        singles
+            .iter()
+            .map(|path| XmlPath::parse(path))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| decode(&e))?,
+    );
+    let mut slots = Slots::new();
+    let values = paths.read_with(xml, &mut slots);
+    let singles = (0..singles.len())
+        .map(|i| match values.get(i) {
+            Some(Slot::Found(raw)) => raw.to_str().map(std::borrow::Cow::into_owned),
+            _ => None,
+        })
+        .collect();
+    Ok(Page { records, singles })
+}
+
+/// The text of the child `name` of one record: its first value, when that is
+/// plain text.
+pub(super) fn child_text<'a>(record: &'a Value, name: &str) -> Option<&'a str> {
+    record.get(name)?.get(0)?.as_str()
 }
 
 /// The objects of a `ListObjectsV2` page and its `NextContinuationToken`:
@@ -257,53 +289,30 @@ pub(super) fn each_element(
 ///
 /// Returns [`Error::Decode`] when the body is not well-formed XML.
 pub fn parse_list_objects_v2(xml: &[u8]) -> Result<(Vec<Listed>, Option<String>)> {
-    let mut objects = Vec::new();
-    let mut token = None;
-    let (mut key, mut modified, mut size) = (None, None, 0);
-    each_element(xml, "ListObjectsV2", |name, value| {
-        match name {
-            "Key" => key = Some(value),
-            "LastModified" => modified = value.trim().parse::<DateTime<Utc>>().ok(),
-            "Size" => size = value.trim().parse().unwrap_or(0),
-            "NextContinuationToken" => token = Some(value),
-            "Contents" => {
-                if let (Some(key), Some(last_modified)) = (key.take(), modified.take()) {
-                    objects.push(Listed {
-                        key,
-                        last_modified,
-                        size,
-                    });
-                }
-                size = 0;
-            }
-            _ => {}
-        }
-        Ok(())
-    })?;
+    let page = read_page(
+        xml,
+        "ListObjectsV2",
+        "/ListBucketResult/Contents",
+        &["ListBucketResult.NextContinuationToken"],
+    )?;
+    let objects = page
+        .records
+        .iter()
+        .filter_map(|record| {
+            Some(Listed {
+                key: child_text(record, "Key")?.to_owned(),
+                last_modified: child_text(record, "LastModified")?
+                    .trim()
+                    .parse::<DateTime<Utc>>()
+                    .ok()?,
+                size: child_text(record, "Size")
+                    .and_then(|size| size.trim().parse().ok())
+                    .unwrap_or(0),
+            })
+        })
+        .collect();
+    let token = page.singles.into_iter().next().flatten();
     Ok((objects, token))
-}
-
-/// The character a `&name;` or `&#nn;` reference stands for.
-///
-/// A listing carries no DTD, so the five predefined names and numeric
-/// references are everything that can appear.
-fn entity_char(reference: &BytesRef<'_>) -> Result<char> {
-    if let Some(c) = reference
-        .resolve_char_ref()
-        .map_err(|e| Error::Decode(format!("ListObjectsV2 character reference: {e}")))?
-    {
-        return Ok(c);
-    }
-    match &**reference {
-        "amp" => Ok('&'),
-        "lt" => Ok('<'),
-        "gt" => Ok('>'),
-        "quot" => Ok('"'),
-        "apos" => Ok('\''),
-        other => Err(Error::Decode(format!(
-            "ListObjectsV2 names the undefined entity `&{other};`"
-        ))),
-    }
 }
 
 #[cfg(test)]
@@ -508,7 +517,8 @@ mod tests {
     }
 
     /// A key carrying XML entities is unescaped to what the bucket really
-    /// calls the object, and percent-encoded from THAT for the GET path.
+    /// calls the object, and percent-encoded from THAT for the GET path. A
+    /// space at either end of a key is part of its name.
     #[test]
     fn a_key_with_xml_entities_is_unescaped_to_the_objects_real_name() {
         const ESCAPED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -519,9 +529,15 @@ mod tests {
         <LastModified>2026-05-21T10:00:00.000Z</LastModified>
         <Size>1</Size>
     </Contents>
+    <Contents>
+        <Key> logs/padded </Key>
+        <LastModified>2026-05-21T10:00:01.000Z</LastModified>
+        <Size>2</Size>
+    </Contents>
 </ListBucketResult>"#;
         let (objects, _) = parse_list_objects_v2(ESCAPED.as_bytes()).unwrap();
         assert_eq!(objects[0].key, "logs/a&b <1>.json");
+        assert_eq!(objects[1].key, " logs/padded ", "the spaces are kept");
         let item: Value = serde_json::from_slice(&objects[0].item()).unwrap();
         assert_eq!(item["key"], "logs/a&b <1>.json");
         assert_eq!(
@@ -627,7 +643,10 @@ mod tests {
             Some(("logs/b.json".to_owned(), "u-2".to_owned()))
         );
         assert!(
-            parse_list_multipart_uploads(b"<R><Upload><Key>k</Key></Upload></R>").is_err(),
+            parse_list_multipart_uploads(
+                b"<ListMultipartUploadsResult><Upload><Key>k</Key></Upload></ListMultipartUploadsResult>"
+            )
+            .is_err(),
             "an upload with no start cannot be held behind"
         );
 

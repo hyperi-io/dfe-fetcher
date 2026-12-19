@@ -266,13 +266,10 @@ pub async fn collect_page(mut body: ByteStream<'_>, max: usize) -> Result<Bytes>
 
 /// Inflate a gzip member sequence in front of another decoder.
 fn gunzip(body: ByteStream<'_>) -> ByteStream<'_> {
-    use async_compression::tokio::bufread::GzipDecoder;
     use tokio_util::io::{ReaderStream, StreamReader};
 
     let reader = StreamReader::new(body.map_err(std::io::Error::other));
-    let mut decoder = GzipDecoder::new(reader);
-    decoder.multiple_members(true);
-    ReaderStream::new(decoder)
+    ReaderStream::new(dfe_fetcher_core::frame::gunzip_reader(reader))
         .map_err(|e| Error::Decode(format!("gzip: {e}")))
         .boxed()
 }

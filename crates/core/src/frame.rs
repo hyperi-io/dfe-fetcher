@@ -31,8 +31,8 @@ use futures_core::stream::BoxStream;
 
 use scalo::grippo::format::csv::{ColumnNames, CsvConfig, CsvReader, Quoting};
 use scalo::grippo::framing::{Frame, ScanStep, Scanner, StreamConfig, StreamSplit};
+use scalo::grippo::number::NumberReading;
 use scalo::grippo::parse::{Fields, ParseError};
-use scalo::grippo::path::first_key;
 
 use crate::autoparse::{Autoparser, Autoparsers, Lines};
 use crate::batch::Lease;
@@ -270,6 +270,17 @@ impl Split {
     }
 }
 
+/// `reader` inflated as a gzip stream of one member or several, such as the
+/// concatenated members a log rotation or an export writes.
+#[must_use]
+pub fn gunzip_reader<R: tokio::io::AsyncBufRead>(
+    reader: R,
+) -> async_compression::tokio::bufread::GzipDecoder<R> {
+    let mut decoder = async_compression::tokio::bufread::GzipDecoder::new(reader);
+    decoder.multiple_members(true);
+    decoder
+}
+
 /// The non-blank lines of a complete buffer, as slices of it, each parsed by
 /// `autoparse`'s parser for its kind of line.
 #[must_use]
@@ -440,9 +451,9 @@ pub fn split_array(page: &Bytes, start: usize, end: usize) -> Result<Vec<Bytes>>
 /// held by the reader, and the open record is bounded by
 /// [`CsvFramer::bounded`], so a quote that never closes fails at the bound.
 ///
-/// SHORTCUT: each record becomes a `serde_json::Map` before it is written,
-/// one allocation per field. Lift (write the object bytes straight from the
-/// field slices) when a CSV unit sustains more than ~20k rows/s.
+/// A record is written as grippo writes its fields: a header that repeats is a
+/// list, a header holding `.` stays one key, and bytes that are not UTF-8 read
+/// as the replacement character.
 pub struct CsvFramer {
     reader: CsvReader,
     header: bool,
@@ -492,19 +503,22 @@ impl CsvFramer {
 
     /// Each record in `frames` as a JSON object row.
     fn rows(&self, frames: &[Frame<'_>], out: &mut Vec<Bytes>) -> Result<()> {
+        let records: Vec<_> = frames
+            .iter()
+            .map(|frame| String::from_utf8_lossy(&frame.bytes))
+            .collect();
         let mut fields = Fields::new();
-        for frame in frames {
+        let mut json = String::new();
+        for record in &records {
             fields.clear();
             self.reader
-                .parse(&frame.bytes, &mut fields)
+                .parse(record.as_bytes(), &mut fields)
                 .map_err(|e| self.refused(e))?;
-            let mut map = serde_json::Map::with_capacity(fields.len());
-            for (name, value) in fields.iter() {
-                let (key, _) = first_key(name);
-                let value = String::from_utf8_lossy(&value.bytes).into_owned();
-                map.insert(key.into_owned(), serde_json::Value::String(value));
-            }
-            out.push(Bytes::from(serde_json::Value::Object(map).to_string()));
+            json.clear();
+            fields
+                .write_json(NumberReading::Exact, &mut json)
+                .map_err(|e| Error::Decode(format!("csv: {e}")))?;
+            out.push(Bytes::copy_from_slice(json.as_bytes()));
         }
         Ok(())
     }
@@ -620,6 +634,31 @@ mod tests {
     use futures::StreamExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI64, Ordering};
+
+    /// A rotation or an export writes one gzip member after another, and the
+    /// reader inflates all of them.
+    #[tokio::test]
+    async fn gunzip_reader_inflates_every_member() {
+        use std::io::Write as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let member = |text: &str| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(text.as_bytes()).unwrap();
+            encoder.finish().unwrap()
+        };
+        let mut both = member("one\n");
+        both.extend(member("two\n"));
+
+        let mut inflated = String::new();
+        gunzip_reader(&both[..])
+            .read_to_string(&mut inflated)
+            .await
+            .unwrap();
+
+        assert_eq!(inflated, "one\ntwo\n");
+    }
 
     fn blocks(parts: &[&[u8]]) -> futures::stream::BoxStream<'static, Result<LeasedBlock>> {
         let owned: Vec<Result<LeasedBlock>> = parts
@@ -957,6 +996,22 @@ mod tests {
             got,
             [r#"{"user.name":"ada","x[0]":"1"}"#],
             "a byte order mark split across blocks is dropped, and header names are keys as written"
+        );
+
+        let got = rows(CsvFramer::new(true), &[b"a,a,b\n1,2,3\n"])
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            [r#"{"a":["1","2"],"b":"3"}"#],
+            "a repeated header is a list"
+        );
+
+        let got = rows(CsvFramer::new(true), &[b"h\n\xff\n"]).await.unwrap();
+        assert_eq!(
+            got,
+            ["{\"h\":\"\u{fffd}\"}"],
+            "bytes that are not UTF-8 read lossily"
         );
     }
 

@@ -85,6 +85,31 @@ fn bench_enrich_record(c: &mut Criterion) {
 }
 
 // =============================================================================
+// Benchmark: CSV framing
+// =============================================================================
+
+fn bench_csv_rows(c: &mut Criterion) {
+    let mut page = String::from("id,host,user,action,status,bytes,src.ip,note\n");
+    for i in 0..1_000 {
+        page.push_str(&format!(
+            "{i},web-{},user{},login,200,{},10.0.0.{},\"quoted, note\"\n",
+            i % 16,
+            i % 50,
+            i * 7,
+            i % 250
+        ));
+    }
+    let page = Bytes::from(page);
+
+    let mut group = c.benchmark_group("csv_rows");
+    group.throughput(Throughput::Elements(1_000));
+    group.bench_function("page_1000_rows", |b| {
+        b.iter(|| dfe_fetcher_core::frame::csv_rows(black_box(&page), true).unwrap());
+    });
+    group.finish();
+}
+
+// =============================================================================
 // Benchmark: CEL filter evaluation
 // =============================================================================
 
@@ -167,6 +192,7 @@ fn bench_file_cursor_set_get(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_enrich_record,
+    bench_csv_rows,
     bench_cel_filter_evaluation,
     bench_file_cursor_set_get
 );

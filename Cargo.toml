@@ -78,7 +78,6 @@ http = "1.6.0"
 # scalo's opentelemetry minor: a newer one puts a second otel stack in the graph.
 opentelemetry-proto = { version = "0.33.1", features = ["gen-tonic-messages", "metrics"] }
 prost = "0.14.6"
-quick-xml = "0.42.0"
 glob = "0.3.4"
 parking_lot = "0.13.0"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }

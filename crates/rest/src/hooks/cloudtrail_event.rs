@@ -21,6 +21,7 @@
 //! record lands unchanged with the reason under `_dfe_fetcher_parse_error`.
 
 use bytes::Bytes;
+use scalo::grippo::json::{Edit, KeyIndex, Park, Spliced, Text};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -70,17 +71,25 @@ fn event_of(field: Option<Value>) -> std::result::Result<Bytes, String> {
 
 /// The lookup record as it came, with the reason beside it.
 fn keep(row: &[u8], reason: &str) -> Result<Bytes> {
-    let mut record: Value =
-        serde_json::from_slice(row).map_err(|e| Error::Decode(format!("cloudtrail_event: {e}")))?;
-    if let Some(object) = record.as_object_mut() {
-        object.insert(
-            "_dfe_fetcher_parse_error".into(),
-            Value::String(format!("cloudtrail_event: {reason}")),
-        );
-    }
-    serde_json::to_vec(&record)
-        .map(Bytes::from)
-        .map_err(|e| Error::Decode(format!("cloudtrail_event: {e}")))
+    let failed = |e: &dyn std::fmt::Display| Error::Decode(format!("cloudtrail_event: {e}"));
+    let message = format!("cloudtrail_event: {reason}");
+    let mut index = KeyIndex::new();
+    let mut members = index.read(row).map_err(|e| failed(&e))?;
+    let edits = [Edit::set(
+        "_dfe_fetcher_parse_error",
+        Text::string(&message),
+        Park::Never,
+    )];
+    let mut out = Vec::with_capacity(row.len() + message.len() + 40);
+    let written = matches!(
+        members.splice(&edits, &mut out).map_err(|e| failed(&e))?,
+        Spliced::Written(_)
+    );
+    Ok(if written {
+        Bytes::from(out)
+    } else {
+        Bytes::copy_from_slice(row)
+    })
 }
 
 #[cfg(test)]
@@ -132,6 +141,17 @@ mod tests {
     fn the_event_is_the_row() {
         let landed = run(&lookup_record(&event()));
         assert_eq!(landed, event(), "the bare event, none of the lookup fields");
+    }
+
+    /// The kept lookup record keeps every member's bytes beside the reason.
+    #[test]
+    fn a_kept_record_keeps_every_member_byte_for_byte() {
+        let row = r#"{"EventId":"e","Big":12345678901234567890123,"CloudTrailEvent":7}"#;
+        let rows = expand(row.as_bytes()).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&rows[0]).unwrap(),
+            r#"{"EventId":"e","Big":12345678901234567890123,"CloudTrailEvent":7,"_dfe_fetcher_parse_error":"cloudtrail_event: `CloudTrailEvent` is neither a string nor an object"}"#
+        );
     }
 
     #[test]

@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 
 use dfe_fetcher_core::error::{Error, Result};
 
-use super::s3_list::{ListingPages, each_element};
+use super::s3_list::{ListingPages, child_text, read_page};
 
 /// The query parameter that makes a bucket GET `ListMultipartUploads`.
 pub const UPLOADS_PARAM: &str = "uploads";
@@ -136,35 +136,32 @@ pub async fn horizon<P: ListingPages>(
 /// upload's `Initiated` is not a timestamp: an upload whose start is unknown
 /// cannot be held behind.
 pub fn parse_list_multipart_uploads(xml: &[u8]) -> Result<UploadsPage> {
+    let page = read_page(
+        xml,
+        "ListMultipartUploads",
+        "/ListMultipartUploadsResult/Upload",
+        &[
+            "ListMultipartUploadsResult.IsTruncated",
+            "ListMultipartUploadsResult.NextKeyMarker",
+            "ListMultipartUploadsResult.NextUploadIdMarker",
+        ],
+    )?;
     let mut oldest: Option<(DateTime<Utc>, String)> = None;
-    let (mut truncated, mut key_marker, mut upload_marker) = (false, None, None);
-    let (mut key, mut initiated) = (None, None);
-    each_element(xml, "ListMultipartUploads", |name, value| {
-        match name {
-            "Key" => key = Some(value),
-            "Initiated" => {
-                let at = value.trim().parse::<DateTime<Utc>>().map_err(|e| {
-                    Error::Decode(format!("ListMultipartUploads Initiated `{value}`: {e}"))
-                })?;
-                initiated = Some(at);
-            }
-            "IsTruncated" => truncated = value.trim() == "true",
-            "NextKeyMarker" => key_marker = Some(value),
-            "NextUploadIdMarker" => upload_marker = Some(value),
-            "Upload" => {
-                let at = initiated.take().ok_or_else(|| {
-                    Error::Decode("ListMultipartUploads names an upload with no Initiated".into())
-                })?;
-                let upload = (at, key.take().unwrap_or_default());
-                if oldest.as_ref().is_none_or(|o| upload < *o) {
-                    oldest = Some(upload);
-                }
-            }
-            _ => {}
+    for record in &page.records {
+        let initiated = child_text(record, "Initiated").ok_or_else(|| {
+            Error::Decode("ListMultipartUploads names an upload with no Initiated".into())
+        })?;
+        let at = initiated.trim().parse::<DateTime<Utc>>().map_err(|e| {
+            Error::Decode(format!("ListMultipartUploads Initiated `{initiated}`: {e}"))
+        })?;
+        let upload = (at, child_text(record, "Key").unwrap_or_default().to_owned());
+        if oldest.as_ref().is_none_or(|o| upload < *o) {
+            oldest = Some(upload);
         }
-        Ok(())
-    })?;
-    let next = truncated.then(|| {
+    }
+    let [truncated, key_marker, upload_marker] = <[Option<String>; 3]>::try_from(page.singles)
+        .unwrap_or_else(|_| unreachable!("invariant: one entry for each of the three paths asked"));
+    let next = (truncated.as_deref().map(str::trim) == Some("true")).then(|| {
         (
             key_marker.unwrap_or_default(),
             upload_marker.unwrap_or_default(),

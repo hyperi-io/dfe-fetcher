@@ -18,6 +18,7 @@
 //! unit before its checkpoint moves, and a missing time is not worth that.
 
 use bytes::Bytes;
+use scalo::grippo::json::{Edit, KeyIndex, Park, Spliced, Text};
 use serde_json::Value;
 
 use dfe_fetcher_core::error::{Error, Result};
@@ -39,20 +40,42 @@ pub(super) fn expand(row: &[u8], ctx: &TemplateCtx) -> Result<Vec<Bytes>> {
     if row.trim_ascii_start().first() != Some(&b'{') {
         return Ok(vec![Bytes::copy_from_slice(row)]);
     }
-    let Ok(Value::Object(mut record)) = serde_json::from_slice::<Value>(row) else {
+    let mut index = KeyIndex::new();
+    let Ok(mut members) = index.read(row) else {
         return Ok(vec![Bytes::copy_from_slice(row)]);
     };
-    let time = match record.get(field) {
-        Some(Value::String(time)) if !time.is_empty() => time.clone(),
-        _ => return Ok(vec![Bytes::copy_from_slice(row)]),
-    };
-    if record.contains_key(HEADER_TIMESTAMP) {
+    if members.check().is_err() {
         return Ok(vec![Bytes::copy_from_slice(row)]);
     }
-    record.insert(HEADER_TIMESTAMP.to_owned(), Value::String(time));
-    serde_json::to_vec(&record)
-        .map(|stamped| vec![Bytes::from(stamped)])
-        .map_err(|e| Error::Decode(format!("event_time: {e}")))
+    // The last member of a repeated name is the one `serde_json` keeps.
+    let Some(time) = members
+        .last(field)
+        .and_then(|member| member.value())
+        .and_then(scalo::grippo::json::Raw::to_str)
+        .filter(|time| !time.is_empty())
+    else {
+        return Ok(vec![Bytes::copy_from_slice(row)]);
+    };
+    if members.count(HEADER_TIMESTAMP) > 0 {
+        return Ok(vec![Bytes::copy_from_slice(row)]);
+    }
+    let mut out = Vec::with_capacity(row.len() + HEADER_TIMESTAMP.len() + time.len() + 8);
+    let edits = [Edit::set(
+        HEADER_TIMESTAMP,
+        Text::string(&time),
+        Park::Never,
+    )];
+    let written = matches!(
+        members
+            .splice(&edits, &mut out)
+            .map_err(|e| Error::Decode(format!("event_time: {e}")))?,
+        Spliced::Written(_)
+    );
+    if written {
+        Ok(vec![Bytes::from(out)])
+    } else {
+        Ok(vec![Bytes::copy_from_slice(row)])
+    }
 }
 
 #[cfg(test)]
@@ -93,6 +116,18 @@ mod tests {
         for (key, value) in record.as_object().expect("an object") {
             assert_eq!(&out[key], value, "{key} must survive the stamp");
         }
+    }
+
+    /// The members the stamp does not name keep their bytes: an integer past
+    /// `u64` survives a `serde_json` round trip only as other digits.
+    #[test]
+    fn a_stamped_row_keeps_every_other_member_byte_for_byte() {
+        let row = r#"{"id":12345678901234567890123,"at":"2026-01-01T00:00:00Z","ratio":1.50}"#;
+        let out = expand(row.as_bytes(), &ctx(Some("at"))).expect("expands");
+        assert_eq!(
+            std::str::from_utf8(&out[0]).unwrap(),
+            r#"{"id":12345678901234567890123,"at":"2026-01-01T00:00:00Z","ratio":1.50,"timestamp":"2026-01-01T00:00:00Z"}"#
+        );
     }
 
     #[test]
