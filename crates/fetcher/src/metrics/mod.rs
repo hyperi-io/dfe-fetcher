@@ -274,6 +274,10 @@ impl Metrics {
         );
         metrics::describe_counter!("dfe_fetcher_cursor_writes_total", "Cursor state writes");
         metrics::describe_counter!(
+            "dfe_fetcher_reserved_key_rewrites_total",
+            "Records rebuilt because they carried a key the fetcher writes"
+        );
+        metrics::describe_counter!(
             "dfe_fetcher_cursor_write_failures_total",
             "Cursor state write failures"
         );

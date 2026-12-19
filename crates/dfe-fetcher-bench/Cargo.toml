@@ -1,0 +1,41 @@
+# Project:   dfe-fetcher
+# File:      crates/dfe-fetcher-bench/Cargo.toml
+# Purpose:   The fetcher's instruction-count benches under Gungraun, never published
+# Language:  TOML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+[package]
+name = "dfe-fetcher-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# The bench and its digest test are all there is, so everything they read is a dev-dependency.
+[dev-dependencies]
+dfe-fetcher = { path = "../fetcher" }
+dfe-fetcher-core = { workspace = true }
+dfe-fetcher-rest = { workspace = true }
+bytes = { workspace = true }
+tokio-util = { workspace = true }
+serde_json = { workspace = true }
+temp-env = "0.3.6"
+
+# Instruction counts for benches/instr only. Its perf mode runs on Linux alone.
+# A git rev with no version, so cargo publish drops it. It re-exports gungraun.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+bench-harness = { git = "https://github.com/hyperi-io/bench-harness-rs", rev = "8dcd5f63d67975a5aae079e63bf6a4d4c174199c" }
+# The allocator the release build links, which the fetcher's `jemalloc` feature selects.
+tikv-jemallocator = "0.8.0"
+
+[[bench]]
+name = "instr"
+path = "benches/instr/main.rs"
+harness = false

@@ -137,6 +137,7 @@ impl<'a> Stamp<'a> {
 /// other member keeps its bytes. Returns `None` when the payload is not a JSON
 /// object `serde_json` would read.
 fn rewrite_reserved_keys(raw: &[u8], now_ms: u64, stamp: &Stamp<'_>) -> Option<Bytes> {
+    metrics::counter!("dfe_fetcher_reserved_key_rewrites_total").increment(1);
     let mut index = KeyIndex::new();
     let mut members = index.read(raw).ok()?;
     members.check().ok()?;
