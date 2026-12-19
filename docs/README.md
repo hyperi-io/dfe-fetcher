@@ -9,6 +9,7 @@ How dfe-fetcher is built, and how to set up each cloud source it pulls from.
 - [Extractors](extractors.md) -- the container and Vector extractors, and when to use each over a profile
 - [Reference](reference/README.md)
 - [Testing](testing.md) -- test levels and the shared test services
+- [Performance counts](performance.md) -- the instruction-count bench and its workloads
 - [config-schema.yaml](config-schema.yaml) -- the configuration as a JSON Schema (YAML)
 - [config-schema.json](config-schema.json) -- the configuration as a JSON Schema (JSON)
 - [capability-catalog.yaml](capability-catalog.yaml) -- what the app can do, as a catalogue (YAML)

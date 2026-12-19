@@ -62,6 +62,17 @@ build:
     # Three coverage jobs on the database feature set swap a 15.6 GiB runner, so plan two.
     memory_per_job_gib: 6
 
+# What `hyperi-ci bench table` builds and runs: the instr target's W workloads under
+# Gungraun. docs/performance.md has the run steps.
+bench:
+  version: 1
+  profile: bench
+  fixtures: crates/dfe-fetcher-bench/benches/instr/fixtures
+  sources:
+    - kind: gungraun
+      package: dfe-fetcher-bench
+      target: instr
+
 release:
   enabled: true
   candidates: true
