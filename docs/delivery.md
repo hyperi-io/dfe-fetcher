@@ -137,7 +137,7 @@ A flush that settles adds each sent record's fetched length to `usage_ingested_b
 
 ## Interfaces
 
-`output.type` picks `kafka`, `grpc` or `both`. `output.destinations` names other places a record can go, and `output.routes` sends matching records there. A route to one destination stamps that name as `_source`, so the record lands in that source's table. A fan-out keeps the fetching source's `_source`.
+`output.type` picks `kafka`, `grpc` or `both`, and any other value stops startup. `output.destinations` names other places a record can go, and `output.routes` sends matching records there. A route to one destination stamps that name as `_source`, so the record lands in that source's table. A fan-out keeps the fetching source's `_source`.
 
 Every record leaves with five reserved fields:
 

@@ -318,7 +318,8 @@ where
 
                     lines.push(Line {
                         text: line.bytes,
-                        filename: watcher.path.to_str().expect("not a valid path").to_owned(),
+                        // dfe-fetcher: a path that is not UTF-8 is read under its lossy name, because a panic aborts the process in the release profile.
+                        filename: watcher.path.to_string_lossy().into_owned(),
                         file_id,
                         start_offset: line.offset,
                         end_offset: watcher.get_file_position(),

@@ -207,24 +207,24 @@ fn test_output_legacy_kafka_config_no_sasl() {
 /// Verify OutputConfig helper methods.
 #[test]
 fn test_output_config_mode_helpers() {
-    use dfe_fetcher::config::OutputConfig;
+    use dfe_fetcher::config::{OutputConfig, OutputType};
 
     let kafka = OutputConfig {
-        output_type: "kafka".into(),
+        output_type: OutputType::Kafka,
         ..Default::default()
     };
     assert!(kafka.includes_kafka());
     assert!(!kafka.includes_grpc());
 
     let grpc = OutputConfig {
-        output_type: "grpc".into(),
+        output_type: OutputType::Grpc,
         ..Default::default()
     };
     assert!(!grpc.includes_kafka());
     assert!(grpc.includes_grpc());
 
     let both = OutputConfig {
-        output_type: "both".into(),
+        output_type: OutputType::Both,
         ..Default::default()
     };
     assert!(both.includes_kafka());

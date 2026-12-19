@@ -7516,8 +7516,8 @@ $defs:
     type: object
     properties:
       type:
-        description: "Transport type: \"kafka\", \"grpc\", or \"both\"."
-        type: string
+        description: "Transport type: `kafka`, `grpc` or `both`."
+        $ref: "#/$defs/OutputType"
         default: kafka
       kafka:
         description: Kafka transport configuration (scalo KafkaConfig).
@@ -7557,6 +7557,20 @@ $defs:
         items:
           $ref: "#/$defs/OutputRoute"
         default: []
+  OutputType:
+    description: |-
+      The default transports a record is delivered over. Any other value stops
+      startup.
+    oneOf:
+    - description: The bus, a topic per source.
+      type: string
+      const: kafka
+    - description: Direct gRPC to a DFE service's Push listener.
+      type: string
+      const: grpc
+    - description: Both the bus and direct gRPC.
+      type: string
+      const: both
   KafkaConfig2:
     description: |-
       Kafka transport configuration.

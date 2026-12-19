@@ -28,7 +28,7 @@ use chrono::Utc;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use dfe_fetcher::config::{Config, OutputConfig, SharedConfig};
+use dfe_fetcher::config::{Config, OutputConfig, OutputType, SharedConfig};
 use dfe_fetcher::driver::{Driver, DriverParts, Shape};
 use dfe_fetcher::emit::Emitter;
 use dfe_fetcher::metrics::Metrics;
@@ -104,7 +104,7 @@ async fn a_rest_dump_reaches_kafka_and_a_consumer_rebuilds_it_by_snapshot_id() {
 
     let mut config = Config::default();
     config.output = OutputConfig {
-        output_type: "kafka".to_string(),
+        output_type: OutputType::Kafka,
         kafka: Some(kf.to_scalo_config()),
         grpc: None,
         topic_suffix: Some(suffix.clone()),

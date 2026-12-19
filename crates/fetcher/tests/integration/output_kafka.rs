@@ -31,7 +31,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use serde_json::{Value, json};
 
-use dfe_fetcher::config::{Config, OutputConfig, SharedConfig};
+use dfe_fetcher::config::{Config, OutputConfig, OutputType, SharedConfig};
 use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::pipeline::PipelineState;
 
@@ -52,7 +52,7 @@ async fn test_output_kafka_single_message_roundtrip() {
     kf.create_topic(&topic).await;
 
     let output_config = OutputConfig {
-        output_type: "kafka".to_string(),
+        output_type: OutputType::Kafka,
         kafka: Some(kf.to_scalo_config()),
         grpc: None,
         topic_suffix: None,
@@ -104,7 +104,7 @@ async fn test_output_kafka_pipeline_enrichment_roundtrip() {
 
     let mut config = Config::default();
     config.output = OutputConfig {
-        output_type: "kafka".to_string(),
+        output_type: OutputType::Kafka,
         kafka: Some(kf.to_scalo_config()),
         grpc: None,
         topic_suffix: Some(String::new()), // no suffix -- use topic as-is
@@ -201,7 +201,7 @@ async fn an_autoparsed_tail_lands_a_format_hit_in_kafka_as_its_fields() {
 
     let mut config = Config::default();
     config.output = OutputConfig {
-        output_type: "kafka".to_string(),
+        output_type: OutputType::Kafka,
         kafka: Some(kf.to_scalo_config()),
         grpc: None,
         topic_suffix: Some(String::new()),
@@ -302,7 +302,7 @@ async fn a_routed_record_lands_on_the_destinations_topic() {
 
     let mut config = Config::default();
     config.output = OutputConfig {
-        output_type: "kafka".to_string(),
+        output_type: OutputType::Kafka,
         kafka: Some(kf.to_scalo_config()),
         topic_suffix: Some(suffix.to_string()),
         ..Default::default()
@@ -385,7 +385,7 @@ async fn test_output_kafka_batch_roundtrip() {
     kf.create_topic(&topic).await;
 
     let output_config = OutputConfig {
-        output_type: "kafka".to_string(),
+        output_type: OutputType::Kafka,
         kafka: Some(kf.to_scalo_config()),
         grpc: None,
         topic_suffix: None,
@@ -447,7 +447,7 @@ async fn test_output_manager_close_when_already_closed() {
     kf.create_topic(&topic).await;
 
     let output_config = OutputConfig {
-        output_type: "kafka".to_string(),
+        output_type: OutputType::Kafka,
         kafka: Some(kf.to_scalo_config()),
         grpc: None,
         topic_suffix: None,

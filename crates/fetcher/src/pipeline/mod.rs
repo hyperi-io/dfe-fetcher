@@ -1046,6 +1046,7 @@ mod rewrite_equivalence;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::OutputType;
 
     #[test]
     fn test_enrich_record_injects_metadata() {
@@ -1641,7 +1642,7 @@ mod tests {
     async fn a_grpc_only_dead_letter_lands_in_the_file_dlq_and_no_kafka_client_is_built() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
-        config.output.output_type = "grpc".to_string();
+        config.output.output_type = OutputType::Grpc;
         config.dlq.enabled = true;
         config.dlq.file.path = dir.path().to_path_buf();
         assert_eq!(config.dlq.mode, scalo::dlq::DlqMode::Cascade, "the default");
@@ -1705,14 +1706,14 @@ mod tests {
     fn a_bus_output_keeps_its_kafka_dlq_backend() {
         let mut config = Config::default();
         config.kafka.brokers = vec!["broker:9092".into()];
-        for output_type in ["kafka", "both"] {
-            config.output.output_type = output_type.to_string();
+        for output_type in [OutputType::Kafka, OutputType::Both] {
+            config.output.output_type = output_type;
             let (dlq_config, kafka) = dlq_backends(&config);
-            assert!(dlq_config.kafka.enabled, "{output_type}");
+            assert!(dlq_config.kafka.enabled, "{output_type:?}");
             assert_eq!(
                 kafka.expect("the Kafka client config").brokers,
                 ["broker:9092"],
-                "{output_type}"
+                "{output_type:?}"
             );
         }
     }

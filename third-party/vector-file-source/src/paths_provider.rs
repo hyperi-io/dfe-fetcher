@@ -90,8 +90,9 @@ impl<E: FileSourceInternalEvents> PathsProvider for Glob<E> {
             })
             .filter(|candidate_path: &PathBuf| -> bool {
                 !self.exclude_patterns.iter().any(|exclude_pattern| {
-                    let candidate_path_str = candidate_path.to_str().unwrap();
-                    exclude_pattern.matches(candidate_path_str)
+                    // dfe-fetcher: a path that is not UTF-8 is matched under its lossy name, because a panic aborts the process in the release profile.
+                    let candidate_path_str = candidate_path.to_string_lossy();
+                    exclude_pattern.matches(&candidate_path_str)
                 })
             })
             .collect()

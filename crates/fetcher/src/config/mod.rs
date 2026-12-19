@@ -5115,13 +5115,41 @@ impl Default for MetricsConfig {
 // Output transport configuration
 // =============================================================================
 
+/// The default transports a record is delivered over. Any other value stops
+/// startup.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputType {
+    /// The bus, a topic per source.
+    #[default]
+    Kafka,
+    /// Direct gRPC to a DFE service's Push listener.
+    Grpc,
+    /// Both the bus and direct gRPC.
+    Both,
+}
+
+impl OutputType {
+    /// The name this type has in the config.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Kafka => "kafka",
+            Self::Grpc => "grpc",
+            Self::Both => "both",
+        }
+    }
+}
+
 /// Output transport mode.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct OutputConfig {
-    /// Transport type: "kafka", "grpc", or "both".
-    #[serde(rename = "type", default = "default_output_type")]
-    pub output_type: String,
+    /// Transport type: `kafka`, `grpc` or `both`.
+    #[serde(rename = "type")]
+    pub output_type: OutputType,
 
     /// Kafka transport configuration (scalo KafkaConfig).
     #[serde(default)]
@@ -5225,14 +5253,10 @@ impl From<&str> for DestinationRef {
     }
 }
 
-fn default_output_type() -> String {
-    "kafka".to_string()
-}
-
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
-            output_type: default_output_type(),
+            output_type: OutputType::default(),
             kafka: None,
             grpc: None,
             topic_suffix: None,
@@ -5245,12 +5269,12 @@ impl Default for OutputConfig {
 impl OutputConfig {
     /// Check if output includes Kafka transport.
     pub fn includes_kafka(&self) -> bool {
-        self.output_type == "kafka" || self.output_type == "both"
+        matches!(self.output_type, OutputType::Kafka | OutputType::Both)
     }
 
     /// Check if output includes gRPC transport.
     pub fn includes_grpc(&self) -> bool {
-        self.output_type == "grpc" || self.output_type == "both"
+        matches!(self.output_type, OutputType::Grpc | OutputType::Both)
     }
 
     /// Whether anything the output can reach is on the bus -- the default
@@ -6099,7 +6123,7 @@ mod tests {
         let mut cfg = valid_config();
         // The transport checks only fire on a config with work to send.
         cfg.sources.aws.enabled = true;
-        cfg.output.output_type = "grpc".to_string();
+        cfg.output.output_type = OutputType::Grpc;
         cfg.output.grpc = None;
         let err = cfg.validate().unwrap_err().to_string();
         assert!(
@@ -6112,7 +6136,7 @@ mod tests {
     fn test_validate_both_output_kafka_ok_grpc_missing() {
         let mut cfg = valid_config();
         cfg.sources.aws.enabled = true;
-        cfg.output.output_type = "both".to_string();
+        cfg.output.output_type = OutputType::Both;
         // kafka brokers are set via valid_config(), but no grpc endpoint
         cfg.output.grpc = None;
         let err = cfg.validate().unwrap_err().to_string();
@@ -7213,25 +7237,45 @@ sources:
     #[test]
     fn test_output_config_includes_kafka() {
         let mut oc = OutputConfig::default();
-        oc.output_type = "kafka".to_string();
+        oc.output_type = OutputType::Kafka;
         assert!(oc.includes_kafka());
         assert!(!oc.includes_grpc());
 
-        oc.output_type = "grpc".to_string();
+        oc.output_type = OutputType::Grpc;
         assert!(!oc.includes_kafka());
         assert!(oc.includes_grpc());
 
-        oc.output_type = "both".to_string();
+        oc.output_type = OutputType::Both;
         assert!(oc.includes_kafka());
         assert!(oc.includes_grpc());
     }
 
+    /// A value that names no transport would build no output and drop every
+    /// record, so the config does not load.
     #[test]
-    fn test_output_config_unknown_type_includes_neither() {
-        let mut oc = OutputConfig::default();
-        oc.output_type = "file".to_string();
-        assert!(!oc.includes_kafka());
-        assert!(!oc.includes_grpc());
+    fn an_output_type_that_names_no_transport_is_refused_naming_the_accepted_values() {
+        for bad in ["file", "kafak", "Kafka", "\"\""] {
+            let err = Config::parse_yaml(&format!("output:\n  type: {bad}\n"), "test")
+                .expect_err(bad)
+                .to_string();
+            assert!(
+                err.contains("kafka") && err.contains("grpc") && err.contains("both"),
+                "{bad}: {err}"
+            );
+        }
+        for good in ["kafka", "grpc", "both"] {
+            Config::parse_yaml(&format!("output:\n  type: {good}\n"), "test").expect(good);
+        }
+    }
+
+    #[test]
+    fn an_output_type_set_by_env_that_names_no_transport_is_refused() {
+        with_env(&[("DFE_FETCHER_OUTPUT__TYPE", "file")], || {
+            let mut config = Config::default();
+            let err = apply_nested_env(&mut config).expect_err("file is no transport");
+            let err = err.to_string();
+            assert!(err.contains("output.type") && err.contains("grpc"), "{err}");
+        });
     }
 
     // =========================================================================
@@ -7320,7 +7364,7 @@ sources:
     #[test]
     fn test_config_roundtrip_preserves_output_type() {
         let mut cfg = valid_config();
-        cfg.output.output_type = "grpc".to_string();
+        cfg.output.output_type = OutputType::Grpc;
         cfg.output.grpc = Some(scalo::transport::GrpcConfig {
             endpoint: Some("http://receiver:6000".to_string()),
             ..Default::default()
@@ -7330,7 +7374,7 @@ sources:
         let restored: Config =
             scalo::yaml::from_str(&yaml, "config.yaml", scalo::yaml::Profile::Config)
                 .expect("deserialize");
-        assert_eq!(restored.output.output_type, "grpc");
+        assert_eq!(restored.output.output_type, OutputType::Grpc);
         assert!(restored.output.includes_grpc());
         assert!(!restored.output.includes_kafka());
     }

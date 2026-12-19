@@ -1106,7 +1106,7 @@ mod tests {
     use scalo::memory::{MemoryGuardConfig, UsageSource};
     use scalo::transport::{GrpcConfig, GrpcTransport, TransportReceiver};
 
-    use crate::config::{DestinationSpec, OutputRoute};
+    use crate::config::{DestinationSpec, OutputRoute, OutputType};
     use crate::metrics::recorded::Recorder;
     use crate::output::OutputManager;
     use crate::pipeline::PipelineState;
@@ -1182,7 +1182,7 @@ mod tests {
     ) -> Config {
         let (mut config, _) = Config::parse_yaml(yaml, "fetcher.yaml").unwrap();
         config.dlq.enabled = false;
-        config.output.output_type = "grpc".into();
+        config.output.output_type = OutputType::Grpc;
         config.output.topic_suffix = Some("_land".into());
         config.output.grpc = Some(GrpcConfig::client(default));
         for (name, endpoint) in destinations {
@@ -1677,7 +1677,7 @@ mod tests {
             )
             .unwrap();
             config.dlq.enabled = false;
-            config.output.output_type = "grpc".into();
+            config.output.output_type = OutputType::Grpc;
             config.output.grpc = Some(GrpcConfig::client(&endpoint));
             config
         };
@@ -1703,7 +1703,7 @@ mod tests {
         let (rx, endpoint) = listener().await;
         let (mut config, _) = Config::parse_yaml("{}\n", "fetcher.yaml").unwrap();
         config.dlq.enabled = false;
-        config.output.output_type = "grpc".into();
+        config.output.output_type = OutputType::Grpc;
         config.output.grpc = Some(GrpcConfig::client(&endpoint));
         let big = format!(r#"{{"id":"big","blob":"{}"}}"#, "x".repeat(200));
         let d = Box::pin(driver_over(
@@ -1739,7 +1739,7 @@ mod tests {
         let (rx, endpoint) = listener().await;
         let (mut config, _) = Config::parse_yaml("{}\n", "fetcher.yaml").unwrap();
         config.dlq.enabled = false;
-        config.output.output_type = "grpc".into();
+        config.output.output_type = OutputType::Grpc;
         config.output.grpc = Some(GrpcConfig::client(&endpoint));
         config.oversize.max_record_bytes = 64;
         let big = |id: &str| format!(r#"{{"id":"{id}","blob":"{}"}}"#, "x".repeat(200));

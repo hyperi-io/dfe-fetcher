@@ -493,7 +493,7 @@ async fn run_fetcher_service(
         scheduler_interval_secs = config.scheduler.default_interval_secs,
         scheduler_jitter_pct = config.scheduler.jitter_percent,
         scheduler_max_concurrent = config.scheduler.max_concurrent_fetches,
-        output_type = %config.output.output_type,
+        output_type = config.output.output_type.as_str(),
         output_topic_suffix = config.topic_suffix(),
         cursor_dir = %config.cursor.directory,
         cursor_window_hours = config.cursor.default_window_hours,

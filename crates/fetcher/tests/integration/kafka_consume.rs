@@ -45,7 +45,7 @@ async fn a_read_short_of_its_frames_names_the_frames_step() {
     kf.create_topic(&topic).await;
     let output = dfe_fetcher::output::OutputManager::new(
         &dfe_fetcher::config::OutputConfig {
-            output_type: "kafka".to_string(),
+            output_type: dfe_fetcher::config::OutputType::Kafka,
             kafka: Some(kf.to_scalo_config()),
             grpc: None,
             topic_suffix: None,
