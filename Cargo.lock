@@ -2778,14 +2778,17 @@ dependencies = [
 
 [[package]]
 name = "grippo"
-version = "0.5.4"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edd88fb7efde06623d317e7623d63062b812004198c3a53410711641756b0494"
+checksum = "d1db7e7b3767f56cc075bb7181fffabcdfa6419e0221c09a98b5481bd877fcdd"
 dependencies = [
  "ahash",
  "aho-corasick",
+ "bytes",
  "cel",
  "encoding_rs",
+ "futures-core",
+ "futures-sink",
  "hashbrown 0.17.2",
  "hmac",
  "iban_validate",
@@ -2804,6 +2807,8 @@ dependencies = [
  "sonic-rs",
  "stacker",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "unicode-security",
@@ -3065,7 +3070,7 @@ dependencies = [
  "rand 0.10.5",
  "resolv-conf",
  "smallvec",
- "system-configuration 0.8.0",
+ "system-configuration",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -3248,7 +3253,7 @@ dependencies = [
  "pin-project-lite",
  "socket2",
  "sync_wrapper",
- "system-configuration 0.8.0",
+ "system-configuration",
  "tokio",
  "tower-service",
  "tracing",
@@ -6688,12 +6693,13 @@ dependencies = [
 
 [[package]]
 name = "scalo"
-version = "2.14.81"
+version = "2.14.83"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2f084c109456718d3b56ed99a59e5f8f97518e0888b6ae3c68e94b5b1cd8a1c"
+checksum = "84a1d0bd4b3ea7d1fcf766d028b0981f6279403adf8212118ce8b34538f4204a"
 dependencies = [
  "aes-gcm",
  "arc-swap",
+ "aws-lc-rs",
  "axum",
  "backon",
  "base64 0.23.1",
@@ -6714,6 +6720,7 @@ dependencies = [
  "http",
  "httpdate",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "jiff 1.1.1",
  "libc",
@@ -6750,9 +6757,10 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "sha2 0.11.3",
+ "socket2",
  "sonic-rs",
  "sysinfo",
- "system-configuration 0.7.0",
+ "system-configuration",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -7477,17 +7485,6 @@ dependencies = [
  "objc2-io-kit",
  "objc2-open-directory",
  "windows 0.62.2",
-]
-
-[[package]]
-name = "system-configuration"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b"
-dependencies = [
- "bitflags 2.13.2",
- "core-foundation 0.9.4",
- "system-configuration-sys",
 ]
 
 [[package]]

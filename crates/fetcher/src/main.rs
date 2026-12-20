@@ -23,10 +23,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use scalo::cli::{CliError, CommonArgs, ServiceApp, ServiceRuntime, StandardCommand, VersionInfo};
 use scalo::config::reloader::{ConfigReloader, ReloaderConfig};
-use scalo::deployment::{generate_compose_fragment, generate_dockerfile};
 use scalo::logger::security;
 use scalo::scaling::ScalingComponent;
 use tokio_util::sync::CancellationToken;
@@ -34,7 +33,6 @@ use tracing::{debug, error, info, warn};
 
 use dfe_fetcher::config::{Config, derive_instance_id, reload_config, unset_instance_id_warning};
 use dfe_fetcher::cursor;
-use dfe_fetcher::deployment;
 use dfe_fetcher::driver::{Driver, DriverParts, Shape};
 use dfe_fetcher::emit::Emitter;
 use dfe_fetcher::extractor::container::ContainerExtractor;
@@ -60,31 +58,7 @@ struct App {
 
     /// Subcommand (defaults to `run` if omitted).
     #[command(subcommand)]
-    command: Option<AppCommand>,
-}
-
-/// Application subcommands.
-///
-/// Standard commands (`run`, `version`, `config-check`, `generate-artefacts`,
-/// `metrics-manifest`, `top`) are flattened from scalo's [`StandardCommand`].
-/// Local extensions handle only the legacy emit-* shortcuts.
-#[derive(Subcommand, Clone, Debug)]
-enum AppCommand {
-    /// Standard scalo commands (run, version, config-check, generate-artefacts, metrics-manifest).
-    #[command(flatten)]
-    Standard(StandardCommand),
-
-    /// Generate Dockerfile to stdout (legacy shortcut; prefer `generate-artefacts`).
-    #[command(name = "emit-dockerfile")]
-    EmitDockerfile,
-
-    /// Generate Docker Compose fragment to stdout (legacy shortcut; prefer `generate-artefacts`).
-    #[command(name = "emit-compose")]
-    EmitCompose,
-
-    /// Print deployment contract as JSON to stdout (legacy shortcut; prefer `generate-artefacts`).
-    #[command(name = "emit-contract")]
-    EmitContract,
+    command: Option<StandardCommand>,
 }
 
 impl ServiceApp for App {
@@ -109,10 +83,7 @@ impl ServiceApp for App {
     }
 
     fn command(&self) -> Option<&StandardCommand> {
-        match &self.command {
-            Some(AppCommand::Standard(cmd)) => Some(cmd),
-            _ => None,
-        }
+        self.command.as_ref()
     }
 
     /// Not ready until `run_service` installs the pipeline's check.
@@ -201,7 +172,7 @@ impl ServiceApp for App {
     }
 
     fn deployment_contract(&self) -> Option<scalo::deployment::DeploymentContract> {
-        Some(crate::deployment::contract())
+        Some(dfe_fetcher::deployment::contract())
     }
 
     fn version_check_defaults(&self) -> scalo::version_check::VersionCheckConfig {
@@ -255,53 +226,6 @@ async fn main() {
     scalo::tls::install_default_provider();
     let mut app = App::parse();
     apply_config_metrics_addr(&mut app);
-
-    // Handle non-standard subcommands locally before entering the ServiceApp lifecycle
-    // (these don't need config or logging). Standard subcommands fall through to run_app.
-    if let Some(ref cmd) = app.command {
-        match cmd {
-            AppCommand::EmitDockerfile => {
-                let contract = deployment::contract();
-                // Identity = None: stdout shortcut for local inspection
-                // intentionally omits Contract Identity Annotation labels.
-                // The full ci/ pipeline (`generate-artefacts`) is where
-                // identity gets stamped in once scalo wires it.
-                match generate_dockerfile(&contract, None) {
-                    Ok(dockerfile) => println!("{dockerfile}"),
-                    Err(e) => {
-                        eprintln!("fatal: the deployment contract is invalid: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                return;
-            }
-            AppCommand::EmitCompose => {
-                let contract = deployment::contract();
-                match generate_compose_fragment(&contract) {
-                    Ok(compose) => println!("{compose}"),
-                    Err(e) => {
-                        eprintln!("fatal: the deployment contract is invalid: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                return;
-            }
-            AppCommand::EmitContract => {
-                match deployment::contract().to_json() {
-                    Ok(json) => println!("{json}"),
-                    Err(e) => {
-                        eprintln!("fatal: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                return;
-            }
-            AppCommand::Standard(_) => {
-                // fall through to run_app (handles run / version / config-check /
-                // generate-artefacts / metrics-manifest / top).
-            }
-        }
-    }
 
     // Delegate to standard ServiceApp lifecycle (logging -> config -> run_service)
     // Box::pin avoids a large-future clippy lint on the run_app async fn.

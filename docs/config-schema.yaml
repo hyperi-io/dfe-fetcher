@@ -5833,7 +5833,7 @@ $defs:
         type: string
         x-scalo-secret: true
         writeOnly: true
-        default: "***REDACTED***"
+        default: ""
       interval_secs:
         description: Fetch interval; the scheduler default when unset.
         type:
@@ -6911,74 +6911,81 @@ $defs:
       type: string
       const: public-web
   TlsException:
-    description: |-
-      A [`TlsException`] as config writes it. Each axis takes a list, or one
-      string of comma-separated names, which is how an env var sets it.
-    type: object
-    properties:
-      name:
-        description: |-
-          Labels the exception's handshakes on `tls_handshakes_total`: letters,
-          digits, `.`, `_` and `-`, at most 63, and not `none`.
-        type: string
-        default: ""
-      reason:
-        description: Why this peer can't do the profile, logged once at startup.
-        type: string
-        default: ""
-      extends:
-        description: |-
-          Published configurations to add: `mozilla-modern`,
-          `mozilla-intermediate` or `iana-recommended`.
-        anyOf:
-        - type: string
-        - type: array
-          items:
-            type:
-            - string
-            - integer
-        default: []
-      versions:
-        description: Versions to add, such as `tls12`.
-        anyOf:
-        - type: string
-        - type: array
-          items:
-            type:
-            - string
-            - integer
-        default: []
-      ciphers:
-        description: Cipher suites to add.
-        anyOf:
-        - type: string
-        - type: array
-          items:
-            type:
-            - string
-            - integer
-        default: []
-      groups:
-        description: Key-exchange groups to add.
-        anyOf:
-        - type: string
-        - type: array
-          items:
-            type:
-            - string
-            - integer
-        default: []
-      signatures:
-        description: Signature schemes to add, such as `public_pki`.
-        anyOf:
-        - type: string
-        - type: array
-          items:
-            type:
-            - string
-            - integer
-        default: []
-    additionalProperties: false
+    description: >-
+      A built-in exception's name, or an exception spelt out with a name, a reason
+      and the axes it widens.
+    anyOf:
+    - type: string
+      enum:
+      - public-rest
+    - description: |-
+        A [`TlsException`] as config writes it. Each axis takes a list, or one
+        string of comma-separated names, which is how an env var sets it.
+      type: object
+      properties:
+        name:
+          description: |-
+            Labels the exception's handshakes on `tls_handshakes_total`: letters,
+            digits, `.`, `_` and `-`, at most 63, and not `none`.
+          type: string
+          default: ""
+        reason:
+          description: Why this peer can't do the profile, logged once at startup.
+          type: string
+          default: ""
+        extends:
+          description: |-
+            Published configurations to add: `mozilla-modern`,
+            `mozilla-intermediate` or `iana-recommended`.
+          anyOf:
+          - type: string
+          - type: array
+            items:
+              type:
+              - string
+              - integer
+          default: []
+        versions:
+          description: Versions to add, such as `tls12`.
+          anyOf:
+          - type: string
+          - type: array
+            items:
+              type:
+              - string
+              - integer
+          default: []
+        ciphers:
+          description: Cipher suites to add.
+          anyOf:
+          - type: string
+          - type: array
+            items:
+              type:
+              - string
+              - integer
+          default: []
+        groups:
+          description: Key-exchange groups to add.
+          anyOf:
+          - type: string
+          - type: array
+            items:
+              type:
+              - string
+              - integer
+          default: []
+        signatures:
+          description: Signature schemes to add, such as `public_pki`.
+          anyOf:
+          - type: string
+          - type: array
+            items:
+              type:
+              - string
+              - integer
+          default: []
+      additionalProperties: false
   TrustChoice:
     description: |-
       Which certificates a client accepts a server's certificate from.
@@ -7578,6 +7585,16 @@ $defs:
         - ^_schemas$
         - ^connect-(configs|offsets|status)$
         - _dlq$
+      topic_pins:
+        description: |-
+          Topics always subscribed, on top of `topics` or what auto-discovery
+          finds. A pin skips `topic_include`, `topic_exclude` and the suppression
+          rules, and stays subscribed while the broker has no such topic.
+          Ignored when `group` is empty.
+        type: array
+        items:
+          type: string
+        default: []
       topic_refresh_secs:
         description: |-
           Periodic topic refresh interval in seconds (0 = disabled).
@@ -8470,8 +8487,8 @@ $defs:
       request_timeout_ms:
         description: |-
           A deadline on each received request, in milliseconds, past which the
-          server answers `Cancelled`. Keep it above an armed receiver's
-          `max_hold_ms`. `0` (default) sets none.
+          server answers `Cancelled`. Keep it above the hold an armed receiver
+          sets with the builder's `max_hold`. `0` (default) sets none.
         type: integer
         format: uint64
         minimum: 0
@@ -8515,7 +8532,7 @@ $defs:
         type: string
         x-scalo-secret: true
         writeOnly: true
-        default: none
+        default: ""
       vector_compat:
         description: |-
           Enable Vector wire protocol compatibility on the same server.
