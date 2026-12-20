@@ -6670,7 +6670,7 @@
           "type": "string",
           "x-scalo-secret": true,
           "writeOnly": true,
-          "default": "***REDACTED***"
+          "default": ""
         },
         "interval_secs": {
           "description": "Fetch interval; the scheduler default when unset.",
@@ -7885,111 +7885,122 @@
       ]
     },
     "TlsException": {
-      "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
-      "type": "object",
-      "properties": {
-        "name": {
-          "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+      "description": "A built-in exception's name, or an exception spelt out with a name, a reason and the axes it widens.",
+      "anyOf": [
+        {
           "type": "string",
-          "default": ""
+          "enum": [
+            "public-rest"
+          ]
         },
-        "reason": {
-          "description": "Why this peer can't do the profile, logged once at startup.",
-          "type": "string",
-          "default": ""
-        },
-        "extends": {
-          "description": "Published configurations to add: `mozilla-modern`,\n`mozilla-intermediate` or `iana-recommended`.",
-          "anyOf": [
-            {
-              "type": "string"
+        {
+          "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+              "type": "string",
+              "default": ""
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "versions": {
-          "description": "Versions to add, such as `tls12`.",
-          "anyOf": [
-            {
-              "type": "string"
+            "reason": {
+              "description": "Why this peer can't do the profile, logged once at startup.",
+              "type": "string",
+              "default": ""
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "ciphers": {
-          "description": "Cipher suites to add.",
-          "anyOf": [
-            {
-              "type": "string"
+            "extends": {
+              "description": "Published configurations to add: `mozilla-modern`,\n`mozilla-intermediate` or `iana-recommended`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "groups": {
-          "description": "Key-exchange groups to add.",
-          "anyOf": [
-            {
-              "type": "string"
+            "versions": {
+              "description": "Versions to add, such as `tls12`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "signatures": {
-          "description": "Signature schemes to add, such as `public_pki`.",
-          "anyOf": [
-            {
-              "type": "string"
+            "ciphers": {
+              "description": "Cipher suites to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
+            "groups": {
+              "description": "Key-exchange groups to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "signatures": {
+              "description": "Signature schemes to add, such as `public_pki`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             }
-          ],
-          "default": []
+          },
+          "additionalProperties": false
         }
-      },
-      "additionalProperties": false
+      ]
     },
     "TrustChoice": {
       "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
@@ -8609,6 +8620,14 @@
             "^connect-(configs|offsets|status)$",
             "_dlq$"
           ]
+        },
+        "topic_pins": {
+          "description": "Topics always subscribed, on top of `topics` or what auto-discovery\nfinds. A pin skips `topic_include`, `topic_exclude` and the suppression\nrules, and stays subscribed while the broker has no such topic.\nIgnored when `group` is empty.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
         },
         "topic_refresh_secs": {
           "description": "Periodic topic refresh interval in seconds (0 = disabled).\nOnly applies when `topics` is empty (auto-discovery mode).\nAbove 0, a broker that cannot list its topics at construction is not\nfatal: the transport starts subscribed to nothing and a later refresh\nsubscribes. At 0, construction fails instead.",
@@ -9298,7 +9317,7 @@
           "default": 20000
         },
         "request_timeout_ms": {
-          "description": "A deadline on each received request, in milliseconds, past which the\nserver answers `Cancelled`. Keep it above an armed receiver's\n`max_hold_ms`. `0` (default) sets none.",
+          "description": "A deadline on each received request, in milliseconds, past which the\nserver answers `Cancelled`. Keep it above the hold an armed receiver\nsets with the builder's `max_hold`. `0` (default) sets none.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
@@ -9343,7 +9362,7 @@
           "type": "string",
           "x-scalo-secret": true,
           "writeOnly": true,
-          "default": "none"
+          "default": ""
         },
         "vector_compat": {
           "description": "Enable Vector wire protocol compatibility on the same server.\nWhen true, the server also accepts `/vector.Vector/PushEvents` RPCs\nfrom legacy Vector sinks.\nRequires the `transport-grpc-vector-compat` feature.",

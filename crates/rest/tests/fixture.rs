@@ -43,10 +43,7 @@ fn instance(fixture: &common::Fixture, yaml: &str) -> RestInstance {
 /// bound to its token endpoint's origin.
 fn exchange() -> std::sync::Arc<dfe_fetcher_rest::ExchangeClients> {
     let tls = scalo::tls::ClientTlsConfig {
-        exception: Some(
-            scalo::tls::TlsException::new("public-rest", "a public token endpoint")
-                .groups(["x25519"]),
-        ),
+        exception: Some(scalo::tls::TlsException::built_in("public-rest").unwrap()),
         ..scalo::tls::ClientTlsConfig::default()
     };
     dfe_fetcher_rest::exchange_clients(&tls).unwrap()

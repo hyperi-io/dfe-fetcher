@@ -258,15 +258,11 @@ fn build_exchange_client(tls: &ClientTlsConfig, origin: &str) -> Result<Arc<Exch
         .map_err(|e| Error::Source(format!("failed to build the exchange HTTP client: {e}")))
 }
 
-/// The exception a REST client trusting only the stock OS CA roots takes on
-/// `cnsa2`, since every server it can verify then has a public CA chain.
-fn public_rest_exception() -> TlsException {
-    TlsException::new(
-        "public-rest",
-        "public REST APIs serve RSA or P-256 CA chains, some on X25519 or P-256 key exchange only",
-    )
-    .signatures(["public_pki"])
-    .groups(["x25519"])
+/// scalo's built-in `public-rest` exception, which a REST client trusting only
+/// the stock OS CA roots takes on `cnsa2`, since every server it can verify then
+/// has a public CA chain. scalo reserves the name, so a spelt-out copy is refused.
+fn public_rest_exception() -> Option<TlsException> {
+    TlsException::built_in("public-rest").ok()
 }
 
 /// `tls` with [`public_rest_exception`] added when it names no exception, its
@@ -296,7 +292,7 @@ fn with_public_rest(tls: &ClientTlsConfig, os_roots_replaced: bool) -> ClientTls
         && tls.profile.takes_exceptions()
         && tls.profile != CryptoProfile::PublicWeb
     {
-        tls.exception = Some(public_rest_exception());
+        tls.exception = public_rest_exception();
     }
     tls
 }
@@ -720,13 +716,13 @@ mod tests {
             (Server::Cnsa2, None, Some(rustls::NamedGroup::MLKEM1024)),
             (
                 Server::Cnsa2,
-                Some(public_rest_exception()),
+                public_rest_exception(),
                 Some(rustls::NamedGroup::MLKEM1024),
             ),
             (Server::X25519OnP256, None, None),
             (
                 Server::X25519OnP256,
-                Some(public_rest_exception()),
+                public_rest_exception(),
                 Some(rustls::NamedGroup::X25519),
             ),
         ];
@@ -889,7 +885,7 @@ mod tests {
     /// A TLS config that takes an exception whatever the host's OS roots are.
     fn excepted() -> ClientTlsConfig {
         ClientTlsConfig {
-            exception: Some(public_rest_exception()),
+            exception: public_rest_exception(),
             ..ClientTlsConfig::default()
         }
     }
