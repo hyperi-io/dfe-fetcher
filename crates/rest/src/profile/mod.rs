@@ -75,7 +75,7 @@ pub enum AuthKind {
     /// OAuth2 client-credentials exchange, cached until shortly before expiry.
     Oauth2ClientCredentials,
     /// A keyed digest over a canonical string of the built request, in the
-    /// digest, the canonical shape and the placement the profile's
+    /// digest, the canonical string and the placement the profile's
     /// [`SignatureSpec`] names. Duo's Admin API signing is the `duo_v5` and
     /// `duo_v2` presets of it; `duo_hmac` is the old spelling of the mode, and
     /// a profile on that spelling with no `signature` block signs the `duo_v2`
@@ -299,7 +299,7 @@ fn credential_name_issue(name: &str) -> Option<String> {
     })
 }
 
-/// The OAuth2 client-credentials exchange as the API shapes it.
+/// The OAuth2 client-credentials exchange as the API defines it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct OAuth2Spec {
@@ -451,7 +451,7 @@ impl Default for SessionLoginSpec {
     }
 }
 
-/// The JWT-bearer grant as the API shapes it: where the assertion is
+/// The JWT-bearer grant as the API defines it: where the assertion is
 /// exchanged, the claims it carries and how long it is valid.
 ///
 /// Every claim value is a template over the instance's `vars` and `auth.*`,
@@ -754,28 +754,28 @@ impl SignatureSpec {
     }
 }
 
-/// What the API accepts and the shape of each mode; identity lives on the instance.
+/// What the API accepts and the fields of each mode; identity lives on the instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthSpec {
     /// Modes an instance may pick.
     pub accepts: Vec<AuthKind>,
-    /// Shape of the `api_key` mode.
+    /// Fields of the `api_key` mode.
     pub api_key: ApiKeySpec,
-    /// Shape of the `oauth2_client_credentials` mode.
+    /// Fields of the `oauth2_client_credentials` mode.
     pub oauth2_client_credentials: OAuth2Spec,
-    /// Shape of the `jwt_bearer` mode.
+    /// Fields of the `jwt_bearer` mode.
     pub jwt_bearer: JwtBearerSpec,
-    /// Shape of the `gce_metadata` mode.
+    /// Fields of the `gce_metadata` mode.
     pub gce_metadata: GceMetadataSpec,
-    /// Shape of the `sigv4` mode.
+    /// Fields of the `sigv4` mode.
     pub sigv4: SigV4Spec,
-    /// Shape of the `signature` mode: the digest, the canonical string and
+    /// Fields of the `signature` mode: the digest, the canonical string and
     /// where the digest goes.
     pub signature: SignatureSpec,
-    /// Shape of the `credentials` mode: every place a credential goes.
+    /// Fields of the `credentials` mode: every place a credential goes.
     pub credentials: Vec<CredentialPlacementSpec>,
-    /// Shape of the `session_login` mode: the login call and where its token
+    /// Fields of the `session_login` mode: the login call and where its token
     /// is read and carried.
     pub session_login: SessionLoginSpec,
 }
@@ -1241,7 +1241,7 @@ pub struct WindowSpec {
 
 /// An instance's own `delay` and `overlap`, over the profile's: how long
 /// this provider takes to make a record visible is a property of the system,
-/// not of the shape.
+/// not of the profile.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct InstanceWindow {
@@ -1314,14 +1314,14 @@ impl DecoderKind {
     }
 }
 
-/// A row builder: the shape transform no decoder expresses, applied to each
+/// A row builder: the row transform no decoder expresses, applied to each
 /// framed row and yielding the rows it holds, or (a folding builder) to the
 /// rows of one key of a unit, yielding the one row they fold into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RowBuilderKind {
     /// A columnar table (`{columns: [{name}], rows: [[...]]}`, the Log
-    /// Analytics result shape) becomes one object per row keyed by column.
+    /// Analytics result format) becomes one object per row keyed by column.
     ColumnarTable,
     /// A CloudWatch Logs event gets the call's log group (`logGroupName`, from
     /// `vars.log_group_name`), account (`awsAccountId`, from `vars.account_id`)
@@ -1345,7 +1345,7 @@ pub enum RowBuilderKind {
     /// with the message envelope under `_dfe_fetcher_pubsub`.
     PubsubMessage,
     /// A CloudTrail `LookupEvents` record becomes the event its
-    /// `CloudTrailEvent` string holds, the shape CloudTrail delivers to S3.
+    /// `CloudTrailEvent` string holds, the form CloudTrail delivers to S3.
     /// A record with no usable event lands unchanged with the reason under
     /// `_dfe_fetcher_parse_error`.
     CloudtrailEvent,
@@ -1403,7 +1403,7 @@ pub struct RowsSpec {
     /// JSON pointer to the row array (`json_at` only).
     pub at: Option<String>,
     /// What an `at` pointer that leads nowhere means (`json_at` only). `fail`
-    /// is a decode error, so a 2xx error body or a changed response shape
+    /// is a decode error, so a 2xx error body or a changed response layout
     /// never reads as an empty page the checkpoint then passes. Set `empty`
     /// only where the provider documents omitting the key when there is
     /// nothing to list. A `null` at the pointer is an empty page either way.
@@ -1671,7 +1671,7 @@ impl Default for LookupSpec {
     }
 }
 
-/// A shape within the shape: how one unit's requests are multiplied. A
+/// How one unit's requests are multiplied. A
 /// unit takes at most one of `lookup`, `manifest` and `queue`, the first
 /// two being the second request its pages point at and the third the
 /// acknowledgement its rows earn.
@@ -1766,7 +1766,7 @@ pub struct EndpointWindowSpec {
 pub struct EndpointSpec {
     /// Unit name: `_source_fetcher` suffix, dump `store` suffix, topic suffix.
     pub unit: String,
-    /// Overrides the profile's shape for this unit.
+    /// Overrides the profile's `shape` for this unit.
     pub shape: Option<UnitShape>,
     /// Base URL template of this unit when its API host differs from the
     /// profile's; validated like the profile's.
@@ -1910,7 +1910,7 @@ pub const DEFAULT_MAX_PAGES: u32 = 50;
 /// Default bound on a page-bounded decoder's buffer.
 pub const DEFAULT_MAX_PAGE_BYTES: usize = 16 * 1024 * 1024;
 
-/// A declarative REST profile: the shape of an API, with no identity.
+/// A declarative REST profile: the description of an API, with no identity.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RestProfile {
@@ -1926,9 +1926,9 @@ pub struct RestProfile {
     /// one exact origin: there are no wildcards, because a suffix match lets
     /// `example.com.evil.net` pass for `example.com`.
     pub allow_hosts: Vec<String>,
-    /// Default shape of every endpoint.
+    /// Default `shape` of every endpoint.
     pub shape: UnitShape,
-    /// Accepted auth modes and their shapes.
+    /// Accepted auth modes and their fields.
     pub auth: AuthSpec,
     /// Header templates on every request.
     pub headers: BTreeMap<String, String>,
@@ -3682,7 +3682,7 @@ impl Default for UnitOverride {
 pub struct RestInstance {
     /// Whether the instance runs.
     pub enabled: bool,
-    /// The shape.
+    /// The profile.
     pub profile: ProfileRef,
     /// Fetch interval; the scheduler default when unset.
     pub interval_secs: Option<u64>,

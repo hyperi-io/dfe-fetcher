@@ -3144,7 +3144,7 @@ $defs:
         type: boolean
         default: true
       profile:
-        description: The shape.
+        description: The profile.
         $ref: "#/$defs/ProfileRef"
         default: ""
       interval_secs:
@@ -3242,7 +3242,7 @@ $defs:
     - description: The profile itself.
       $ref: "#/$defs/RestProfile"
   RestProfile:
-    description: "A declarative REST profile: the shape of an API, with no identity."
+    description: "A declarative REST profile: the description of an API, with no identity."
     type: object
     properties:
       profile:
@@ -3269,11 +3269,11 @@ $defs:
           type: string
         default: []
       shape:
-        description: Default shape of every endpoint.
+        description: Default `shape` of every endpoint.
         $ref: "#/$defs/UnitShape"
         default: incremental
       auth:
-        description: Accepted auth modes and their shapes.
+        description: Accepted auth modes and their fields.
         $ref: "#/$defs/AuthSpec"
         default:
           accepts:
@@ -3429,7 +3429,9 @@ $defs:
       type: string
       const: dump
   AuthSpec:
-    description: What the API accepts and the shape of each mode; identity lives on the instance.
+    description: >-
+      What the API accepts and the fields of each mode; identity lives on the
+      instance.
     type: object
     properties:
       accepts:
@@ -3440,14 +3442,14 @@ $defs:
         default:
         - none
       api_key:
-        description: Shape of the `api_key` mode.
+        description: Fields of the `api_key` mode.
         $ref: "#/$defs/ApiKeySpec"
         default:
           header: null
           query: null
           prefix: ""
       oauth2_client_credentials:
-        description: Shape of the `oauth2_client_credentials` mode.
+        description: Fields of the `oauth2_client_credentials` mode.
         $ref: "#/$defs/OAuth2Spec"
         default:
           token_url: ""
@@ -3457,7 +3459,7 @@ $defs:
           expose: []
           client_assertion: null
       jwt_bearer:
-        description: Shape of the `jwt_bearer` mode.
+        description: Fields of the `jwt_bearer` mode.
         $ref: "#/$defs/JwtBearerSpec"
         default:
           token_url: ""
@@ -3467,21 +3469,21 @@ $defs:
           early_refresh_secs: 60
           expose: []
       gce_metadata:
-        description: Shape of the `gce_metadata` mode.
+        description: Fields of the `gce_metadata` mode.
         $ref: "#/$defs/GceMetadataSpec"
         default:
           url: ""
           expires_in_fallback_secs: 3600
           early_refresh_secs: 60
       sigv4:
-        description: Shape of the `sigv4` mode.
+        description: Fields of the `sigv4` mode.
         $ref: "#/$defs/SigV4Spec"
         default:
           service: ""
           region: ""
       signature:
         description: |-
-          Shape of the `signature` mode: the digest, the canonical string and
+          Fields of the `signature` mode: the digest, the canonical string and
           where the digest goes.
         $ref: "#/$defs/SignatureSpec"
         default:
@@ -3496,14 +3498,14 @@ $defs:
           header: authorization
           prefix: ""
       credentials:
-        description: "Shape of the `credentials` mode: every place a credential goes."
+        description: "Fields of the `credentials` mode: every place a credential goes."
         type: array
         items:
           $ref: "#/$defs/CredentialPlacementSpec"
         default: []
       session_login:
         description: |-
-          Shape of the `session_login` mode: the login call and where its token
+          Fields of the `session_login` mode: the login call and where its token
           is read and carried.
         $ref: "#/$defs/SessionLoginSpec"
         default:
@@ -3541,7 +3543,7 @@ $defs:
       const: oauth2_client_credentials
     - description: |-
         A keyed digest over a canonical string of the built request, in the
-        digest, the canonical shape and the placement the profile's
+        digest, the canonical string and the placement the profile's
         [`SignatureSpec`] names. Duo's Admin API signing is the `duo_v5` and
         `duo_v2` presets of it; `duo_hmac` is the old spelling of the mode, and
         a profile on that spelling with no `signature` block signs the `duo_v2`
@@ -3601,7 +3603,7 @@ $defs:
         default: ""
     additionalProperties: false
   OAuth2Spec:
-    description: The OAuth2 client-credentials exchange as the API shapes it.
+    description: The OAuth2 client-credentials exchange as the API defines it.
     type: object
     properties:
       token_url:
@@ -3684,7 +3686,7 @@ $defs:
     additionalProperties: false
   JwtBearerSpec:
     description: |-
-      The JWT-bearer grant as the API shapes it: where the assertion is
+      The JWT-bearer grant as the API defines it: where the assertion is
       exchanged, the claims it carries and how long it is valid.
 
       Every claim value is a template over the instance's `vars` and `auth.*`,
@@ -4330,7 +4332,7 @@ $defs:
       when_absent:
         description: |-
           What an `at` pointer that leads nowhere means (`json_at` only). `fail`
-          is a decode error, so a 2xx error body or a changed response shape
+          is a decode error, so a 2xx error body or a changed response layout
           never reads as an empty page the checkpoint then passes. Set `empty`
           only where the provider documents omitting the key when there is
           nothing to list. A `null` at the pointer is an empty page either way.
@@ -4737,13 +4739,13 @@ $defs:
     additionalProperties: false
   RowBuilderKind:
     description: |-
-      A row builder: the shape transform no decoder expresses, applied to each
+      A row builder: the row transform no decoder expresses, applied to each
       framed row and yielding the rows it holds, or (a folding builder) to the
       rows of one key of a unit, yielding the one row they fold into.
     oneOf:
     - description: |-
         A columnar table (`{columns: [{name}], rows: [[...]]}`, the Log
-        Analytics result shape) becomes one object per row keyed by column.
+        Analytics result format) becomes one object per row keyed by column.
       type: string
       const: columnar_table
     - description: |-
@@ -4779,7 +4781,7 @@ $defs:
       const: pubsub_message
     - description: |-
         A CloudTrail `LookupEvents` record becomes the event its
-        `CloudTrailEvent` string holds, the shape CloudTrail delivers to S3.
+        `CloudTrailEvent` string holds, the form CloudTrail delivers to S3.
         A record with no usable event lands unchanged with the reason under
         `_dfe_fetcher_parse_error`.
       type: string
@@ -4963,7 +4965,7 @@ $defs:
     additionalProperties: false
   ConstructSpec:
     description: |-
-      A shape within the shape: how one unit's requests are multiplied. A
+      How one unit's requests are multiplied. A
       unit takes at most one of `lookup`, `manifest` and `queue`, the first
       two being the second request its pages point at and the third the
       acknowledgement its rows earn.
@@ -5277,7 +5279,7 @@ $defs:
         type: string
         default: ""
       shape:
-        description: Overrides the profile's shape for this unit.
+        description: Overrides the profile's `shape` for this unit.
         anyOf:
         - $ref: "#/$defs/UnitShape"
         - type: "null"
@@ -5753,7 +5755,7 @@ $defs:
     description: |-
       An instance's own `delay` and `overlap`, over the profile's: how long
       this provider takes to make a record visible is a property of the system,
-      not of the shape.
+      not of the profile.
     type: object
     properties:
       delay:

@@ -3531,7 +3531,7 @@
           "default": true
         },
         "profile": {
-          "description": "The shape.",
+          "description": "The profile.",
           "$ref": "#/$defs/ProfileRef",
           "default": ""
         },
@@ -3653,7 +3653,7 @@
       ]
     },
     "RestProfile": {
-      "description": "A declarative REST profile: the shape of an API, with no identity.",
+      "description": "A declarative REST profile: the description of an API, with no identity.",
       "type": "object",
       "properties": {
         "profile": {
@@ -3680,12 +3680,12 @@
           "default": []
         },
         "shape": {
-          "description": "Default shape of every endpoint.",
+          "description": "Default `shape` of every endpoint.",
           "$ref": "#/$defs/UnitShape",
           "default": "incremental"
         },
         "auth": {
-          "description": "Accepted auth modes and their shapes.",
+          "description": "Accepted auth modes and their fields.",
           "$ref": "#/$defs/AuthSpec",
           "default": {
             "accepts": [
@@ -3886,7 +3886,7 @@
       ]
     },
     "AuthSpec": {
-      "description": "What the API accepts and the shape of each mode; identity lives on the instance.",
+      "description": "What the API accepts and the fields of each mode; identity lives on the instance.",
       "type": "object",
       "properties": {
         "accepts": {
@@ -3900,7 +3900,7 @@
           ]
         },
         "api_key": {
-          "description": "Shape of the `api_key` mode.",
+          "description": "Fields of the `api_key` mode.",
           "$ref": "#/$defs/ApiKeySpec",
           "default": {
             "header": null,
@@ -3909,7 +3909,7 @@
           }
         },
         "oauth2_client_credentials": {
-          "description": "Shape of the `oauth2_client_credentials` mode.",
+          "description": "Fields of the `oauth2_client_credentials` mode.",
           "$ref": "#/$defs/OAuth2Spec",
           "default": {
             "token_url": "",
@@ -3921,7 +3921,7 @@
           }
         },
         "jwt_bearer": {
-          "description": "Shape of the `jwt_bearer` mode.",
+          "description": "Fields of the `jwt_bearer` mode.",
           "$ref": "#/$defs/JwtBearerSpec",
           "default": {
             "token_url": "",
@@ -3933,7 +3933,7 @@
           }
         },
         "gce_metadata": {
-          "description": "Shape of the `gce_metadata` mode.",
+          "description": "Fields of the `gce_metadata` mode.",
           "$ref": "#/$defs/GceMetadataSpec",
           "default": {
             "url": "",
@@ -3942,7 +3942,7 @@
           }
         },
         "sigv4": {
-          "description": "Shape of the `sigv4` mode.",
+          "description": "Fields of the `sigv4` mode.",
           "$ref": "#/$defs/SigV4Spec",
           "default": {
             "service": "",
@@ -3950,7 +3950,7 @@
           }
         },
         "signature": {
-          "description": "Shape of the `signature` mode: the digest, the canonical string and\nwhere the digest goes.",
+          "description": "Fields of the `signature` mode: the digest, the canonical string and\nwhere the digest goes.",
           "$ref": "#/$defs/SignatureSpec",
           "default": {
             "preset": null,
@@ -3966,7 +3966,7 @@
           }
         },
         "credentials": {
-          "description": "Shape of the `credentials` mode: every place a credential goes.",
+          "description": "Fields of the `credentials` mode: every place a credential goes.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/CredentialPlacementSpec"
@@ -3974,7 +3974,7 @@
           "default": []
         },
         "session_login": {
-          "description": "Shape of the `session_login` mode: the login call and where its token\nis read and carried.",
+          "description": "Fields of the `session_login` mode: the login call and where its token\nis read and carried.",
           "$ref": "#/$defs/SessionLoginSpec",
           "default": {
             "url": "",
@@ -4022,7 +4022,7 @@
           "const": "oauth2_client_credentials"
         },
         {
-          "description": "A keyed digest over a canonical string of the built request, in the\ndigest, the canonical shape and the placement the profile's\n[`SignatureSpec`] names. Duo's Admin API signing is the `duo_v5` and\n`duo_v2` presets of it; `duo_hmac` is the old spelling of the mode, and\na profile on that spelling with no `signature` block signs the `duo_v2`\nthe name used to mean.",
+          "description": "A keyed digest over a canonical string of the built request, in the\ndigest, the canonical string and the placement the profile's\n[`SignatureSpec`] names. Duo's Admin API signing is the `duo_v5` and\n`duo_v2` presets of it; `duo_hmac` is the old spelling of the mode, and\na profile on that spelling with no `signature` block signs the `duo_v2`\nthe name used to mean.",
           "type": "string",
           "const": "signature"
         },
@@ -4082,7 +4082,7 @@
       "additionalProperties": false
     },
     "OAuth2Spec": {
-      "description": "The OAuth2 client-credentials exchange as the API shapes it.",
+      "description": "The OAuth2 client-credentials exchange as the API defines it.",
       "type": "object",
       "properties": {
         "token_url": {
@@ -4155,7 +4155,7 @@
       "additionalProperties": false
     },
     "JwtBearerSpec": {
-      "description": "The JWT-bearer grant as the API shapes it: where the assertion is\nexchanged, the claims it carries and how long it is valid.\n\nEvery claim value is a template over the instance's `vars` and `auth.*`,\nwhere the authenticator exposes `client_email` and `token_uri` from a\nservice-account key and `token_url` once rendered; a claim that renders\nempty is left out (an optional `sub`). `iat` and `exp` are set from\n`ttl_secs` on every assertion.",
+      "description": "The JWT-bearer grant as the API defines it: where the assertion is\nexchanged, the claims it carries and how long it is valid.\n\nEvery claim value is a template over the instance's `vars` and `auth.*`,\nwhere the authenticator exposes `client_email` and `token_uri` from a\nservice-account key and `token_url` once rendered; a claim that renders\nempty is left out (an optional `sub`). `iat` and `exp` are set from\n`ttl_secs` on every assertion.",
       "type": "object",
       "properties": {
         "token_url": {
@@ -4926,7 +4926,7 @@
           "default": null
         },
         "when_absent": {
-          "description": "What an `at` pointer that leads nowhere means (`json_at` only). `fail`\nis a decode error, so a 2xx error body or a changed response shape\nnever reads as an empty page the checkpoint then passes. Set `empty`\nonly where the provider documents omitting the key when there is\nnothing to list. A `null` at the pointer is an empty page either way.",
+          "description": "What an `at` pointer that leads nowhere means (`json_at` only). `fail`\nis a decode error, so a 2xx error body or a changed response layout\nnever reads as an empty page the checkpoint then passes. Set `empty`\nonly where the provider documents omitting the key when there is\nnothing to list. A `null` at the pointer is an empty page either way.",
           "$ref": "#/$defs/WhenAbsent",
           "default": "fail"
         },
@@ -5401,10 +5401,10 @@
       "additionalProperties": false
     },
     "RowBuilderKind": {
-      "description": "A row builder: the shape transform no decoder expresses, applied to each\nframed row and yielding the rows it holds, or (a folding builder) to the\nrows of one key of a unit, yielding the one row they fold into.",
+      "description": "A row builder: the row transform no decoder expresses, applied to each\nframed row and yielding the rows it holds, or (a folding builder) to the\nrows of one key of a unit, yielding the one row they fold into.",
       "oneOf": [
         {
-          "description": "A columnar table (`{columns: [{name}], rows: [[...]]}`, the Log\nAnalytics result shape) becomes one object per row keyed by column.",
+          "description": "A columnar table (`{columns: [{name}], rows: [[...]]}`, the Log\nAnalytics result format) becomes one object per row keyed by column.",
           "type": "string",
           "const": "columnar_table"
         },
@@ -5434,7 +5434,7 @@
           "const": "pubsub_message"
         },
         {
-          "description": "A CloudTrail `LookupEvents` record becomes the event its\n`CloudTrailEvent` string holds, the shape CloudTrail delivers to S3.\nA record with no usable event lands unchanged with the reason under\n`_dfe_fetcher_parse_error`.",
+          "description": "A CloudTrail `LookupEvents` record becomes the event its\n`CloudTrailEvent` string holds, the form CloudTrail delivers to S3.\nA record with no usable event lands unchanged with the reason under\n`_dfe_fetcher_parse_error`.",
           "type": "string",
           "const": "cloudtrail_event"
         },
@@ -5649,7 +5649,7 @@
       "additionalProperties": false
     },
     "ConstructSpec": {
-      "description": "A shape within the shape: how one unit's requests are multiplied. A\nunit takes at most one of `lookup`, `manifest` and `queue`, the first\ntwo being the second request its pages point at and the third the\nacknowledgement its rows earn.",
+      "description": "How one unit's requests are multiplied. A\nunit takes at most one of `lookup`, `manifest` and `queue`, the first\ntwo being the second request its pages point at and the third the\nacknowledgement its rows earn.",
       "type": "object",
       "properties": {
         "keyset": {
@@ -6021,7 +6021,7 @@
           "default": ""
         },
         "shape": {
-          "description": "Overrides the profile's shape for this unit.",
+          "description": "Overrides the profile's `shape` for this unit.",
           "anyOf": [
             {
               "$ref": "#/$defs/UnitShape"
@@ -6574,7 +6574,7 @@
       "additionalProperties": false
     },
     "InstanceWindow": {
-      "description": "An instance's own `delay` and `overlap`, over the profile's: how long\nthis provider takes to make a record visible is a property of the system,\nnot of the shape.",
+      "description": "An instance's own `delay` and `overlap`, over the profile's: how long\nthis provider takes to make a record visible is a property of the system,\nnot of the profile.",
       "type": "object",
       "properties": {
         "delay": {

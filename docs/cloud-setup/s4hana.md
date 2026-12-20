@@ -8,7 +8,7 @@
 
 # SAP S/4HANA Setup for dfe-fetcher
 
-Status: stable, validated against SAP's documented OData V2 shapes and synthetic fixtures, not against a live S/4HANA system. The filter, paging and error handling are tested against synthetic OData V2 pages (`crates/fetcher/tests/fixtures/s4hana_odata_v2_page1.json` and `_page2.json`) shaped from the OData V2 JSON format. The first tick on your system is the proof.
+Status: stable, validated against SAP's documented OData V2 responses and synthetic fixtures, not against a live S/4HANA system. The filter, paging and error handling are tested against synthetic OData V2 pages (`crates/fetcher/tests/fixtures/s4hana_odata_v2_page1.json` and `_page2.json`) built from the OData V2 JSON format. The first tick on your system is the proof.
 
 What an SAP administrator configures so dfe-fetcher can read an OData V2 entity set from S/4HANA (read-only, pull-mode).
 
