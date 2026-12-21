@@ -96,7 +96,7 @@ tracing = "0.1.45"
 metrics = ">=0.24.6, <0.25"
 
 tempfile = "3.27.0"
-metrics-util = { version = "0.21.0", features = ["debugging"] }
+metrics-util = { version = "0.20.4", features = ["debugging"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
