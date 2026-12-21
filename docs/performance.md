@@ -67,7 +67,7 @@ W1 is one REST response of B = 100 Azure Activity Log style events under a `valu
 | `outbound_batch_b100` | Each stamped row wrapped for its topic | json_at, stamped, outbound | 10,000 | 100 | batch | - | - | - | - | none | no | none |
 | `batch_batch_b100` | The rows buffered by the batcher and the batch taken | json_at, stamped, outbound, batched | 10,000 | 100 | batch | - | - | - | - | none | no | none |
 
-The arms run on one thread with no runtime. The pipeline state has no output and no dead-letter queue, so the stamp is the production `enrich_record_with` over a state that sends nothing. Outside every arm: the HTTP request and response, the pager, the CEL row rules, the checkpoint, and the emitter's send to the transports.
+The arms run on one thread with no runtime. The pipeline state has no output and no dead-letter queue, so the stamp is the production `enrich_record_with` over a state that sends nothing. Outside every arm: the HTTP request and response, the pager, the [CEL](https://cel.dev/) row rules, the checkpoint, and the emitter's send to the transports.
 
 W1 path files: `crates/rest/src/decode/mod.rs` (`Decoder::frame_page`), `crates/core/src/frame.rs` (`split_array`), `crates/fetcher/src/pipeline/mod.rs` (`enrich_record_with` and its stamp) and `crates/core/src/batch.rs` (`Batcher`).
 
