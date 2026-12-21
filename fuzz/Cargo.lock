@@ -1131,13 +1131,12 @@ dependencies = [
 
 [[package]]
 name = "dfe-clickhouse"
-version = "0.1.11"
+version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "459bcf7d97b2395e1894ef43a3024bbf0e89e97bb07776fd3ff626485c76c40d"
+checksum = "10706a82dd6d1190efdc164c50b647e737c09173990524e14166967ac6e967da"
 dependencies = [
  "bytes",
  "clickhouse",
- "futures-util",
  "serde",
  "thiserror 2.0.21",
  "tokio",

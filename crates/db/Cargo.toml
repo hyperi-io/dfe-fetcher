@@ -47,7 +47,7 @@ base64 = { workspace = true, optional = true }
 
 # rustls only, never native-tls.
 clickhouse = { version = "0.15.3", default-features = false, features = ["lz4", "rustls-tls"], optional = true }
-dfe-clickhouse = { version = "0.1.11", default-features = false, features = ["ext"], optional = true }
+dfe-clickhouse = { version = "0.1.12", default-features = false, features = ["ext"], optional = true }
 url = { workspace = true, optional = true }
 
 # Why `aws-auth` is off: docs/reference/db-drivers.md "Authentication". `compat-3-3-0` is demanded once default features are off.
