@@ -3,6 +3,41 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.4.63](https://github.com/hyperi-io/dfe-fetcher/compare/v1.4.62...v1.4.63) (2026-12-22)
+
+### What's Changed
+* fix(test): set memory limit in destinations-only readiness test by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/356
+* fix(ci): grant id-token write for release signing by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/355
+* fix(deps): move to scalo 2.14.68 by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/357
+* fix: mark every released source stable by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/360
+* fix(tls): take REST client TLS from scalo by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/361
+* fix(kafka): add allow_insecure_transport opt-in by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/362
+* fix(tls): move to scalo 2.14.73 and cnsa2 by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/363
+* fix(deps): move to scalo 2.14.74 and grippo 0.4.0 by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/364
+* fix(deps): move serde to 1.0.230 by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/365
+* fix(deps): use scalo 2.14.75 and per-origin token exchange clients by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/366
+* fix(frame): read CSV with grippo's CSV reader by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/367
+* perf: return an unchanged row without a copy by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/369
+* fix(security): cap fetcher input sizes by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/370
+* test(fuzz): add fetcher fuzz targets and a seed smoke test by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/371
+* fix: add an XML decoder to every fetcher intake by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/373
+* fix(deps): update redpandadata/redpanda Docker tag to v26.2.8 by @renovate[bot] in https://github.com/hyperi-io/dfe-fetcher/pull/374
+* fix: autoparse and move to scalo 2.14.81 and grippo 0.5.0 by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/375
+* fix(deps): move to grippo 0.5.1 by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/376
+* fix(deps): move to grippo 0.5.4 by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/377
+* fix: read non-UTF-8 tail paths and refuse a bad output.type by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/378
+* fix: remove dead code, use scalo helpers by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/380
+* fix: read xml, json and csv with grippo by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/379
+* fix(test): keep secret-derived values out of assert messages by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/381
+* fix(docs): redraw eight diagrams to the house style by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/382
+* test(bench): add the instr bench on bench-harness by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/383
+* fix(deps): take scalo 2.14.83 and grippo 0.5.7 by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/384
+* fix(docs): drop "shape" from REST profile docs by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/385
+* fix(docs): link CEL to cel.dev on the pages that name it by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/386
+* fix(deps): update testcontainers and its images by @renovate[bot] in https://github.com/hyperi-io/dfe-fetcher/pull/388
+* fix(deps): update rust-dependencies by @renovate[bot] in https://github.com/hyperi-io/dfe-fetcher/pull/387
+* fix(deps): move to scalo 2.14.84 and grippo 0.5.10 by @catinspace-au in https://github.com/hyperi-io/dfe-fetcher/pull/390
+
 ## [1.4.62](https://github.com/hyperi-io/dfe-fetcher/compare/v1.4.61...v1.4.62) (2026-12-01)
 
 ### What's Changed
