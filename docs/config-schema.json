@@ -325,7 +325,8 @@
       "$ref": "#/$defs/ScalingPressureConfig",
       "default": {
         "enabled": true,
-        "memory_gate_threshold": 0.8
+        "memory_gate_threshold": 0.8,
+        "runtime_feed": false
       }
     },
     "unwrap_nested_json": {
@@ -9686,6 +9687,11 @@
           "type": "number",
           "format": "double",
           "default": 0.8
+        },
+        "runtime_feed": {
+          "description": "Let `ServiceRuntime` feed the pressure from the process: the memory\nguard's reading into the memory gate and the `scaling_memory_pressure`\ngauge once a second, and whatever the app hands to\n`feed_component`, `feed_kafka_lag` and `feed_sink_circuit`.\n\nOff by default, because it changes what KEDA scales on. With it on,\nmemory at `memory_gate_threshold` of the limit serves 100.0, and an open\nsink circuit serves 0.0, which a service that never fed either did not.",
+          "type": "boolean",
+          "default": false
         }
       }
     },
