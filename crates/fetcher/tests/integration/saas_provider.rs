@@ -593,13 +593,49 @@ async fn crates_io_crate(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    registry_document(
+    let response = registry_document(
         &state,
         &format!("/api/v1/crates/{name}"),
         &name,
         &query,
         &headers,
-    )
+    );
+    if response.status() != StatusCode::OK || !query.contains_key("include") {
+        return response;
+    }
+    // As crates.io does: naming what to include leaves the versions out.
+    let mut document = state.lock().unwrap().script.documents[&name].clone();
+    document["versions"] = serde_json::Value::Null;
+    axum::Json(document).into_response()
+}
+
+/// `GET /api/v1/crates/{name}/versions`, a `per_page` slice at a time with
+/// `meta.next_page` as crates.io writes it.
+async fn crates_io_versions(
+    State(state): State<Shared>,
+    Path(name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let path = format!("/api/v1/crates/{name}/versions");
+    let response = registry_document(&state, &path, &name, &query, &headers);
+    if response.status() != StatusCode::OK {
+        return response;
+    }
+    let number = |key: &str| query.get(key).and_then(|v| v.parse::<usize>().ok());
+    let per_page = number("per_page").unwrap_or(10);
+    let seek = number("seek").unwrap_or(0);
+    let versions = state.lock().unwrap().script.documents[&name]["versions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let end = versions.len().min(seek + per_page);
+    let next_page = (end < versions.len()).then(|| format!("?per_page={per_page}&seek={end}"));
+    axum::Json(json!({
+        "versions": versions[seek.min(end)..end],
+        "meta": { "total": versions.len(), "next_page": next_page }
+    }))
+    .into_response()
 }
 
 async fn crates_io_summary(
@@ -944,6 +980,7 @@ pub async fn start() -> Provider {
         .route("/pypi/{package}/json", get(pypi_package))
         .route("/", get(pypi_root))
         .route("/api/v1/crates/{name}", get(crates_io_crate))
+        .route("/api/v1/crates/{name}/versions", get(crates_io_versions))
         .route("/api/v1/summary", get(crates_io_summary))
         .route("/oauth2/token", post(crowdstrike_token))
         .route("/alerts/queries/alerts/v2", get(crowdstrike_query))

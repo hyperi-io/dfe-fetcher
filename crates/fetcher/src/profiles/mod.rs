@@ -755,20 +755,29 @@ mod tests {
     }
 
     #[test]
-    fn crates_io_ships_as_one_document_per_crate_with_a_contact_user_agent() {
-        assert_registry_profile(
-            "crates_io",
-            "/api/v1/crates/{{ key }}",
-            "_dfe_fetcher_crate",
-            "/api/v1/summary",
-            "https://crates.io",
-        );
+    fn crates_io_ships_as_a_document_and_a_row_a_version_with_a_contact_user_agent() {
+        use dfe_fetcher_rest::profile::{DecoderKind, PagerStrategy};
+
         let profile = &shipped()["crates_io"];
+        let [metadata, versions] = profile.endpoints.as_slice() else {
+            panic!("two units: {:?}", profile.endpoints);
+        };
+        for (endpoint, unit, path) in [
+            (metadata, "metadata", "/api/v1/crates/{{ key }}"),
+            (versions, "versions", "/api/v1/crates/{{ key }}/versions"),
+        ] {
+            assert_eq!(endpoint.unit, unit);
+            assert_eq!(endpoint.path, path);
+            assert_eq!(endpoint.ignore_status, [404], "an unknown key is skipped");
+            assert_eq!(
+                profile.keyset_of(endpoint).and_then(|k| k.from.as_deref()),
+                Some("{{ vars.crates }}")
+            );
+        }
+        assert_eq!(profile.rows_of(metadata).decoder, DecoderKind::Document);
         assert_eq!(
-            profile
-                .keyset_of(&profile.endpoints[0])
-                .and_then(|k| k.from.as_deref()),
-            Some("{{ vars.crates }}")
+            profile.paginate_of(versions).strategy,
+            PagerStrategy::RequestPath
         );
         assert_eq!(
             profile.headers.get("User-Agent").map(String::as_str),
