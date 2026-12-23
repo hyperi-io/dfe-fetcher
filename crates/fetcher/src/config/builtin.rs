@@ -609,7 +609,7 @@ impl OnePasswordSourceConfig {
 }
 
 /// A public per-key registry block (PyPI, crates.io): no credential, the
-/// keys to watch as a var, the one `metadata` unit. Single-connection, so the
+/// keys to watch as a var, every unit the profile ships. Single-connection, so the
 /// connection id is the type name.
 fn registry_instance(
     profile: &'static str,
@@ -636,7 +636,11 @@ fn registry_instance(
                 topic,
                 filter,
                 interval_secs,
-                services: vec!["metadata"],
+                services: crate::profiles::shipped()[profile]
+                    .endpoints
+                    .iter()
+                    .map(|endpoint| endpoint.unit.as_str())
+                    .collect(),
             },
             InstanceAuth::default(),
             vars,

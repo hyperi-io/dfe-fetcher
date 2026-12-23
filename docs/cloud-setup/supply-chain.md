@@ -23,7 +23,7 @@ drift - the classic indicators of a hijacked package.
 | Source | Endpoint(s) | Record unit | Auth |
 |--------|-------------|-------------|--------|
 | `pypi` | `https://pypi.org/pypi/<package>/json` | one record per package | no credentials |
-| `crates_io` | `https://crates.io/api/v1/crates/<name>` | one record per crate | no credentials |
+| `crates_io` | `https://crates.io/api/v1/crates/<name>` then `.../<name>/versions` | one record per crate (without its versions) and one per version | no credentials |
 | `go_modules` | `https://proxy.golang.org/<module>/@v/list` then `.../@v/<version>.info` | one record per module (the first 100 versions of the list, and their info) | no credentials |
 
 There is NO authentication for any of these sources. There are no API
