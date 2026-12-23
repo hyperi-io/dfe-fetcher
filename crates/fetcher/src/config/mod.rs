@@ -30,6 +30,7 @@
 
 pub mod builtin;
 pub mod resolve;
+mod unknown;
 
 pub use builtin::{Block, BuiltinInstance, REGISTRY};
 
@@ -193,7 +194,7 @@ pub struct Config {
     #[serde(skip)]
     pub config_path: Option<String>,
 
-    /// Dotted path of every key the file names that no field takes (set by the
+    /// Every top-level key of the file that no section is called (set by the
     /// loader, not deserialized). The loader runs before the logger exists, so
     /// it keeps them here for [`report_unknown_keys`](Self::report_unknown_keys).
     #[serde(skip)]
@@ -443,49 +444,41 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns an error when the file cannot be read or parsed, or an environment override does not deserialise.
+    /// Returns an error when the file cannot be read or parsed, a section of it
+    /// has a key nothing reads, or an environment override does not deserialise.
     pub fn load_from_file(path: &str) -> Result<Self> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| Error::Config(format!("failed to read config file: {e}")))?;
 
-        let (mut config, unknown) = Self::parse_yaml(&content, path)?;
+        let (mut config, ignored) = Self::parse_yaml(&content, path)?;
+        let unread = unknown::unread(&content, path, &ignored)?;
+        if !unread.nested.is_empty() {
+            return Err(Error::Config(format!(
+                "unknown config key `{}` in {path}: nothing reads it, check its spelling",
+                unread.nested.join("`, `")
+            )));
+        }
         apply_nested_env(&mut config)?;
         config.apply_flat_env("DFE_FETCHER");
         // After the env merge: it round-trips the config through serde, which
         // drops every `#[serde(skip)]` field.
         config.config_path = Some(path.to_string());
-        config.unknown_keys = unknown;
+        config.unknown_keys = unread.top_level;
         Ok(config)
     }
 
-    /// The keys the file named that no field takes, inside a section: a
-    /// misspelt key does nothing. A top-level one may be a section the scalo
-    /// runtime reads, so it is not listed.
-    pub fn misspelt_keys(&self) -> impl Iterator<Item = &str> {
-        self.unknown_keys
-            .iter()
-            .map(String::as_str)
-            .filter(|key| key.contains('.'))
-    }
-
-    /// Log every key the file named that no field takes: a nested one at WARN,
-    /// because a misspelt key does nothing, and a top-level one at INFO, because
-    /// it may be a section the scalo runtime reads.
+    /// Warn of every top-level key the file names that no section is called.
     ///
     /// The loader only records them, since it runs before the logger exists, so
     /// each caller that has a logger reports the config it loaded.
     pub fn report_unknown_keys(&self) {
         let path = self.config_path.as_deref().unwrap_or_default();
         for key in &self.unknown_keys {
-            if key.contains('.') {
-                tracing::warn!(
-                    key,
-                    path,
-                    "unknown config key ignored -- check its spelling; it does nothing"
-                );
-            } else {
-                tracing::info!(key, path, "top-level config key left to the runtime");
-            }
+            tracing::warn!(
+                key,
+                path,
+                "unknown config section ignored -- check its spelling; it does nothing"
+            );
         }
     }
 
@@ -4268,6 +4261,7 @@ pub enum ObjectStoreBackendConfig {
 
 /// S3 backend configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct S3BackendConfig {
     /// AWS region for SigV4 signing + endpoint construction.
     pub region: String,
@@ -4302,6 +4296,7 @@ pub struct S3BackendConfig {
 
 /// One bucket to tail, plus its prefixes.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ObjectStoreBucket {
     /// Bucket name.
     pub bucket: String,
@@ -4312,6 +4307,7 @@ pub struct ObjectStoreBucket {
 
 /// One prefix to tail, plus its format and routing.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ObjectStorePrefix {
     /// Object key prefix (may be empty to scan the whole bucket).
     #[serde(default)]
@@ -6501,11 +6497,89 @@ kafka:
         assert_eq!(unknown.len(), 3, "{unknown:?}");
     }
 
-    /// The loader keeps each misspelt key on the config for `report_unknown_keys`,
-    /// with or without an env override, which round-trips the config through
-    /// serde and drops every `#[serde(skip)]` field.
+    /// A key nothing reads inside a section refuses the load by its path,
+    /// whichever section it is in.
     #[test]
-    fn the_loader_keeps_a_misspelt_typed_key_through_the_env_merge() {
+    fn a_misspelt_key_inside_a_section_refuses_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let path_text = path.to_str().unwrap();
+        for (yaml, key) in [
+            (
+                "sources:\n  okta:\n    enabeld: true\n",
+                "sources.okta.enabeld",
+            ),
+            (
+                "scheduler:\n  intervals_secs: 3\n",
+                "scheduler.intervals_secs",
+            ),
+            ("metrics:\n  adress: x\n", "metrics.adress"),
+            (
+                "metrics:\n  otel:\n    endpont: x\n",
+                "metrics.otel.endpont",
+            ),
+            ("scaling:\n  enabeld: true\n", "scaling.enabeld"),
+            (
+                "output:\n  kafka:\n    brokerz: []\n",
+                "output.kafka.brokerz",
+            ),
+            ("kafka:\n  tls:\n    enabeld: true\n", "kafka.tls.enabeld"),
+            ("dlq:\n  file:\n    max_filez: 3\n", "dlq.file.max_filez"),
+            (
+                "sources:\n  object_store:\n    backends:\n      - provider: s3\n        \
+                 region: r\n        regoin: r\n        buckets: []\n",
+                "regoin",
+            ),
+            (
+                "sources:\n  object_store:\n    backends:\n      - provider: s3\n        \
+                 region: r\n        buckets:\n          - bucket: b\n            \
+                 prefixes: []\n            prefxes: []\n",
+                "prefxes",
+            ),
+            (
+                "sources:\n  object_store:\n    backends:\n      - provider: s3\n        \
+                 region: r\n        buckets:\n          - bucket: b\n            \
+                 prefixes:\n              - format: jsonl\n                \
+                 source_tag: s\n                topik: t\n",
+                "topik",
+            ),
+        ] {
+            std::fs::write(&path, yaml).unwrap();
+            with_env(&[], || {
+                let error = Config::load_from_file(path_text)
+                    .expect_err(key)
+                    .to_string();
+                assert!(error.contains(&format!("`{key}`")), "{key}: {error}");
+            });
+        }
+    }
+
+    /// scalo reads the same file, so its own keys load and are not reported.
+    #[test]
+    fn scalos_keys_load_without_a_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "metrics:\n  address: 0.0.0.0:9090\n  namespace: probe\n  \
+             otel:\n    enabled: true\n    endpoint: http://collector:4318\n  \
+             update_interval_secs: 5\n\
+             logger:\n  level: info\nmemory: {}\nversion_check:\n  enabled: false\n\
+             kafka:\n  tls:\n    enabled: true\n    trust: platform\n\
+             dlq:\n  file:\n    max_files: 3\n    rotation: daily\n",
+        )
+        .unwrap();
+        with_env(&[], || {
+            let config = Config::load_from_file(path.to_str().unwrap()).unwrap();
+            assert_eq!(config.unknown_keys, [] as [String; 0]);
+        });
+    }
+
+    /// The loader keeps a misspelt section on the config for
+    /// `report_unknown_keys`, with or without an env override, which round-trips
+    /// the config through serde and drops every `#[serde(skip)]` field.
+    #[test]
+    fn the_loader_keeps_a_misspelt_section_through_the_env_merge() {
         let cases: &[(&str, &[(&str, &str)])] = &[
             ("no env", &[]),
             (
@@ -6516,12 +6590,12 @@ kafka:
         ];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
-        std::fs::write(&path, "sources:\n  okta:\n    enabeld: true\n").unwrap();
+        std::fs::write(&path, "schedular:\n  default_interval_secs: 60\n").unwrap();
         let path = path.to_str().unwrap();
         for (label, env) in cases {
             with_env(env, || {
                 let cfg = Config::load_from_file(path).unwrap();
-                assert_eq!(cfg.unknown_keys, ["sources.okta.enabeld"], "{label}");
+                assert_eq!(cfg.unknown_keys, ["schedular"], "{label}");
                 assert_eq!(cfg.config_path.as_deref(), Some(path), "{label}");
             });
         }
@@ -6581,16 +6655,25 @@ kafka:
         }
     }
 
-    /// Inside the fetcher's own sections, the shipped example config names only
-    /// keys the fetcher reads. Top-level `version_check` is the runtime's.
+    /// The shipped example config and every config the suite generates for the
+    /// fetcher load, with nothing in them unread.
     #[test]
-    fn the_example_config_has_no_unknown_keys() {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.yaml");
-        let content = std::fs::read_to_string(&path).unwrap();
-        let (_, unknown) = Config::parse_yaml(&content, "config.example.yaml").unwrap();
-        let nested: Vec<_> = unknown.iter().filter(|k| k.contains('.')).collect();
-        assert!(nested.is_empty(), "config.example.yaml: {nested:?}");
+    fn no_shipped_or_generated_config_has_an_unread_key() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for name in [
+            "../../config.example.yaml",
+            "tests/fixtures/deployed/engine-compiled.yaml",
+            "tests/fixtures/deployed/engine-default.yaml",
+            "tests/fixtures/deployed/engine-production.yaml",
+            "tests/fixtures/deployed/chart-render.yaml",
+        ] {
+            let path = root.join(name);
+            with_env(&[], || {
+                let config = Config::load_from_file(path.to_str().unwrap())
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(config.unknown_keys, [] as [String; 0], "{name}");
+            });
+        }
     }
 
     #[test]
