@@ -32,6 +32,7 @@ use crate::cursor::{CursorStore, CursorValue};
 use crate::driver::Driver;
 use crate::error::Error;
 use crate::metrics::Metrics;
+use crate::permit::TickPermit;
 use dfe_fetcher_core::{FetchWindow, SourceMaturity};
 use scalo::secrets::CredentialError;
 
@@ -299,16 +300,12 @@ impl Scheduler {
                     }
                 }
 
-                // Acquire concurrency permit
-                let permit = match semaphore.acquire().await {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        warn!(source = label, "Semaphore closed, stopping");
-                        break;
-                    }
+                let Some(permit) =
+                    TickPermit::acquire(Arc::clone(&semaphore), Arc::clone(&metrics)).await
+                else {
+                    warn!(source = label, "Semaphore closed, stopping");
+                    break;
                 };
-
-                metrics.inc_active_fetches();
                 let next_tick = Duration::from_secs(base_secs + jitter);
 
                 // Read cursor to compute fetch window. Lowering
@@ -332,7 +329,6 @@ impl Scheduler {
                     // Logged, debounced by cause, where it is built.
                     Err(_) => {
                         metrics.inc_fetches_error_for(label);
-                        metrics.dec_active_fetches();
                         drop(permit);
                         if wait_for_next_tick(&shutdown, next_tick, label).await {
                             break;
@@ -352,7 +348,7 @@ impl Scheduler {
                 );
 
                 let fetch_start = std::time::Instant::now();
-                match driver.run_tick(Some(&window)).await {
+                match permit.run(Box::pin(driver.run_tick(Some(&window)))).await {
                     Ok(report) => {
                         let fetch_duration = fetch_start.elapsed();
                         let fetch_duration_ms = fetch_duration.as_millis();
@@ -420,7 +416,6 @@ impl Scheduler {
                     }
                 }
 
-                metrics.dec_active_fetches();
                 drop(permit);
 
                 // Sleep until next fetch cycle (interval re-computed per tick)
@@ -3518,5 +3513,178 @@ mod tests {
             })),
             "oversize_page"
         );
+    }
+
+    /// A unit that yields one row, then a unit that counts when it is asked
+    /// for more.
+    struct OneRowThenMore {
+        units: Vec<UnitSpec>,
+        asked_again: Arc<AtomicU64>,
+    }
+
+    impl RowSource for OneRowThenMore {
+        fn name(&self) -> &'static str {
+            "held"
+        }
+        fn maturity(&self) -> SourceMaturity {
+            SourceMaturity::Alpha
+        }
+        fn units(&self) -> &[UnitSpec] {
+            &self.units
+        }
+        fn rows<'a>(&'a self, tick: TickCtx<'a>) -> RowStream<'a> {
+            if &*tick.unit.name == "first" {
+                let row = dfe_fetcher_core::Row {
+                    payload: bytes::Bytes::from_static(b"{}"),
+                    mark: None,
+                };
+                return futures::stream::iter([Ok(row)]).boxed();
+            }
+            futures::stream::once(async {
+                self.asked_again.fetch_add(1, Ordering::SeqCst);
+            })
+            .filter_map(|()| async { None })
+            .boxed()
+        }
+        fn probe(&self) -> BoxFuture<'_, dfe_fetcher_core::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A unit whose fetch lasts until the test lets it go.
+    struct Gated {
+        units: Vec<UnitSpec>,
+        started: Arc<AtomicU64>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl RowSource for Gated {
+        fn name(&self) -> &'static str {
+            "gated"
+        }
+        fn maturity(&self) -> SourceMaturity {
+            SourceMaturity::Alpha
+        }
+        fn units(&self) -> &[UnitSpec] {
+            &self.units
+        }
+        fn rows<'a>(&'a self, _tick: TickCtx<'a>) -> RowStream<'a> {
+            futures::stream::once(async {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                self.gate.acquire().await.unwrap().forget();
+            })
+            .filter_map(|()| async { None })
+            .boxed()
+        }
+        fn probe(&self) -> BoxFuture<'_, dfe_fetcher_core::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A tick whose output holds its batch gives its concurrency permit to the
+    /// next source, and takes one back before it asks its provider for more.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_flush_gives_its_permit_up_until_it_fetches_again() {
+        use crate::output::OutputManager;
+        use scalo::transport::{
+            MemoryConfig, MemoryTransport, SendResult, TransportReceiver, TransportSender,
+        };
+
+        let mut cfg = test_config_no_jitter();
+        cfg.scheduler.default_interval_secs = 3600;
+        let shared = SharedConfig::new(cfg);
+        let metrics = Arc::new(Metrics::new());
+        let full = Arc::new(
+            MemoryTransport::new(&MemoryConfig {
+                buffer_size: 1,
+                ..MemoryConfig::default()
+            })
+            .expect("memory transport"),
+        );
+        let filled = full.send("filler", bytes::Bytes::from_static(b"{}")).await;
+        assert!(matches!(filled, SendResult::Ok), "{filled:?}");
+        let state = Arc::new(PipelineState::for_tests(
+            shared.clone(),
+            Arc::clone(&metrics),
+            Some(OutputManager::memory(Arc::clone(&full))),
+        ));
+        let asked_again = Arc::new(AtomicU64::new(0));
+        let held = Arc::new(Driver::new(DriverParts {
+            shape: Shape::Custom(Box::new(OneRowThenMore {
+                units: vec![
+                    UnitSpec::new("first", UnitShape::Incremental, "t"),
+                    UnitSpec::new("second", UnitShape::Incremental, "t"),
+                ],
+                asked_again: Arc::clone(&asked_again),
+            })),
+            connection_id: "held".into(),
+            instance_id: "inst".into(),
+            shared_config: shared.clone(),
+            emitter: Emitter::new(Arc::clone(&state), Arc::clone(&metrics), 4),
+            pressure: None,
+            memory_guard: Arc::clone(state.memory_guard()),
+            checkpoints: None,
+            metrics: Arc::clone(&metrics),
+            shutdown: CancellationToken::new(),
+        }));
+        let started = Arc::new(AtomicU64::new(0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let other = driver_over(
+            &shared,
+            &metrics,
+            "gated",
+            Box::new(Gated {
+                units: vec![UnitSpec::new("unit", UnitShape::Incremental, "t")],
+                started: Arc::clone(&started),
+                gate: Arc::clone(&gate),
+            }),
+        );
+        let scheduler = Scheduler::new(
+            &SchedulerConfig {
+                default_interval_secs: 3600,
+                max_concurrent_fetches: 1,
+                jitter_percent: 0,
+            },
+            shared.clone(),
+            None,
+            "inst".into(),
+        );
+        let shutdown = CancellationToken::new();
+        let ready: ReadyFn = Arc::new(|| true);
+        let spawn = |driver, interval| {
+            scheduler.spawn_source_task(
+                driver,
+                Some(interval),
+                Arc::clone(&metrics),
+                shutdown.clone(),
+                Arc::clone(&ready),
+            )
+        };
+
+        let _held = spawn(held, 1);
+        let _other = spawn(other, 2);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "the other source fetches while the first is held"
+        );
+
+        let mut landed = 0;
+        while landed < 2 {
+            landed += full.recv(10).await.expect("recv").records.len();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(
+            asked_again.load(Ordering::SeqCst),
+            0,
+            "no more is asked of the provider while the permit is taken"
+        );
+
+        gate.add_permits(1);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(asked_again.load(Ordering::SeqCst), 1);
+        shutdown.cancel();
     }
 }

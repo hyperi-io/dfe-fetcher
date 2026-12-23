@@ -12,10 +12,12 @@
 # block maps onto an instance of this profile at load, so its config surface
 # is unchanged.
 #
-# One unit, one request per crate: the whole document (versions, owners,
-# yanks, downloads) is the row, stamped with the crate it was asked for as
-# `_dfe_fetcher_crate`. A crate the registry does not know answers 404 and
-# is skipped; the others still land. The scheduler's window plays no part.
+# Two units per crate, every row stamped with the crate it was asked for as
+# `_dfe_fetcher_crate`: `metadata` is the crate's document without its
+# versions list, and `versions` is one row a version, so a crate of any age
+# stays under the record size limit. A crate the registry does not know
+# answers 404 and is skipped; the others still land. The scheduler's window
+# plays no part.
 profile: crates_io
 maturity: stable
 base_url: "{{ vars.api_url }}"
@@ -27,6 +29,9 @@ headers:
   User-Agent: "dfe-fetcher (https://github.com/hyperi-io/dfe-fetcher)"
 retry:
   never_retry: [401, 403]
+# The registry's data-access policy allows one request a second.
+defaults:
+  rate: { requests_per_sec: 1 }
 # The registry summary: reachability, nothing to authenticate.
 probe:
   path: /api/v1/summary
@@ -36,7 +41,21 @@ vars:
 endpoints:
   - unit: metadata
     path: "/api/v1/crates/{{ key }}"
+    # Naming what to include leaves the versions list out.
+    query: { include: "keywords,categories" }
     rows: { decoder: document }
+    construct:
+      keyset:
+        from: "{{ vars.crates }}"
+    ignore_status: [404]
+    add_fields:
+      _dfe_fetcher_crate: "{{ key }}"
+  - unit: versions
+    path: "/api/v1/crates/{{ key }}/versions"
+    query: { per_page: "100" }
+    rows: { decoder: json_at, at: "/versions" }
+    paginate: { strategy: request_path, from: "body:/meta/next_page" }
+    max_pages: 100
     construct:
       keyset:
         from: "{{ vars.crates }}"
