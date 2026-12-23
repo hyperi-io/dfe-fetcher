@@ -26,7 +26,10 @@
 //! since an intake record has no upstream copy, and then given up. The batch
 //! keeps its memory lease while held, so the memory brake stops new fetches,
 //! and each pass that leaves records held counts one in
-//! `transport_backpressured_total{transport="output"}`. An intake that
+//! `transport_backpressured_total{transport="output"}`. A batch still held
+//! after a few seconds gives up its tick's place under
+//! `scheduler.max_concurrent_fetches`, and a wait an output asks for is taken
+//! in place of the doubling one, up to the same ceiling. An intake that
 //! answers a waiting client sends once instead ([`Emitter::emit_once`]). A row
 //! enrichment refused (it opens as a JSON object the stamp cannot reach) is
 //! never sent: it is dead-lettered the same way, or dropped and counted under
@@ -60,11 +63,14 @@ use dfe_fetcher_core::batch::{Batch, Outbound, Tenancy};
 use crate::error::{Error, Result};
 use crate::metrics::{DroppedDeadLetter, Metrics};
 use crate::output::Taken;
+use crate::permit;
 use crate::pipeline::{DeadLetter, DeadLettered, PipelineState};
 
 /// The wait before a held subset is re-sent: 200 ms doubling to 5 s, spread by scalo's jitter.
 const BACKPRESSURE_BACKOFF: Backoff =
     Backoff::new(Duration::from_millis(200), Duration::from_secs(5));
+/// How long a batch is held before its tick gives up its concurrency permit.
+const PERMIT_KEPT_FOR: Duration = Duration::from_secs(5);
 /// How long a held subset is still re-sent once shutdown is signalled.
 const SHUTDOWN_RESEND_FOR: Duration = Duration::from_secs(6);
 /// How long a batch is held before it is warned of, and the least time between two such warnings.
@@ -223,6 +229,10 @@ impl Emitter {
         while !pending.is_empty() {
             let before = pending.len();
             pending = self.send_round(pending, &mut report, &mut usage).await?;
+            let asked = pending
+                .iter_mut()
+                .filter_map(|(_, taken)| taken.take_wait())
+                .max();
             attempts += 1;
             if pending.is_empty() {
                 break;
@@ -232,13 +242,16 @@ impl Emitter {
                 failures = 0;
             }
             failures = failures.saturating_add(1);
-            let backoff = BACKPRESSURE_BACKOFF.delay(failures);
+            let backoff = BACKPRESSURE_BACKOFF.next_delay(failures, asked);
             self.metrics.inc_transport_backpressured();
             if hold == Hold::Once {
                 return Err(Error::Backpressured(format!(
                     "{} of {total} records refused",
                     pending.len(),
                 )));
+            }
+            if held_since.elapsed() >= PERMIT_KEPT_FOR {
+                permit::give_up();
             }
             if held_since.elapsed() >= Duration::from_millis(HELD_WARN_EVERY_MS)
                 && scalo::logger::log_debounced(&HELD_WARNED_AT, HELD_WARN_EVERY_MS)

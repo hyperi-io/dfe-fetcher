@@ -48,6 +48,7 @@ pub mod ingest;
 pub mod json_unwrap;
 pub mod metrics;
 pub mod output;
+mod permit;
 pub mod pipeline;
 pub mod profiles;
 pub mod scheduler;

@@ -20,6 +20,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use scalo::transport::{
@@ -73,7 +74,11 @@ fn classify_fatal(what: &str, e: &TransportError) -> Error {
 /// re-send of a held record goes only to the rest. A route names at most
 /// [`crate::config::MAX_ROUTE_DESTINATIONS`] destinations, so every position fits.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Taken(u64);
+pub struct Taken {
+    outputs: u64,
+    /// The longest wait an output asked for since it was last read.
+    wait: Option<Duration>,
+}
 
 const _: () = assert!(crate::config::MAX_ROUTE_DESTINATIONS <= 64);
 
@@ -86,11 +91,20 @@ impl Taken {
     }
 
     fn has(self, position: usize) -> bool {
-        self.0 & Self::bit(position) != 0
+        self.outputs & Self::bit(position) != 0
     }
 
     fn mark(&mut self, position: usize) {
-        self.0 |= Self::bit(position);
+        self.outputs |= Self::bit(position);
+    }
+
+    fn ask_wait(&mut self, wait: Duration) {
+        self.wait = self.wait.max(Some(wait));
+    }
+
+    /// The longest wait an output asked for since the last call.
+    pub(crate) fn take_wait(&mut self) -> Option<Duration> {
+        self.wait.take()
     }
 }
 
@@ -137,7 +151,7 @@ impl OutputTransport {
     /// `payload` is a [`Bytes`] (scalo's `TransportSender::send` takes it by
     /// value); it is ref-counted, so the per-transport clone in `send_all` is
     /// cheap (no buffer copy).
-    async fn send(&self, key: &str, payload: Bytes) -> Result<()> {
+    async fn send(&self, key: &str, payload: Bytes, taken: &mut Taken) -> Result<()> {
         let start = std::time::Instant::now();
 
         trace!(
@@ -161,46 +175,7 @@ impl OutputTransport {
         )
         .record(elapsed.as_secs_f64());
 
-        match result {
-            SendResult::Ok => {
-                trace!(
-                    transport = self.name(),
-                    topic = key,
-                    duration_ms = elapsed.as_millis(),
-                    "Record produced successfully"
-                );
-                Ok(())
-            }
-            SendResult::Backpressured => {
-                debug!(
-                    transport = self.name(),
-                    topic = key,
-                    "Transport backpressured -- caller holds the batch"
-                );
-                Err(Error::Backpressured(format!(
-                    "{} transport backpressured",
-                    self.name()
-                )))
-            }
-            SendResult::RetryAfter(wait) => Err(Error::Backpressured(format!(
-                "{} transport asked for a {} ms wait",
-                self.name(),
-                wait.as_millis()
-            ))),
-            SendResult::Reject(e) => Err(Error::TransportRecord(format!(
-                "{} transport rejected the record: {e}",
-                self.name()
-            ))),
-            SendResult::Fatal(e) => Err(classify_fatal("transport fatal", &e)),
-            SendResult::FilteredDlq => {
-                debug!(
-                    transport = self.name(),
-                    topic = key,
-                    "Message matched outbound filter -- routing to DLQ"
-                );
-                Err(Error::TransportRecord("filtered to DLQ".into()))
-            }
-        }
+        send_outcome(self.name(), key, elapsed, result, taken)
     }
 
     /// What this transport's `Ok` proves about delivery.
@@ -237,6 +212,56 @@ impl OutputTransport {
             Self::Kafka(t) => t.name(),
             Self::Grpc(t) => t.name(),
             Self::Memory(t) => t.name(),
+        }
+    }
+}
+
+/// What the caller does with `result`, noting in `taken` a wait the output asked for.
+fn send_outcome(
+    name: &'static str,
+    key: &str,
+    elapsed: Duration,
+    result: SendResult,
+    taken: &mut Taken,
+) -> Result<()> {
+    match result {
+        SendResult::Ok => {
+            trace!(
+                transport = name,
+                topic = key,
+                duration_ms = elapsed.as_millis(),
+                "Record produced successfully"
+            );
+            Ok(())
+        }
+        SendResult::Backpressured => {
+            debug!(
+                transport = name,
+                topic = key,
+                "Transport backpressured -- caller holds the batch"
+            );
+            Err(Error::Backpressured(format!(
+                "{name} transport backpressured"
+            )))
+        }
+        SendResult::RetryAfter(wait) => {
+            taken.ask_wait(wait);
+            Err(Error::Backpressured(format!(
+                "{name} transport asked for a {} ms wait",
+                wait.as_millis()
+            )))
+        }
+        SendResult::Reject(e) => Err(Error::TransportRecord(format!(
+            "{name} transport rejected the record: {e}"
+        ))),
+        SendResult::Fatal(e) => Err(classify_fatal("transport fatal", &e)),
+        SendResult::FilteredDlq => {
+            debug!(
+                transport = name,
+                topic = key,
+                "Message matched outbound filter -- routing to DLQ"
+            );
+            Err(Error::TransportRecord("filtered to DLQ".into()))
         }
     }
 }
@@ -416,7 +441,10 @@ impl OutputManager {
                 SendResult::FilteredDlq => {
                     refused.push(format!("destination {destination}: filtered to DLQ"));
                 }
-                SendResult::Backpressured | SendResult::RetryAfter(_) => {
+                waiting @ (SendResult::Backpressured | SendResult::RetryAfter(_)) => {
+                    if let SendResult::RetryAfter(wait) = waiting {
+                        taken.ask_wait(wait);
+                    }
                     backpressured.get_or_insert_with(|| {
                         Error::Backpressured(format!("destination {destination} backpressured"))
                     });
@@ -483,7 +511,7 @@ impl OutputManager {
                 continue;
             }
             // Cheap ref-counted clone per transport (no buffer copy).
-            let sent = transport.send(key, payload.clone()).await;
+            let sent = transport.send(key, payload.clone(), taken).await;
             if sent.is_ok() {
                 taken.mark(position);
             }
@@ -748,6 +776,24 @@ fn batch_size_under_ceiling(
 mod tests {
     use super::*;
     use crate::config::*;
+
+    /// A wait an output asks for holds the record, and the longest one is kept
+    /// until the emitter reads it.
+    #[test]
+    fn a_wait_an_output_asks_for_is_kept_until_read() {
+        let mut taken = Taken::default();
+        for secs in [7, 3] {
+            let asked = SendResult::RetryAfter(Duration::from_secs(secs));
+            let outcome = send_outcome("kafka", "t", Duration::ZERO, asked, &mut taken);
+            assert!(
+                matches!(outcome, Err(Error::Backpressured(_))),
+                "{outcome:?}"
+            );
+        }
+
+        assert_eq!(taken.take_wait(), Some(Duration::from_secs(7)));
+        assert_eq!(taken.take_wait(), None);
+    }
 
     /// The record faults rdkafka names (as scalo carries them in its send
     /// error text) and tonic's oversize wording are per-record; everything
