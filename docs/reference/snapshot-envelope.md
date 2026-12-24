@@ -29,7 +29,7 @@ with `shape: dump` (a REST profile dump, a `sources.db` dump store, a
 ## Frames
 
 | `kind` | When | Has |
-|--------|------|---------|
+| --- | --- | --- |
 | `begin` | First frame of a dump, buffered before the first row is polled | Nothing beyond the common fields |
 | `row` | One provider record | `record`, the record as the provider sent it |
 | `oversize` | A record that exceeded the transport limit, replaced by a stub | `bytes`, the size of the record not sent. `row_key`, its identity per the unit's `row_key` when it had one |
@@ -40,7 +40,7 @@ with `shape: dump` (a REST profile dump, a `sources.db` dump store, a
 Every frame has the head. The kind-specific fields follow it.
 
 | Field | Every frame | Meaning |
-|-------|-------------|---------|
+| --- | --- | --- |
 | `kind` | yes | `begin`, `row`, `oversize` or `end` |
 | `snapshot_id` | yes | UUIDv7 minted at `snapshot_at`. The dump this frame belongs to |
 | `snapshot_at` | yes | when the dump started, RFC 3339 with milliseconds |
@@ -68,7 +68,7 @@ example config), and a dropped row is never a hole.
 ## Scope and topics
 
 | Source | One snapshot covers | Opened |
-|-------|---------------------|--------|
+| --- | --- | --- |
 | REST profile dump (`shape: dump`) | one tick of one unit | before the first row, so an empty store lands as an empty snapshot (`begin` then `end` with `row_count` 0) |
 | `sources.db` dump store | one tick of one store | before the first row, likewise |
 | `sources.file` dump unit | one file | at the file's first row. Closed -- `end`, flush, checkpoint -- when the next file starts, so an idle tick publishes nothing and a bad file leaves the files before it complete and committed |
@@ -114,7 +114,7 @@ order (stubs counted for completeness and excluded from the rows).
 ## Metrics
 
 | Metric | Labels | Meaning |
-|--------|--------|---------|
+| --- | --- | --- |
 | `dfe_fetcher_snapshots_total` | `store`, `status` (`complete`, `aborted`) | snapshots closed with an `end`, and dump ticks that failed before one |
 | `dfe_fetcher_snapshot_rows_total` | `store` | `row` frames emitted |
 | `dfe_fetcher_snapshot_rows_oversize_total` | `store` | `oversize` stubs emitted |

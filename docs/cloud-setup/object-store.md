@@ -59,7 +59,7 @@ targets the `/*` object ARN. Pointing both at `/*` is the most common
 mistake - `ListBucket` then silently fails.
 
 | Action | Resource ARN | Why |
-|--------|--------------|-----|
+| --- | --- | --- |
 | `s3:ListBucket` | `arn:aws:s3:::my-log-bucket` | List object keys + last-modified under each prefix |
 | `s3:ListBucketMultipartUploads` | `arn:aws:s3:::my-log-bucket` | Hold the listing behind uploads still in progress (see Multipart Uploads) |
 | `s3:GetObject` | `arn:aws:s3:::my-log-bucket/*` | Download each object body |
@@ -187,7 +187,7 @@ sources:
 Field reference (S3 backend):
 
 | Field | Meaning |
-|-------|---------|
+| --- | --- |
 | `provider` | `s3` |
 | `region` | AWS region for SigV4 signing and endpoint construction |
 | `access_key_id`, `secret_access_key` | Static credentials, each an inline value, an `env:VAR` spec, or a `vault:` spec |

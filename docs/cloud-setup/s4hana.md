@@ -29,7 +29,7 @@ The source is the shipped `s4hana` profile (`crates/fetcher/profiles/s4hana.yaml
 Read access to the entity set is all it needs. dfe-fetcher sends GET and nothing else.
 
 | Path | Credential | Where it is created |
-|------|------------|---------------------|
+| --- | --- | --- |
 | Basic | A communication user's name and password | Public cloud: Maintain Communication Users, then a communication system and arrangement ([SAP's guide](https://help.sap.com/doc/6ce62b6bdda340ffbeae3f138c3cb71b/SHIP/en-US/Set_Up_Authentication_for_SAP_S4HANA_Cloud_Extensions.pdf), section 3) |
 | OAuth2 client credentials | A client id and secret | SAP's pages for this flow did not load for us, so the token path below is unconfirmed. Community posts show `/sap/bc/sec/oauth2/token` on private cloud and on-premise (client registered in `SOAUTH2`), and `/sap/public/bc/sec/oauth2/token` on a public cloud `-api` host |
 

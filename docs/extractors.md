@@ -381,7 +381,7 @@ flowchart LR
 A profile that needs a signer, a lister, a row builder or a paging quirk adds a hook on the matching axis in `crates/rest` and stays a profile.
 
 | Criterion | REST profile | Container | Vector |
-|-----------|--------------|-----------|--------|
+| --- | --- | --- | --- |
 | A plain REST or JSON API | Yes | - | - |
 | A mature tool in another language does the job | - | Yes | - |
 | Vector has a native source for it | - | - | Yes |
@@ -390,7 +390,7 @@ A profile that needs a signer, a lister, a row builder or a paging quirk adds a 
 | Wanted: checkpoint after ack, the snapshot envelope, the memory brake | Yes | - | - |
 
 | Source | Mode | Reason |
-|--------|------|--------|
+| --- | --- | --- |
 | AWS CloudTrail | Profile | JSON API signed with the `sigv4` auth mode |
 | Azure Activity Log | Profile | REST API paged by `nextLink` |
 | M365 Audit Log | Profile | A prelude, a paged content list and a manifest per blob |

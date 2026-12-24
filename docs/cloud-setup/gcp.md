@@ -52,7 +52,7 @@ with a Logging Query Language filter, and `scc` reads
 Grant what you need and no more. All roles are read-only.
 
 | Service(s) | IAM Role | Scope | Notes |
-|------------|----------|-------|-------|
+| --- | --- | --- | --- |
 | `admin_activity`, `system_event`, `policy_denied`, `vpc_flow_logs`, `dns_queries`, `cloud_logging` | `roles/logging.viewer` | Project | Reads the `_Required`/`_Default` buckets, excluding Data Access logs |
 | `data_access`, `storage_access` | `roles/logging.privateLogViewer` | Project | REQUIRED for Data Access audit logs - `roles/logging.viewer` alone CANNOT read them |
 | `scc` | `roles/securitycenter.findingsViewer` | Organisation | Needs SCC activated, and `organization_id` in the service config |

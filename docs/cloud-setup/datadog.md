@@ -67,7 +67,7 @@ An organisation on any other site needs a different one -- see the site table be
 ## Required Permissions
 
 | Unit | Endpoint | Permission | In by default |
-|------|----------|------------|---------------|
+| --- | --- | --- | --- |
 | `audit_events` | `GET /api/v2/audit/events` | **Audit Trail Read** (`audit_logs_read`), under Compliance | Datadog Admin Role |
 | `security_signals` | `GET /api/v2/security_monitoring/signals` | **Security Signals Read** (`security_monitoring_signals_read`), under Cloud Security Platform | Datadog Read Only Role |
 
@@ -124,7 +124,7 @@ The API host is the `api` subdomain of the site's parameter. That is
 `vars.api_url`.
 
 | Site | Site URL | `vars.api_url` | Location |
-|------|----------|----------------|----------|
+| --- | --- | --- | --- |
 | US1 | `https://app.datadoghq.com` | `https://api.datadoghq.com` | US |
 | US3 | `https://us3.datadoghq.com` | `https://api.us3.datadoghq.com` | US |
 | US5 | `https://us5.datadoghq.com` | `https://api.us5.datadoghq.com` | US |

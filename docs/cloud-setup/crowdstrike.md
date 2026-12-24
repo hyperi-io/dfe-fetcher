@@ -49,10 +49,10 @@ The source is the shipped `crowdstrike` profile (`crates/fetcher/profiles/crowds
 ## Required Permissions
 
 | Service | Object/Endpoint | Permission or Scope | Notes |
-|---------|-----------------|---------------------|-------|
-| Alerts | `GET /alerts/queries/alerts/v2` (stage 1) | **Alerts: Read** | Read-only. Returns alert composite IDs. |
-| Alerts | `POST /alerts/entities/alerts/v2` (stage 2) | **Alerts: Read** | Read-only. Returns full alert entities. |
-| OAuth2 token | `POST /oauth2/token` | (no scope - the API client itself) | `client_credentials` grant. Always required. |
+| --- | --- | --- | --- |
+| Alerts | `GET /alerts/queries/alerts/v2` (stage 1) | **Alerts: Read** | Read-only. Returns alert composite IDs |
+| Alerts | `POST /alerts/entities/alerts/v2` (stage 2) | **Alerts: Read** | Read-only. Returns full alert entities |
+| OAuth2 token | `POST /oauth2/token` | (no scope - the API client itself) | `client_credentials` grant. Always required |
 
 Select the scope your flow needs and no other (least privilege). No write scope is
 required.
@@ -81,7 +81,7 @@ required.
 6. Note the Base URL for your region:
 
    | Region | Base URL |
-   |--------|----------|
+   | --- | --- |
    | US-1 (default) | `https://api.crowdstrike.com` |
    | US-2 | `https://api.us-2.crowdstrike.com` |
    | EU-1 | `https://api.eu-1.crowdstrike.com` |

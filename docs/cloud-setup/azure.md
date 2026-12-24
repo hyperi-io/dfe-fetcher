@@ -48,7 +48,7 @@ The source is the shipped `azure` profile (`crates/fetcher/profiles/azure.yaml`)
 ## Required Permissions
 
 | Service | API / Audience | Role / Permission | Type |
-|---------|----------------|-------------------|------|
+| --- | --- | --- | --- |
 | `activity_log` | Azure Management | `Reader` on subscription | RBAC |
 | `defender` | Azure Management (`Microsoft.Security/alerts`) | `Reader` on subscription | RBAC |
 | `sentinel` | Azure Management (`Microsoft.SecurityInsights/incidents`) | `Reader` on subscription | RBAC |
