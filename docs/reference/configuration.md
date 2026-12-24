@@ -137,16 +137,7 @@ sources:
 
 The profile and the `public-rest` default are as for the REST client. The client offers TLS 1.3 only, and a server without it takes an exception with `versions: tls12`. A private chain on ECDSA P-384 needs the CA alone, and an RSA or P-256 one an exception with `signatures: public_pki`.
 
-Some public ClickHouse endpoints refuse the `public-rest` offer with `HandshakeFailure`. Such a server takes its own exception:
-
-```yaml
-tls:
-  exception:
-    name: public-clickhouse
-    reason: the endpoint refuses the handshake without P-256
-    signatures: public_pki
-    groups: [x25519, secp256r1]
-```
+`SSL_CERT_FILE` or `SSL_CERT_DIR` in the environment drops the default here too. A store on a public CA then names `exception: public-rest`, or the handshake fails with `HandshakeFailure`.
 
 A changed `tls` section rebuilds the source on reload. New contents in the same CA file are read at the next restart.
 
