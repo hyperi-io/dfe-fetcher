@@ -8,10 +8,11 @@
 
 //! The emitter.
 //!
-//! One call per batch flush. scalo's Kafka transport awaits each produce's
-//! delivery report and has no batch call, so the emitter issues a flush's
-//! sends as concurrent futures (`in_flight` at a time) and librdkafka forms its
-//! own wire batches behind them. Every record gets a terminal outcome: sent,
+//! One call per batch flush. Where every default output takes a block in one
+//! go, a flush's unrouted rows go as blocks of `in_flight` rows, so librdkafka
+//! has a whole block queued before the first delivery report is awaited. Other
+//! rows are sent one at a time, `in_flight` of them concurrently. Either way
+//! every record gets a terminal outcome: sent,
 //! dead-lettered whole (the transport refused THAT record and would again, and
 //! the DLQ confirmed it holds the record -- a refused or unconfirmed dead-letter
 //! write aborts the tick like a transport failure), dropped (refused the same
@@ -99,6 +100,13 @@ enum Hold {
 /// for a record that carries none.
 pub const USAGE_INGESTED_BYTES_TOTAL: &str = "usage_ingested_bytes_total";
 
+/// What one pass leaves to do: the rows to re-send and the rows to dead-letter.
+#[derive(Default)]
+struct Round {
+    held: Vec<(Outbound, Taken)>,
+    refused: Vec<DeadLetter>,
+}
+
 /// The ingested bytes a flush sent, by the org each row counts under.
 #[derive(Debug, Default)]
 struct Usage {
@@ -169,9 +177,6 @@ impl Emitter {
     /// a backpressured subset is held and re-sent until the output takes it.
     /// What it sends is counted under the pipeline's org, read now, and a row
     /// that carries no `_org_id` under `default_org_id`.
-    ///
-    /// SHORTCUT: per-record `send` futures bounded by `in_flight`, not one
-    /// produce call; switch to scalo's native Kafka `send_batch` when it ships.
     ///
     /// # Errors
     ///
@@ -309,56 +314,96 @@ impl Emitter {
         report: &mut EmitReport,
         usage: &mut Usage,
     ) -> Result<Vec<(Outbound, Taken)>> {
-        let mut held = Vec::new();
-        let mut refused = Vec::new();
+        let mut round = Round::default();
         let mut unstampable = Vec::new();
+        let blocks = self.state.sends_blocks();
+        let mut block = Vec::new();
+        let mut singles = Vec::new();
+        for (row, taken) in rows {
+            match row.tenancy {
+                Tenancy::Stamped | Tenancy::Unstamped if blocks && row.route.is_none() => {
+                    block.push((row, taken));
+                }
+                Tenancy::Stamped | Tenancy::Unstamped => singles.push((row, taken)),
+                Tenancy::Refused => unstampable.push(DeadLetter {
+                    topic: row.topic,
+                    payload: row.payload,
+                    reason: UNSTAMPABLE.to_owned(),
+                }),
+            }
+        }
+
+        let mut block = block.into_iter();
+        loop {
+            let chunk: Vec<(Outbound, Taken)> = block.by_ref().take(self.in_flight).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let records: Vec<_> = chunk
+                .iter()
+                .map(|(row, _)| (Arc::clone(&row.topic), row.payload.clone()))
+                .collect();
+            let mut taken: Vec<Taken> = chunk.iter().map(|(_, taken)| *taken).collect();
+            let outcomes = self.state.send_block(&records, &mut taken).await;
+            for (((row, _), taken), outcome) in chunk.into_iter().zip(taken).zip(outcomes) {
+                self.settle(row, taken, outcome, &mut round, report, usage)?;
+            }
+        }
+
         let mut in_flight = FuturesUnordered::new();
-        let mut rows = rows.into_iter();
+        let mut singles = singles.into_iter();
         loop {
             while in_flight.len() < self.in_flight
-                && let Some((row, taken)) = rows.next()
+                && let Some((row, taken)) = singles.next()
             {
-                match row.tenancy {
-                    Tenancy::Stamped | Tenancy::Unstamped => {
-                        in_flight.push(self.send_one(row, taken));
-                    }
-                    Tenancy::Refused => unstampable.push(DeadLetter {
-                        topic: row.topic,
-                        payload: row.payload,
-                        reason: UNSTAMPABLE.to_owned(),
-                    }),
-                }
+                in_flight.push(self.send_one(row, taken));
             }
             let Some((row, taken, outcome)) = in_flight.next().await else {
                 break;
             };
-            match outcome {
-                Ok(()) => {
-                    report.sent += 1;
-                    usage.add(&row);
-                    self.metrics.inc_records_delivered();
-                }
-                Err(Error::Backpressured(_)) => held.push((row, taken)),
-                // The record itself is refused: it goes to the DLQ whole
-                // (truncation is the oversize policy, not this path) and the
-                // batch goes on.
-                Err(Error::TransportRecord(e)) => {
-                    refused.push(DeadLetter {
-                        topic: row.topic,
-                        payload: row.payload,
-                        reason: format!("transport refused the record: {e}"),
-                    });
-                }
-                // Anything else is the transport's own failure: no record is
-                // dead-lettered and the tick aborts with no checkpoint.
-                Err(e) => return Err(e),
-            }
+            self.settle(row, taken, outcome, &mut round, report, usage)?;
         }
+        let Round { held, refused } = round;
         self.dead_letter(refused, DroppedDeadLetter::TransportRefused, report)
             .await?;
         self.dead_letter(unstampable, DroppedDeadLetter::Unstampable, report)
             .await?;
         Ok(held)
+    }
+
+    /// Act on one row's `outcome`.
+    ///
+    /// # Errors
+    ///
+    /// The transport's own failure: no record is dead-lettered for it and the
+    /// tick aborts with no checkpoint.
+    fn settle(
+        &self,
+        row: Outbound,
+        taken: Taken,
+        outcome: Result<()>,
+        round: &mut Round,
+        report: &mut EmitReport,
+        usage: &mut Usage,
+    ) -> Result<()> {
+        match outcome {
+            Ok(()) => {
+                report.sent += 1;
+                usage.add(&row);
+                self.metrics.inc_records_delivered();
+            }
+            Err(Error::Backpressured(_)) => round.held.push((row, taken)),
+            // The record itself is refused: it goes to the DLQ whole
+            // (truncation is the oversize policy, not this path) and the batch
+            // goes on.
+            Err(Error::TransportRecord(e)) => round.refused.push(DeadLetter {
+                topic: row.topic,
+                payload: row.payload,
+                reason: format!("transport refused the record: {e}"),
+            }),
+            Err(e) => return Err(e),
+        }
+        Ok(())
     }
 
     /// Dead-letter the round's refused records in one confirmed write, so a
