@@ -62,6 +62,8 @@ scalo = { workspace = true, features = [
     "deployment",
     "config-schema",
     "cli-service",
+    # `runtime::multi_thread`: the tokio builder that never starts fewer than 2 workers.
+    "runtime",
     "top",
     "expression",
     "grippo-json",
