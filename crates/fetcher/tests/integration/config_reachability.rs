@@ -703,24 +703,55 @@ fn config_check_fails_on_a_spec_that_cannot_resolve() {
     );
 }
 
-/// A typed source block with a misspelt key: it parses, and nothing reads the key.
+/// A typed source block with a misspelt key, which refuses the load.
 const MISSPELT_TYPED_KEY: &str = "kafka:\n  brokers: [broker:9092]\ningest:\n  enabled: false\nsources:\n  okta:\n    enabeld: true\n";
 
-/// The warning both commands print for [`MISSPELT_TYPED_KEY`].
-const MISSPELT_KEY_REPORT: &str = "unknown config key";
+/// A misspelt section, which loads and is warned of.
+const MISSPELT_SECTION: &str =
+    "kafka:\n  brokers: [broker:9092]\nschedular:\n  default_interval_secs: 60\n";
 
-/// `config-check` reports a misspelt key inside a typed block, once.
-///
-/// The loader reads the file before any logger exists, so a warning raised
-/// there goes nowhere and the operator's pre-deploy check passes in silence.
+/// What the warning for [`MISSPELT_SECTION`] says.
+const MISSPELT_REPORT: &str = "unknown config section";
+
+/// Neither command starts on a misspelt key inside a section, and both name it
+/// by its path.
 #[test]
-fn config_check_reports_a_misspelt_typed_key() {
+fn a_misspelt_typed_key_stops_config_check_and_run() {
     // The child process inherits this process's env at spawn.
     let _guard = ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::TempDir::new().expect("tempdir");
     let path = write_config(&dir, MISSPELT_TYPED_KEY);
+
+    for command in ["config-check", "run"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-fetcher"))
+            .args(["--config", &path, "--metrics-addr", "127.0.0.1:0", command])
+            .env("DFE_FETCHER_VERSION_CHECK__ENABLED", "false")
+            .output()
+            .unwrap_or_else(|e| panic!("run {command}: {e}"));
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        assert!(!out.status.success(), "{command} passed:\n{report}");
+        assert!(
+            report.contains("sources.okta.enabeld"),
+            "{command} must name the key by its path:\n{report}"
+        );
+    }
+}
+
+/// `config-check` passes a misspelt section and warns of it by name, once.
+#[test]
+fn config_check_reports_a_misspelt_section() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let path = write_config(&dir, MISSPELT_SECTION);
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-fetcher"))
         .args(["--config", &path, "config-check"])
@@ -731,17 +762,10 @@ fn config_check_reports_a_misspelt_typed_key() {
     assert!(out.status.success(), "config-check failed:\n{report}");
     let warnings: Vec<&str> = report
         .lines()
-        .filter(|line| line.contains(MISSPELT_KEY_REPORT))
+        .filter(|line| line.contains(MISSPELT_REPORT))
         .collect();
-    assert_eq!(
-        warnings.len(),
-        1,
-        "expected one warning for the misspelt key:\n{report}"
-    );
-    assert!(
-        warnings[0].contains("sources.okta.enabeld"),
-        "the warning must name the key by its path: {warnings:?}"
-    );
+    assert_eq!(warnings.len(), 1, "one warning:\n{report}");
+    assert!(warnings[0].contains("schedular"), "{warnings:?}");
 }
 
 /// Send each line `stream` produces down `tx` from a thread of its own.
@@ -756,12 +780,12 @@ fn forward_lines(stream: impl std::io::Read + Send + 'static, tx: std::sync::mps
     });
 }
 
-/// `run` reports a misspelt key inside a typed block once its logger is up.
+/// `run` reports a misspelt section once its logger is up.
 ///
 /// With nothing enabled the fetcher idles, so the process stays up after
 /// logging the config and the test stops it once the idle line has printed.
 #[test]
-fn run_reports_a_misspelt_typed_key() {
+fn run_reports_a_misspelt_section() {
     use std::process::Stdio;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -771,7 +795,7 @@ fn run_reports_a_misspelt_typed_key() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::TempDir::new().expect("tempdir");
-    let path = write_config(&dir, MISSPELT_TYPED_KEY);
+    let path = write_config(&dir, MISSPELT_SECTION);
 
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-fetcher"))
         .args([
@@ -817,17 +841,14 @@ fn run_reports_a_misspelt_typed_key() {
     let report = lines.join("\n");
     let warnings: Vec<&String> = lines
         .iter()
-        .filter(|line| line.contains(MISSPELT_KEY_REPORT))
+        .filter(|line| line.contains(MISSPELT_REPORT))
         .collect();
     assert_eq!(
         warnings.len(),
         1,
-        "expected one warning for the misspelt key:\n{report}"
+        "expected one warning for the misspelt section:\n{report}"
     );
-    assert!(
-        warnings[0].contains("sources.okta.enabeld"),
-        "the warning must name the key by its path: {warnings:?}"
-    );
+    assert!(warnings[0].contains("schedular"), "{warnings:?}");
 }
 
 /// `config-check` run by the binary from `dir` with no `--config`, returning
