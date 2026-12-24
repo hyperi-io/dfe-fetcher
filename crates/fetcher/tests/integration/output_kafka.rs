@@ -169,7 +169,7 @@ async fn test_output_kafka_pipeline_enrichment_roundtrip() {
 #[cfg(feature = "file-tail")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_autoparsed_tail_lands_a_format_hit_in_kafka_as_its_fields() {
-    use dfe_fetcher::driver::{Driver, DriverParts, Shape};
+    use dfe_fetcher::driver::{Driver, DriverParts};
     use dfe_fetcher::emit::Emitter;
     use dfe_fetcher_core::batch::{Lease, NoLease};
     use dfe_fetcher_file::{FileInstance, FileShape};
@@ -231,7 +231,7 @@ async fn an_autoparsed_tail_lands_a_format_hit_in_kafka_as_its_fields() {
     )
     .unwrap();
     let driver = Driver::new(DriverParts {
-        shape: Shape::File(Box::new(shape)),
+        shape: Box::new(shape),
         connection_id: "fw".into(),
         instance_id: "inst".into(),
         shared_config: shared,
@@ -254,9 +254,7 @@ async fn an_autoparsed_tail_lands_a_format_hit_in_kafka_as_its_fields() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    if let Shape::File(shape) = driver.shape() {
-        shape.stop().await;
-    }
+    driver.shape().stop().await;
     assert_eq!(tailed, 2, "both lines tailed");
 
     let hit = |r: &Value| r["device_vendor"] == "Acme" && r.get("line").is_none();

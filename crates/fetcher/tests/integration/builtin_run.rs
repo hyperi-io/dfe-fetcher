@@ -20,7 +20,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use dfe_fetcher::config::{BuiltinInstance, Config, SharedConfig};
-use dfe_fetcher::driver::{Driver, DriverParts, Shape};
+use dfe_fetcher::driver::{Driver, DriverParts, rest_source};
 use dfe_fetcher::emit::Emitter;
 use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::output::OutputManager;
@@ -164,7 +164,7 @@ fn driver_with(
         dfe_fetcher::profiles::shipped(),
     )
     .map_err(|e| e.to_string())?;
-    let shape = Shape::for_rest_instance(
+    let shape = rest_source(
         &profile,
         &built.instance,
         &built.connection_id,

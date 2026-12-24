@@ -29,7 +29,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use dfe_fetcher::config::{Config, OutputConfig, OutputType, SharedConfig};
-use dfe_fetcher::driver::{Driver, DriverParts, Shape};
+use dfe_fetcher::driver::{Driver, DriverParts};
 use dfe_fetcher::emit::Emitter;
 use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::output::OutputManager;
@@ -137,7 +137,7 @@ async fn a_rest_dump_reaches_kafka_and_a_consumer_rebuilds_it_by_snapshot_id() {
     .expect("bind");
     let build_driver = |shape: RestShape| {
         Driver::new(DriverParts {
-            shape: Shape::Rest(Box::new(shape)),
+            shape: Box::new(shape),
             connection_id: "fixture_dump".into(),
             instance_id: "inst".into(),
             shared_config: shared.clone(),

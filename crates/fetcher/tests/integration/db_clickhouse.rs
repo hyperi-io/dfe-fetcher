@@ -25,7 +25,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use dfe_fetcher::config::{Config, SharedConfig};
-use dfe_fetcher::driver::{Driver, DriverParts, Shape};
+use dfe_fetcher::driver::{Driver, DriverParts};
 use dfe_fetcher::emit::Emitter;
 use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::output::OutputManager;
@@ -117,7 +117,7 @@ async fn a_clickhouse_dump_streams_server_typed_rows_through_the_driver_into_the
     let as_lease: Arc<dyn Lease> = lease.clone();
     let shape = DbShape::from_instance(&instance, "ch", &as_lease).expect("shape");
     let d = Driver::new(DriverParts {
-        shape: Shape::Db(Box::new(shape)),
+        shape: Box::new(shape),
         connection_id: "ch".into(),
         instance_id: "inst".into(),
         shared_config: shared,
@@ -245,7 +245,7 @@ async fn a_clickhouse_tail_resumes_from_the_committed_keyset_through_typed_place
         let lease: Arc<dyn Lease> = Arc::new(Counting(AtomicI64::new(0)));
         let shape = DbShape::from_instance(&instance, "ch", &lease).expect("shape");
         Driver::new(DriverParts {
-            shape: Shape::Db(Box::new(shape)),
+            shape: Box::new(shape),
             connection_id: "ch".into(),
             instance_id: "inst".into(),
             shared_config: shared.clone(),

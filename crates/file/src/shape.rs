@@ -185,6 +185,10 @@ fn build_unit(
 }
 
 impl RowSource for FileShape {
+    fn stop_at<'a>(&'a self, committed: &'a HashMap<String, CheckpointValue>) -> BoxFuture<'a, ()> {
+        FileShape::stop_at(self, committed)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

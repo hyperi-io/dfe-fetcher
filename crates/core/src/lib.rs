@@ -39,6 +39,8 @@ pub mod validate;
 
 use std::sync::Arc;
 
+use std::collections::HashMap;
+
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_core::future::BoxFuture;
@@ -385,6 +387,13 @@ pub trait RowSource: Send + Sync {
     /// Its driver calls this when it stops, possibly more than once.
     fn stop(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
+    }
+
+    /// [`stop`](Self::stop), given each unit's last committed checkpoint by
+    /// unit name, for a source that writes a final one of its own.
+    fn stop_at<'a>(&'a self, committed: &'a HashMap<String, CheckpointValue>) -> BoxFuture<'a, ()> {
+        let _ = committed;
+        self.stop()
     }
 }
 
