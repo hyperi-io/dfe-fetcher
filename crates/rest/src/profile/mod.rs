@@ -5094,7 +5094,7 @@ endpoints:
         .unwrap_err()
         .to_string();
         assert!(
-            err.contains("magic") && err.contains("columnar_table"),
+            err.contains("columnar_table") && err.contains("line 13") && !err.contains("magic"),
             "{err}"
         );
     }
