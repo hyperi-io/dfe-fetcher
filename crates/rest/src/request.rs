@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use scalo::backoff::{Backoff, hinted_delay, parse_retry_after};
 use scalo::http_client::{HttpClientConfig, RequestSigner};
-use scalo::tls::ClientTlsConfig;
+use scalo::tls::{ClientTlsConfig, ProfileSettings, TlsFailure};
 
 use dfe_fetcher_core::error::{Error, Result, cause_chain};
 use dfe_fetcher_core::metric_names;
@@ -186,6 +186,14 @@ impl ExchangeClients {
             tls: with_public_rest_default(tls),
             ..Default::default()
         }
+    }
+
+    /// The TLS settings `rest_client.tls` gives the data and exchange clients.
+    pub(crate) fn tls_settings(&self) -> Option<ProfileSettings> {
+        with_public_rest_default(&self.tls)
+            .client_tls()
+            .and_then(|tls| tls.profile_settings())
+            .ok()
     }
 
     /// The settings an exchange's acquisition deadline is computed from.
@@ -350,6 +358,7 @@ pub struct RequestExecutor {
     retry: RetrySpec,
     error_at: Option<String>,
     quota: Vec<(String, String)>,
+    tls: Option<ProfileSettings>,
 }
 
 impl RequestExecutor {
@@ -367,7 +376,15 @@ impl RequestExecutor {
             retry,
             error_at,
             quota,
+            tls: None,
         }
+    }
+
+    /// Word a handshake failure for the settings the client was built on.
+    #[must_use]
+    pub fn with_tls(mut self, tls: Option<ProfileSettings>) -> Self {
+        self.tls = tls;
+        self
     }
 
     /// The client the shape builds its requests on, so a request reaches
@@ -468,7 +485,14 @@ impl RequestExecutor {
                     // reqwest's Display appends the request URL, which carries
                     // the credential under `auth.api_key.query`.
                     let timed_out = e.is_timeout();
-                    let text = format!("request failed: {}", cause_chain(&e.without_url()));
+                    let e = e.without_url();
+                    // scalo's words for a handshake, which the log masker leaves whole.
+                    let reason = self
+                        .tls
+                        .as_ref()
+                        .and_then(|tls| TlsFailure::find(&e, tls))
+                        .map_or_else(|| cause_chain(&e), |failure| failure.to_string());
+                    let text = format!("request failed: {reason}");
                     let error = if timed_out {
                         Error::Timeout(text)
                     } else {

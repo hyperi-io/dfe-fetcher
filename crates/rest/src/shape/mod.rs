@@ -138,13 +138,9 @@ impl RestShape {
                 scoped_auth.insert(scope, mode);
             }
         }
-        Ok(Self::with_scoped_auth(
-            bound,
-            auth,
-            scoped_auth,
-            client,
-            profile.maturity,
-        ))
+        let mut shape = Self::with_scoped_auth(bound, auth, scoped_auth, client, profile.maturity);
+        shape.executor = shape.executor.with_tls(exchange.tls_settings());
+        Ok(shape)
     }
 
     fn with_scoped_auth(

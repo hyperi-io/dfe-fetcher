@@ -60,8 +60,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 bytes = "1.12.2"
 
-# The ClickHouse client's connector, at the lines the clickhouse crate builds on.
-hyper-rustls = { version = "0.27.11", default-features = false }
+# The ClickHouse client's hyper client, at the line the clickhouse crate builds on.
 hyper-util = { version = "0.1.22", default-features = false }
 
 # One reqwest line for the REST path, reqsign and scalo. Members pick its features.

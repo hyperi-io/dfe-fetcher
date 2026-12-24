@@ -135,15 +135,32 @@ sources:
         ca_paths: [/etc/dfe-ca/ca.crt]
 ```
 
-The profile and the `public-rest` default are as for the REST client. The client offers TLS 1.3 only, and a server without it takes an exception with `versions: tls12`. A private chain on ECDSA P-384 needs the CA alone, and an RSA or P-256 one an exception with `signatures: public_pki`.
+The profile is `cnsa2`. While the client trusts only the stock OS roots and names no exception, it takes one named `clickhouse-public`: `signatures: public_pki`, then `groups: x25519, secp256r1`. ClickHouse 24.8 and 25.3 exchange keys on `secp256r1` alone over HTTPS. The client offers TLS 1.3 only.
 
-`SSL_CERT_FILE` or `SSL_CERT_DIR` in the environment drops the default here too. A store on a public CA then names `exception: public-rest`, or the handshake fails with `HandshakeFailure`. An `info` line at the first such client names the variable.
+A named CA drops that default, so an exception names what the server needs beyond `cnsa2`. A server matching two rows needs both:
+
+| Server | Exception |
+|---|---|
+| ECDSA P-384 chain | none |
+| ClickHouse 24.8 or 25.3 | `groups: [secp256r1]` |
+| RSA or P-256 chain | `signatures: public_pki` |
+| TLS 1.2 only | `versions: tls12`, and `signatures: public_pki` for an RSA chain |
+
+```yaml
+tls:
+  ca_paths: [/etc/dfe-ca/ca.crt]
+  exception: { name: old-clickhouse, reason: "our 25.3 cluster", groups: [secp256r1] }
+```
+
+`SSL_CERT_FILE` or `SSL_CERT_DIR` in the environment replaces the OS roots and drops the default too. A store on a public CA then needs the public roots in that file or directory, and an exception naming the default's additions. An `info` line at the first such client names the variable. A `SSL_CERT_FILE` that is set but empty fails the client build, so unset it instead.
+
+A `tls` section no client can be built from fails the load. So does one beside an `http://` URL, written as a literal or read from `env:`. A `vault:` or `file:` URL is checked at the first tick.
 
 A changed `tls` section rebuilds the source on reload. New contents in the same CA file are read at the next restart.
 
 ## ClickHouse read-only users
 
-The store sets `date_time_output_format=iso` and `session_timezone=UTC` on every query, so a `readonly = 1` user fails with `164 READONLY`. Use `readonly = 2`, or give the `readonly = 1` user those two values in its settings profile.
+The store sets `date_time_output_format=iso`, `session_timezone=UTC` and `output_format_json_quote_64bit_integers=0` on every query, so a `readonly = 1` user fails with `164 READONLY`. Use `readonly = 2`. From 25.8 a `readonly = 1` user also works with the first two values in its settings profile.
 
 ## A private CA on Kubernetes
 

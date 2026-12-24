@@ -2099,7 +2099,6 @@ dependencies = [
  "dfe-fetcher-core",
  "futures",
  "hdbconnect_async",
- "hyper-rustls",
  "hyper-util",
  "metrics",
  "mongodb",

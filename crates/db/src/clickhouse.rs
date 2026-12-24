@@ -19,8 +19,9 @@
 //! # TLS
 //!
 //! An `https` store runs the rustls config scalo builds from the instance's
-//! `tls` section, with the same `public-rest` default as the REST client, on a
-//! hyper client set up as the `clickhouse` crate sets up its own.
+//! `tls` section, with a default exception on the public roots
+//! ([`with_clickhouse_default`]), on a hyper client set up as the `clickhouse`
+//! crate sets up its own.
 //!
 //! # Type mapping
 //!
@@ -55,10 +56,8 @@ use clickhouse::query::BytesCursor;
 use dfe_clickhouse::{ClientExt, ServerException};
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
-use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
-use scalo::tls::ClientTlsConfig;
+use scalo::tls::{ClientTlsConfig, ConnectorOptions, HttpsConnector, ProfileSettings, TlsFailure};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::OnceCell;
@@ -66,7 +65,7 @@ use tokio::sync::OnceCell;
 use dfe_fetcher_core::RowStream;
 use dfe_fetcher_core::batch::Lease;
 use dfe_fetcher_core::error::{Error, Result, cause_chain};
-use dfe_fetcher_core::tls::with_public_rest_default;
+use dfe_fetcher_core::tls::with_clickhouse_default;
 
 use crate::config::url_part_decoded;
 use crate::keyset;
@@ -81,9 +80,26 @@ const MAX_DESCRIBE_BYTES: usize = 1024 * 1024;
 const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The framework error for a ClickHouse failure: the server's own code
-/// decides the class.
-fn ch_error(e: clickhouse::error::Error) -> Error {
+/// Why a handshake failed, in scalo's words, which the log masker leaves whole.
+fn handshake_reason(
+    error: &(dyn std::error::Error + 'static),
+    tls: &ProfileSettings,
+) -> Option<String> {
+    let failure = TlsFailure::find(error, tls)?;
+    let mut reason = failure.to_string();
+    let p256 = tls
+        .kx_groups()
+        .iter()
+        .any(|group| format!("{:?}", group.name()) == "secp256r1");
+    if matches!(failure, TlsFailure::NoSharedParameters { .. }) && !p256 {
+        reason.push_str("; ClickHouse 24.8 and 25.3 take `secp256r1` alone, so add it to `groups`");
+    }
+    Some(reason)
+}
+
+/// The framework error for a ClickHouse failure on a connection with `tls`:
+/// the server's own code decides the class.
+fn ch_error(e: clickhouse::error::Error, tls: Option<&ProfileSettings>) -> Error {
     if let Some(exc) = ServerException::parse(&e) {
         let name = exc.name.as_deref().unwrap_or("");
         return match exc.code {
@@ -98,42 +114,49 @@ fn ch_error(e: clickhouse::error::Error) -> Error {
         clickhouse::error::Error::TimedOut => Error::Source("clickhouse: timeout".into()),
         clickhouse::error::Error::Network(inner) => Error::Source(format!(
             "clickhouse network: {}",
-            cause_chain(inner.as_ref())
+            tls.and_then(|tls| handshake_reason(inner.as_ref(), tls))
+                .unwrap_or_else(|| cause_chain(inner.as_ref()))
         )),
         other => Error::Source(format!("clickhouse: {other}")),
     }
 }
 
+/// A client, with the TLS settings it runs when the store is `https`.
+struct Connection {
+    client: Client,
+    tls: Option<ProfileSettings>,
+}
+
 /// The client under `base`: the crate's own over `http`, else the same one on
-/// the rustls config scalo builds from `tls`.
-fn transport_for(base: &str, scheme: &str, tls: Option<&ClientTlsConfig>) -> Result<Client> {
+/// scalo's connector running `tls`.
+fn transport_for(base: &str, scheme: &str, tls: Option<&ClientTlsConfig>) -> Result<Connection> {
     if scheme == "http" {
         return match tls {
             Some(_) => Err(Error::Config(
                 "clickhouse tls: needs an `https://` connection_string".into(),
             )),
-            None => Ok(Client::default()),
+            None => Ok(Connection {
+                client: Client::default(),
+                tls: None,
+            }),
         };
     }
-    let tls = with_public_rest_default(&tls.cloned().unwrap_or_default());
-    let config = tls
+    let failed = |e| Error::Source(format!("clickhouse tls: {e}"));
+    let tls = with_clickhouse_default(&tls.cloned().unwrap_or_default())
         .client_tls()
-        .map(|tls| tls.with_connection(base))
-        .and_then(|tls| scalo::tls::build_client_tls(&tls))
-        .map_err(|e| Error::Source(format!("clickhouse tls: {e}")))?;
-    let mut tcp = HttpConnector::new();
-    tcp.set_keepalive(Some(TCP_KEEPALIVE));
-    tcp.enforce_http(false);
-    let connector = HttpsConnectorBuilder::new()
-        .with_tls_config(Arc::unwrap_or_clone(config))
-        .https_only()
-        .enable_http1()
-        .wrap_connector(tcp);
-    Ok(Client::with_http_client(
-        hyper_util::client::legacy::Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-            .build(connector),
-    ))
+        .map_err(failed)?
+        .with_connection(base);
+    let settings = tls.profile_settings().map_err(failed)?;
+    let options = ConnectorOptions::new().keepalive(TCP_KEEPALIVE);
+    let connector = HttpsConnector::new(&tls, options).map_err(failed)?;
+    Ok(Connection {
+        client: Client::with_http_client(
+            hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+                .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+                .build(connector),
+        ),
+        tls: Some(settings),
+    })
 }
 
 /// A client from a URL of the form `http[s]://[user[:password]@]host[:port][/database]`,
@@ -146,6 +169,11 @@ fn transport_for(base: &str, scheme: &str, tls: Option<&ClientTlsConfig>) -> Res
 /// a user, password or database that is not UTF-8 once decoded, or is `http`
 /// with a `tls` section, and [`Error::Source`] when `tls` can't be built.
 pub fn client_from_url(url: &str, tls: Option<&ClientTlsConfig>) -> Result<Client> {
+    connect(url, tls).map(|connection| connection.client)
+}
+
+/// [`client_from_url`] keeping the TLS settings its errors are worded from.
+fn connect(url: &str, tls: Option<&ClientTlsConfig>) -> Result<Connection> {
     let parsed = url::Url::parse(url)
         .map_err(|e| Error::Config(format!("clickhouse connection_string: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -162,7 +190,9 @@ pub fn client_from_url(url: &str, tls: Option<&ClientTlsConfig>) -> Result<Clien
         base.push(':');
         base.push_str(&port.to_string());
     }
-    let mut client = transport_for(&base, parsed.scheme(), tls)?
+    let connection = transport_for(&base, parsed.scheme(), tls)?;
+    let mut client = connection
+        .client
         .with_url(&base)
         .with_setting("output_format_json_quote_64bit_integers", "0")
         .with_setting("date_time_output_format", "iso")
@@ -178,12 +208,16 @@ pub fn client_from_url(url: &str, tls: Option<&ClientTlsConfig>) -> Result<Clien
     if !database.is_empty() {
         client = client.with_database(database);
     }
-    Ok(client)
+    Ok(Connection {
+        client,
+        ..connection
+    })
 }
 
 /// The body chunks of one query as leased blocks.
 struct Chunks {
     cursor: BytesCursor,
+    tls: Option<ProfileSettings>,
     lease: Arc<dyn Lease>,
     done: bool,
 }
@@ -201,7 +235,7 @@ impl Chunks {
             }
             Err(e) => {
                 self.done = true;
-                Some(Err(ch_error(e)))
+                Some(Err(ch_error(e, self.tls.as_ref())))
             }
         }
     }
@@ -304,7 +338,7 @@ fn parameter_value(placeholder: &str, value: Value) -> Result<Value> {
 pub struct ChStore {
     url: Arc<ScaloSecret>,
     tls: Option<ClientTlsConfig>,
-    client: OnceCell<Client>,
+    connection: OnceCell<Connection>,
     query: String,
     /// The key columns as configured, written into the SQL.
     keys: Vec<String>,
@@ -335,7 +369,7 @@ impl ChStore {
         Self {
             url,
             tls,
-            client: OnceCell::new(),
+            connection: OnceCell::new(),
             query,
             keys,
             columns: Arc::from(columns),
@@ -345,11 +379,9 @@ impl ChStore {
         }
     }
 
-    async fn client(&self) -> Result<&Client> {
-        self.client
-            .get_or_try_init(|| async {
-                client_from_url(self.url.value().await?, self.tls.as_ref())
-            })
+    async fn connection(&self) -> Result<&Connection> {
+        self.connection
+            .get_or_try_init(|| async { connect(self.url.value().await?, self.tls.as_ref()) })
             .await
     }
 
@@ -357,13 +389,14 @@ impl ChStore {
     async fn key_types(&self) -> Result<&[String]> {
         self.key_types
             .get_or_try_init(|| async {
-                let client = self.client().await?;
+                let Connection { client, tls } = self.connection().await?;
+                let failed = |e| ch_error(e, tls.as_ref());
                 let mut cursor = client
                     .query_raw(&format!("DESCRIBE ({})", self.query))
                     .fetch_bytes("JSONEachRow")
-                    .map_err(ch_error)?;
+                    .map_err(failed)?;
                 let mut body = Vec::new();
-                while let Some(chunk) = cursor.next().await.map_err(ch_error)? {
+                while let Some(chunk) = cursor.next().await.map_err(failed)? {
                     if body.len() + chunk.len() > MAX_DESCRIBE_BYTES {
                         return Err(Error::Decode(format!(
                             "DESCRIBE answer passed {MAX_DESCRIBE_BYTES} bytes"
@@ -399,14 +432,17 @@ impl ChStore {
         params: Vec<Value>,
     ) -> futures::stream::BoxStream<'_, Result<LeasedBlock>> {
         let start = async move {
-            let client = self.client().await?;
+            let Connection { client, tls } = self.connection().await?;
             let mut query = client.query_raw(&sql);
             for (i, value) in params.into_iter().enumerate() {
                 query = query.param(&format!("k{i}"), value);
             }
-            let cursor = query.fetch_bytes("JSONEachRow").map_err(ch_error)?;
+            let cursor = query
+                .fetch_bytes("JSONEachRow")
+                .map_err(|e| ch_error(e, tls.as_ref()))?;
             let chunks = Chunks {
                 cursor,
+                tls: tls.clone(),
                 lease: Arc::clone(&self.lease),
                 done: false,
             };
@@ -447,7 +483,11 @@ impl Store for ChStore {
     }
 
     fn probe(&self) -> BoxFuture<'_, Result<()>> {
-        async move { self.client().await?.ping().await.map_err(ch_error) }.boxed()
+        async move {
+            let Connection { client, tls } = self.connection().await?;
+            client.ping().await.map_err(|e| ch_error(e, tls.as_ref()))
+        }
+        .boxed()
     }
 }
 
@@ -600,15 +640,15 @@ mod tests {
         let denied = clickhouse::error::Error::BadResponse(
             "Code: 516. DB::Exception: default: Authentication failed. (AUTHENTICATION_FAILED) (version 26.3.1)".into(),
         );
-        assert!(matches!(ch_error(denied), Error::Credential(_)));
+        assert!(matches!(ch_error(denied, None), Error::Credential(_)));
         let missing = clickhouse::error::Error::BadResponse(
             "Code: 60. DB::Exception: Unknown table expression identifier 'nope'. (UNKNOWN_TABLE) (version 26.3.1)".into(),
         );
-        let mapped = ch_error(missing);
+        let mapped = ch_error(missing, None);
         assert!(matches!(mapped, Error::Source(_)));
         assert!(mapped.to_string().contains("60 UNKNOWN_TABLE"));
         assert_eq!(
-            ch_error(clickhouse::error::Error::TimedOut).api_error_code(),
+            ch_error(clickhouse::error::Error::TimedOut, None).api_error_code(),
             "timeout"
         );
     }

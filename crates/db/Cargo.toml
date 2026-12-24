@@ -50,7 +50,6 @@ clickhouse = { version = "0.15.3", default-features = false, features = ["lz4", 
 dfe-clickhouse = { version = "0.1.12", default-features = false, features = ["ext"], optional = true }
 url = { workspace = true, optional = true }
 # The `clickhouse` crate takes a custom TLS config only as a hyper client of its own shape.
-hyper-rustls = { workspace = true, features = ["http1"], optional = true }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"], optional = true }
 
 # Why `aws-auth` is off: docs/reference/db-drivers.md "Authentication". `compat-3-3-0` is demanded once default features are off.
@@ -69,6 +68,6 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync
 default = []
 # One engine per feature: docs/architecture.md "Build graph".
 odbc = ["dep:odbc-api", "dep:arrow-odbc", "dep:arrow", "dep:base64"]
-clickhouse = ["dep:clickhouse", "dep:dfe-clickhouse", "dep:url", "dep:hyper-rustls", "dep:hyper-util"]
+clickhouse = ["dep:clickhouse", "dep:dfe-clickhouse", "dep:url", "dep:hyper-util"]
 mongodb = ["dep:mongodb", "dep:bson"]
 hana = ["dep:hdbconnect_async", "dep:base64", "dep:url"]

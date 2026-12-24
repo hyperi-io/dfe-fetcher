@@ -367,6 +367,13 @@ const CLICKHOUSE_TAG: &str = "26.8.66.20";
 const CLICKHOUSE_DIGEST: &str =
     "sha256:c787699094569e879f7cb8e51145b75096785f7782eaca24aa88ddba19cb1fda";
 
+/// A ClickHouse line that exchanges keys over HTTPS on `secp256r1` alone, as
+/// 24.8 does. Held here on purpose, so renovate is given no hint for it.
+const CLICKHOUSE_P256_TAG: &str = "25.3.14.14";
+/// Digest of `CLICKHOUSE_P256_TAG`.
+const CLICKHOUSE_P256_DIGEST: &str =
+    "sha256:b627d7a9bc0e0c1bac26cdbe9d2fc6316faa29c5d8a174f28f5abd57d0fa6ba2";
+
 /// The current 8.x line; the image carries `mongosh`, which the replica-set
 /// start runs `rs.initiate()` through.
 ///
@@ -465,6 +472,7 @@ pub fn shared_images() -> Vec<String> {
         openbao_spec().image,
         localstack_spec().image,
         clickhouse_spec().image,
+        clickhouse_p256_spec().image,
         mongo_spec().image,
     ]
 }
@@ -580,6 +588,17 @@ fn clickhouse_spec() -> ServiceSpec {
             format!("clickhouse/clickhouse-server:{CLICKHOUSE_TAG}@{CLICKHOUSE_DIGEST}"),
             std::time::Duration::from_secs(180),
         )
+    }
+}
+
+/// [`clickhouse_spec`] on the `CLICKHOUSE_P256_TAG` line.
+fn clickhouse_p256_spec() -> ServiceSpec {
+    ServiceSpec {
+        service: "clickhouse-p256",
+        image: format!(
+            "clickhouse/clickhouse-server:{CLICKHOUSE_P256_TAG}@{CLICKHOUSE_P256_DIGEST}"
+        ),
+        ..clickhouse_spec()
     }
 }
 
@@ -1075,6 +1094,16 @@ pub struct ClickHouseTls {
 /// container, because another test process may have started it.
 pub async fn acquire_clickhouse_tls() -> Option<ClickHouseTls> {
     let container = clickhouse_container().await?;
+    Some(ClickHouseTls {
+        url: format!("https://{}", container.addr(8443)),
+        ca_pem: container.read_file(&format!("{CLICKHOUSE_TLS_DIR}/ca.pem")),
+    })
+}
+
+/// The `secp256r1`-only ClickHouse's HTTPS listener and the CA that verifies it.
+pub async fn acquire_clickhouse_p256_tls() -> Option<ClickHouseTls> {
+    static CLICKHOUSE: OnceLock<SharedContainer> = OnceLock::new();
+    let container = shared(&CLICKHOUSE, clickhouse_p256_spec).await?;
     Some(ClickHouseTls {
         url: format!("https://{}", container.addr(8443)),
         ca_pem: container.read_file(&format!("{CLICKHOUSE_TLS_DIR}/ca.pem")),

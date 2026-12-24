@@ -6,12 +6,12 @@
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The `public-rest` default for a client of a source reached over HTTPS.
+//! The TLS exception a client of a source reached over HTTPS takes by default.
 
 use std::ffi::OsString;
 use std::sync::Once;
 
-use scalo::crypto::CryptoProfile;
+use scalo::crypto::{CryptoProfile, ExceptionAxis};
 use scalo::tls::{ClientTlsConfig, TlsException, TrustChoice};
 
 /// scalo's built-in `public-rest` exception, which a client trusting only the
@@ -22,22 +22,56 @@ pub fn public_rest_exception() -> Option<TlsException> {
     TlsException::built_in("public-rest").ok()
 }
 
+/// What a ClickHouse store takes instead of `public-rest`: the same additions,
+/// then `secp256r1`, which ClickHouse 24.8 and 25.3 offer alone over HTTPS.
+#[must_use]
+pub fn clickhouse_public_exception() -> Option<TlsException> {
+    let public = public_rest_exception()?;
+    let exception = TlsException::new(
+        "clickhouse-public",
+        "a public ClickHouse's CA chain, and x25519 or secp256r1 key exchange",
+    )
+    .signatures(public.names(ExceptionAxis::Signatures).iter().cloned())
+    .groups(public.names(ExceptionAxis::Groups).iter().cloned())
+    .groups(["secp256r1"]);
+    Some(exception)
+}
+
 /// `tls` with [`public_rest_exception`] added when it names no exception, its
 /// profile takes one, and it trusts the stock OS CA roots and no CA file.
 /// `public-web` already offers what the exception adds, and scalo refuses an
 /// exception that adds nothing to its profile, so that profile takes none.
 #[must_use]
 pub fn with_public_rest_default(tls: &ClientTlsConfig) -> ClientTlsConfig {
+    // Once: the exchange path rebuilds its config on every token request.
+    static SAID: Once = Once::new();
+    with_default(tls, public_rest_exception(), &SAID)
+}
+
+/// [`with_public_rest_default`] adding [`clickhouse_public_exception`].
+#[must_use]
+pub fn with_clickhouse_default(tls: &ClientTlsConfig) -> ClientTlsConfig {
+    static SAID: Once = Once::new();
+    with_default(tls, clickhouse_public_exception(), &SAID)
+}
+
+/// `tls` with `exception` added where the default applies, saying once when
+/// the environment alone withheld it.
+fn with_default(
+    tls: &ClientTlsConfig,
+    exception: Option<TlsException>,
+    said: &Once,
+) -> ClientTlsConfig {
     let replaced = os_roots_replaced(|name| std::env::var_os(name));
-    let (tls, withheld_by) = with_public_rest(tls, replaced);
-    if let Some(variable) = withheld_by {
-        // Once: the exchange path rebuilds its config on every token request.
-        static SAID: Once = Once::new();
-        SAID.call_once(|| {
+    let name = exception.as_ref().map(|e| e.name().to_owned());
+    let (tls, withheld_by) = with_exception(tls, exception, replaced);
+    if let (Some(variable), Some(withheld)) = (withheld_by, name) {
+        said.call_once(|| {
             tracing::info!(
                 variable,
-                "TLS exception public-rest not applied: the variable replaces the OS CA roots; \
-                 a server on a public CA needs `exception: public-rest`"
+                withheld,
+                "TLS default exception not applied: the variable replaces the OS CA roots, so \
+                 name an exception for a server on a public CA"
             );
         });
     }
@@ -56,10 +90,11 @@ fn os_roots_replaced(var: impl Fn(&str) -> Option<OsString>) -> Option<&'static 
     }
 }
 
-/// [`with_public_rest_default`] with the OS roots' state given, and the
-/// variable that alone withheld the exception.
-fn with_public_rest(
+/// [`with_default`] with the OS roots' state given, and the variable that
+/// alone withheld the exception.
+fn with_exception(
     tls: &ClientTlsConfig,
+    exception: Option<TlsException>,
     replaced: Option<&'static str>,
 ) -> (ClientTlsConfig, Option<&'static str>) {
     let mut tls = tls.clone();
@@ -72,7 +107,7 @@ fn with_public_rest(
         return (tls, None);
     }
     if replaced.is_none() {
-        tls.exception = public_rest_exception();
+        tls.exception = exception;
     }
     (tls, replaced)
 }
@@ -81,11 +116,11 @@ fn with_public_rest(
 mod tests {
     use super::*;
 
-    /// The `public-rest` exception reaches a client that trusts the stock OS
+    /// A default exception reaches a client that trusts the stock OS
     /// CA roots alone, and never one with a CA file, replaced OS roots, its
     /// own exception or `cnsa2-strict`.
     #[test]
-    fn the_public_rest_exception_reaches_only_a_client_on_the_public_roots() {
+    fn a_default_exception_reaches_only_a_client_on_the_public_roots() {
         let ca = || vec![std::path::PathBuf::from("/etc/tls/ca.pem")];
         let operator = TlsException::new("operator-ca", "the operator's API signs with RSA")
             .signatures(["public_pki"]);
@@ -167,18 +202,45 @@ mod tests {
                 None,
             ),
         ];
-        for (case, tls, replaced, want) in cases {
-            let (got, withheld_by) = with_public_rest(&tls, replaced);
-            assert_eq!(
-                got.exception.as_ref().map(TlsException::name),
-                want,
-                "{case}"
-            );
-            // The variable is reported only where it changed the outcome.
-            let (untouched, _) = with_public_rest(&tls, None);
-            let withheld = untouched.exception.is_some() && got.exception.is_none();
-            assert_eq!(withheld_by, replaced.filter(|_| withheld), "{case}");
+        for default in [public_rest_exception(), clickhouse_public_exception()] {
+            let name = default.as_ref().expect("a default").name().to_owned();
+            for (case, tls, replaced, want) in &cases {
+                // A row wanting `public-rest` wants whichever default was given.
+                let want = want.map(|w| if w == "public-rest" { name.as_str() } else { w });
+                let (got, withheld_by) = with_exception(tls, default.clone(), *replaced);
+                assert_eq!(
+                    got.exception.as_ref().map(TlsException::name),
+                    want,
+                    "{name}, {case}"
+                );
+                // The variable is reported only where it changed the outcome.
+                let (untouched, _) = with_exception(tls, default.clone(), None);
+                let withheld = untouched.exception.is_some() && got.exception.is_none();
+                assert_eq!(withheld_by, replaced.filter(|_| withheld), "{name}, {case}");
+            }
         }
+    }
+
+    /// The ClickHouse default resolves on the profile, and adds `secp256r1`
+    /// after what `public-rest` adds.
+    #[test]
+    fn the_clickhouse_default_is_public_rest_then_secp256r1() {
+        let rest = public_rest_exception().expect("built in");
+        let clickhouse = clickhouse_public_exception().expect("built from it");
+        assert_eq!(
+            clickhouse.names(ExceptionAxis::Signatures),
+            rest.names(ExceptionAxis::Signatures)
+        );
+        let mut groups = rest.names(ExceptionAxis::Groups).to_vec();
+        groups.push("secp256r1".to_owned());
+        assert_eq!(clickhouse.names(ExceptionAxis::Groups), groups);
+        let tls = ClientTlsConfig {
+            exception: Some(clickhouse),
+            ..ClientTlsConfig::default()
+        };
+        tls.client_tls()
+            .and_then(|tls| tls.profile_settings())
+            .expect("cnsa2 takes it");
     }
 
     #[test]

@@ -1059,6 +1059,11 @@ scaling:
 #       enabled: true
 #       engine: clickhouse              # HTTP interface, server-side JSON; a tail binds typed placeholders whose types come from DESCRIBE
 #       connection_string: "vault:kv/data/<team>/clickhouse:http_url"   # http[s]://user:password@host:8123/database
+#       # For an https URL, scalo's client TLS section. A private CA is named here,
+#       # and ClickHouse 24.8 and 25.3 then need secp256r1 as well.
+#       # tls:
+#       #   ca_paths: [/etc/dfe-ca/ca.crt]
+#       #   exception: { name: old-clickhouse, reason: "our 25.3 cluster", groups: [secp256r1] }
 #       topic: "audit"
 #       stores:
 #         - { unit: logins, shape: dump, query: "SELECT * FROM logins", row_key: "/id" }
