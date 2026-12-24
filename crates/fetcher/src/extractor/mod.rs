@@ -376,7 +376,7 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
 
         {
-            let mut in_flight = Box::pin(async {
+            let mut in_flight = std::pin::pin!(async {
                 let mut batch = Batcher::new(sink.accumulate, Arc::clone(&sink.lease));
                 batch.push(Outbound::new("t", vec![b'x'; 4096]), None);
                 let _taken = batch.take();

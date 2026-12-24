@@ -160,6 +160,24 @@ impl Error {
     }
 }
 
+/// `error` and each cause under it, joined by `: `. A client library's own
+/// message stops at "error sending request", and the certificate or socket
+/// failure is a cause.
+#[must_use]
+pub fn cause_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        let line = next.to_string();
+        if !text.ends_with(&line) {
+            text.push_str(": ");
+            text.push_str(&line);
+        }
+        cause = next.source();
+    }
+    text
+}
+
 /// The metrics category of a failure that is not an HTTP answer (a refused
 /// connection, a checkpoint write, a transport): `timeout` when its text
 /// says so, `network` otherwise.

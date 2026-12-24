@@ -31,7 +31,7 @@ memchr = { workspace = true }
 metrics = { workspace = true }
 # Autoparse takes `parse`, `grippo-record` and the `grippo-format-*` it detects.
 # `config-schema` gives grippo's XmlConfig, the `xml` block, its JsonSchema.
-scalo = { workspace = true, features = ["expression", "rules", "secrets", "grippo-framing", "grippo-json", "grippo-format-csv", "grippo-xml", "config-schema", "parse", "grippo-record", "grippo-format-syslog", "grippo-format-cef", "grippo-format-leef", "grippo-format-xml", "grippo-format-gelf"] }
+scalo = { workspace = true, features = ["expression", "rules", "secrets", "grippo-framing", "grippo-json", "grippo-format-csv", "grippo-xml", "config-schema", "parse", "grippo-record", "grippo-format-syslog", "grippo-format-cef", "grippo-format-leef", "grippo-format-xml", "grippo-format-gelf", "tls"] }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -39,6 +39,7 @@ smallvec = { workspace = true, features = ["serde"] }
 thiserror = { workspace = true }
 # Clock types and a once-cell only, never a runtime.
 tokio = { workspace = true, features = ["sync", "time"] }
+tracing = { workspace = true }
 uuid = { workspace = true, features = ["v7", "serde"] }
 
 [dev-dependencies]

@@ -19,10 +19,12 @@
 use std::collections::BTreeSet;
 
 use scalo::SensitiveString;
+use scalo::tls::ClientTlsConfig;
 use serde::{Deserialize, Serialize};
 
 use dfe_fetcher_core::UnitShape;
 use dfe_fetcher_core::batch::AccumulateConfig;
+use dfe_fetcher_core::tls::{PEM_IN_PATH, pem_in_a_path_field};
 use dfe_fetcher_core::validate::{row_key_issue, unit_name_issue};
 use scalo::secrets::{check_spec, is_reference};
 
@@ -256,6 +258,13 @@ pub struct DbInstance {
     /// spelled `bao:` or `openbao:`, `env:VAR`, `file:<path>`, or a literal),
     /// resolved on first use and never logged.
     pub connection_string: SensitiveString,
+    /// `clickhouse` only: scalo's client TLS section, as `rest_client.tls`
+    /// takes it, for an `https://` connection string. With only the stock OS
+    /// roots trusted (no CA file, no `SSL_CERT_FILE` or `SSL_CERT_DIR`) and no
+    /// exception named, the client takes `clickhouse-public`, which adds
+    /// `secp256r1` to what `public-rest` adds. `server_name` is
+    /// refused. The other engines take TLS from the connection string.
+    pub tls: Option<ClientTlsConfig>,
     /// Fetch interval; the scheduler default when unset.
     pub interval_secs: Option<u64>,
     /// Topic base; dump units land on `<topic>-<unit>`, tails on `<topic>`.
@@ -281,6 +290,7 @@ impl Default for DbInstance {
             engine: Engine::Odbc,
             dialect: None,
             connection_string: SensitiveString::default(),
+            tls: None,
             interval_secs: None,
             topic: String::new(),
             topic_per_dump_unit: true,
@@ -439,6 +449,11 @@ impl DbInstance {
     /// Every problem with this instance, each as `field: problem`.
     #[must_use]
     pub fn validate(&self) -> Vec<String> {
+        self.validate_with(|name| std::env::var(name).ok())
+    }
+
+    /// [`Self::validate`] with the environment an `env:` URL is read from.
+    fn validate_with(&self, var: impl Fn(&str) -> Option<String>) -> Vec<String> {
         let mut issues = Vec::new();
         if self.topic.trim().is_empty() {
             issues.push("topic: is required".to_owned());
@@ -489,6 +504,16 @@ impl DbInstance {
             && let Some(issue) = mongodb_uri_issue(literal)
         {
             issues.push(format!("connection_string: {issue}"));
+        }
+        if let Some(tls) = &self.tls {
+            // A `vault:` or `file:` URL is read at the first tick.
+            let env_url = self
+                .connection_string
+                .expose()
+                .strip_prefix("env:")
+                .and_then(var);
+            let url = self.literal_connection_string().or(env_url.as_deref());
+            issues.extend(tls_issue(self.engine, tls, url));
         }
         if let (Some(dialect), Some(literal)) = (self.dialect(), self.literal_connection_string())
             && let Some(knob) = dialect.streaming_knob()
@@ -548,6 +573,68 @@ impl DbInstance {
         }
         issues
     }
+}
+
+/// What is wrong with a `tls` section, as `field: problem`: an engine that
+/// never reads it, or a ClickHouse setting that would be silently dropped.
+fn tls_issue(engine: Engine, tls: &ClientTlsConfig, url: Option<&str>) -> Option<String> {
+    let own_way = match engine {
+        Engine::Clickhouse => {
+            if let Some(field) = pem_in_a_path_field(tls) {
+                return Some(format!("tls.{field}: {PEM_IN_PATH}"));
+            }
+            if tls.server_name.is_some() {
+                return Some(
+                    "tls.server_name: is not taken: the URL's host is the name checked".to_owned(),
+                );
+            }
+            if url.is_some_and(|url| url.to_ascii_lowercase().starts_with("http://")) {
+                return Some("tls: needs an `https://` connection_string".to_owned());
+            }
+            return tls_build_issue(tls);
+        }
+        Engine::Odbc => "set TLS in the connection string with the ODBC driver's own option",
+        Engine::Mongodb => "name the CA with `tlsCAFile` in the connection string",
+        Engine::Hana => {
+            "name the CA with `tls_certificate_dir=<dir>` or `tls_certificate_env=<variable>` in the connection string"
+        }
+    };
+    Some(format!(
+        "tls: only the clickhouse engine reads it; {own_way}"
+    ))
+}
+
+/// Why no client can be built from `tls`, so the load fails rather than every
+/// tick.
+#[cfg(feature = "clickhouse")]
+fn tls_build_issue(tls: &ClientTlsConfig) -> Option<String> {
+    use scalo::tls::TlsError;
+
+    let error = tls
+        .client_tls()
+        .and_then(|client| scalo::tls::build_client_tls(&client))
+        .err()?;
+    let field = match &error {
+        TlsError::PemRead { path, .. } | TlsError::NoCertsFound { path } => {
+            if tls.client_cert_path.as_ref() == Some(path) {
+                "tls.client_cert_path"
+            } else if tls.client_key_path.as_ref() == Some(path) {
+                "tls.client_key_path"
+            } else {
+                "tls.ca_paths"
+            }
+        }
+        TlsError::EmptyTrustStore => "tls.ca_paths",
+        TlsError::Exception(_) => "tls.exception",
+        _ => "tls",
+    };
+    Some(format!("{field}: {error}"))
+}
+
+/// A binary without the engine reports that instead.
+#[cfg(not(feature = "clickhouse"))]
+fn tls_build_issue(_tls: &ClientTlsConfig) -> Option<String> {
+    None
 }
 
 /// What a store on a SQL engine gets wrong, as `(field, problem)`.
@@ -919,6 +1006,48 @@ stores:
     }
 
     #[test]
+    fn a_tls_section_is_taken_by_clickhouse_and_refused_where_it_would_be_dropped() {
+        // A section naming no file, so it builds on any host.
+        let ca = "tls: { exception: public-rest }";
+        for (engine, url, tls, want) in [
+            ("clickhouse", "https://ch:8443", ca, None),
+            ("clickhouse", "env:CH", ca, None),
+            (
+                "clickhouse",
+                "http://ch:8123",
+                ca,
+                Some("tls: needs an `https://` connection_string"),
+            ),
+            (
+                "clickhouse",
+                "https://ch:8443",
+                "tls: { server_name: other }",
+                Some("tls.server_name: is not taken"),
+            ),
+            ("odbc", "env:DSN", ca, Some("ODBC driver's own option")),
+            ("mongodb", "env:MONGO", ca, Some("`tlsCAFile`")),
+            ("mongodb", "env:MONGO", "tls: {}", Some("`tlsCAFile`")),
+            ("hana", "env:HANA", ca, Some("`tls_certificate_dir=<dir>`")),
+        ] {
+            let inst = instance(&format!(
+                "engine: {engine}\nconnection_string: \"{url}\"\n{tls}\ntopic: t\n"
+            ));
+            let issues: Vec<String> = inst
+                .validate()
+                .into_iter()
+                .filter(|i| i.starts_with("tls"))
+                .collect();
+            match want {
+                None => assert!(issues.is_empty(), "{engine} {url} {tls}: {issues:?}"),
+                Some(text) => assert!(
+                    issues.len() == 1 && issues[0].contains(text),
+                    "{engine} {url} {tls}: {issues:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
     fn zero_batch_bounds_and_an_empty_store_list_are_refused() {
         let inst = instance(
             "engine: odbc\ndialect: mssql\nconnection_string: \"env:DSN\"\ntopic: t\nbatch: { max_rows: 0, max_bytes: 0 }\n",
@@ -1243,6 +1372,97 @@ stores:
             assert_eq!(inst.stores[0].limit, 50);
             assert_eq!(inst.stores[0].max_pages_per_tick, 3);
             assert_eq!(inst.stores[0].row_key.as_deref(), Some("/id"));
+        }
+    }
+
+    /// A `tls` section no client can be built from fails the load, naming the
+    /// field.
+    #[cfg(feature = "clickhouse")]
+    #[test]
+    fn a_tls_section_that_cannot_be_built_fails_the_load_naming_the_field() {
+        let exception =
+            |axes: &str| format!("exception: {{ name: peer, reason: a test peer, {axes} }}");
+        let https = "https://ch.example:8443";
+        let cases = [
+            (
+                https,
+                "ca_paths: /nonexistent/ca.pem".to_owned(),
+                "tls.ca_paths: ",
+            ),
+            (
+                https,
+                "client_cert_path: /nonexistent/client.pem".to_owned(),
+                "client_key_path",
+            ),
+            (
+                https,
+                format!(
+                    "profile: cnsa2-strict, {}",
+                    exception("signatures: public_pki")
+                ),
+                "tls.exception: ",
+            ),
+            (https, "trust: bundle".to_owned(), "tls.ca_paths: "),
+            (
+                https,
+                exception("signatures: not_a_scheme"),
+                "tls.exception: ",
+            ),
+            (
+                "env:DFE_TEST_PLAIN_CLICKHOUSE",
+                String::new(),
+                "tls: needs an `https://`",
+            ),
+        ];
+        for (url, tls, want) in &cases {
+            let instance: DbInstance = scalo::yaml::from_str(
+                &format!(
+                    "engine: clickhouse\nconnection_string: '{url}'\ntls: {{ {tls} }}\ntopic: t\nstores: [{{ unit: a, query: 'SELECT 1' }}]\n"
+                ),
+                "config.yaml",
+                scalo::yaml::Profile::Config,
+            )
+            .expect("instance parses");
+            let issues = instance.validate_with(|name| {
+                (name == "DFE_TEST_PLAIN_CLICKHOUSE").then(|| "http://ch.example:8123".to_owned())
+            });
+            assert!(
+                issues.iter().any(|issue| issue.contains(want)),
+                "{url} {tls}: {issues:?}"
+            );
+        }
+    }
+
+    /// A key pasted where a path belongs fails the load, naming the field and
+    /// never printing the value.
+    #[cfg(feature = "clickhouse")]
+    #[test]
+    fn pem_text_in_a_tls_path_field_is_refused_without_its_value() {
+        let values = [
+            "\"-----BEGIN PRIVATE KEY----- MIIsecret\"",
+            "\"/etc/tls/a.pem\\nMIIsecret\"",
+        ];
+        for field in ["ca_paths", "client_cert_path", "client_key_path"] {
+            for value in values {
+                let instance: DbInstance = scalo::yaml::from_str(
+                    &format!(
+                        "engine: clickhouse\nconnection_string: 'https://ch.example:8443'\ntls: {{ {field}: {value} }}\ntopic: t\nstores: [{{ unit: a, query: 'SELECT 1' }}]\n"
+                    ),
+                    "config.yaml",
+                    scalo::yaml::Profile::Config,
+                )
+                .expect("instance parses");
+                let issues = instance.validate();
+                let want = format!("tls.{field}: ");
+                assert!(
+                    issues.iter().any(|issue| issue.starts_with(&want)),
+                    "{field} {value}: {issues:?}"
+                );
+                assert!(
+                    !issues.iter().any(|issue| issue.contains("MIIsecret")),
+                    "{field}: the value is printed: {issues:?}"
+                );
+            }
         }
     }
 }

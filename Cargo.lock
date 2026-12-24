@@ -2022,6 +2022,7 @@ dependencies = [
  "opentelemetry-proto",
  "parking_lot 0.13.0",
  "prost",
+ "rcgen",
  "reqwest 0.13.5",
  "scalo",
  "schemars 1.2.3",
@@ -2080,6 +2081,7 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -2097,6 +2099,7 @@ dependencies = [
  "dfe-fetcher-core",
  "futures",
  "hdbconnect_async",
+ "hyper-util",
  "metrics",
  "mongodb",
  "odbc-api",

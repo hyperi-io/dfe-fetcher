@@ -223,6 +223,7 @@ fn build_store(
             crate::clickhouse::ChStore::new(
                 &spec.unit,
                 Arc::clone(secret),
+                instance.tls.clone(),
                 spec.query.clone(),
                 spec.key.clone(),
                 Arc::clone(lease),

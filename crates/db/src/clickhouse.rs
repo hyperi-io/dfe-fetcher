@@ -16,6 +16,13 @@
 //! `dfe-clickhouse` extensions add the ping the probe uses and the typed
 //! server exception the error mapping reads.
 //!
+//! # TLS
+//!
+//! An `https` store runs the rustls config scalo builds from the instance's
+//! `tls` section, with a default exception on the public roots
+//! ([`with_clickhouse_default`]), on a hyper client set up as the `clickhouse`
+//! crate sets up its own.
+//!
 //! # Type mapping
 //!
 //! ClickHouse's own JSON output, with two settings pinned:
@@ -42,19 +49,24 @@
 //! zone the column renders in.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use clickhouse::Client;
 use clickhouse::query::BytesCursor;
 use dfe_clickhouse::{ClientExt, ServerException};
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
+use hyper_util::rt::TokioExecutor;
+use scalo::crypto::ExceptionAxis;
+use scalo::tls::{ClientTlsConfig, ConnectorOptions, HttpsConnector, ProfileSettings, TlsFailure};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
 use dfe_fetcher_core::RowStream;
 use dfe_fetcher_core::batch::Lease;
-use dfe_fetcher_core::error::{Error, Result};
+use dfe_fetcher_core::error::{Error, Result, cause_chain};
+use dfe_fetcher_core::tls::with_clickhouse_default;
 
 use crate::config::url_part_decoded;
 use crate::keyset;
@@ -65,9 +77,42 @@ use dfe_fetcher_core::secret::ScaloSecret;
 /// Largest `DESCRIBE` answer read, room for tens of thousands of columns.
 const MAX_DESCRIBE_BYTES: usize = 1024 * 1024;
 
-/// The framework error for a ClickHouse failure: the server's own code
-/// decides the class.
-fn ch_error(e: clickhouse::error::Error) -> Error {
+// The `clickhouse` crate's own client settings (its `http_client.rs`), which a custom TLS config replaces.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Why a handshake failed, in scalo's words, which the log masker leaves whole.
+fn handshake_reason(
+    error: &(dyn std::error::Error + 'static),
+    tls: &ProfileSettings,
+) -> Option<String> {
+    let failure = TlsFailure::find(error, tls)?;
+    let mut reason = failure.to_string();
+    let p256 = tls
+        .kx_groups()
+        .iter()
+        .any(|group| format!("{:?}", group.name()) == "secp256r1");
+    if p256_may_help(&failure) && !p256 {
+        reason.push_str("; ClickHouse 24.8 and 25.3 take `secp256r1` alone, so add it to `groups`");
+    }
+    Some(reason)
+}
+
+/// Whether adding a group may cure `failure`: the peer shared no group, or did
+/// not say what it shared none of, on a profile that takes an exception.
+fn p256_may_help(failure: &TlsFailure) -> bool {
+    matches!(
+        failure,
+        TlsFailure::NoSharedParameters {
+            profile,
+            axis: None | Some(ExceptionAxis::Groups),
+        } if profile.takes_exceptions()
+    )
+}
+
+/// The framework error for a ClickHouse failure on a connection with `tls`:
+/// the server's own code decides the class.
+fn ch_error(e: clickhouse::error::Error, tls: Option<&ProfileSettings>) -> Error {
     if let Some(exc) = ServerException::parse(&e) {
         let name = exc.name.as_deref().unwrap_or("");
         return match exc.code {
@@ -80,21 +125,69 @@ fn ch_error(e: clickhouse::error::Error) -> Error {
     }
     match e {
         clickhouse::error::Error::TimedOut => Error::Source("clickhouse: timeout".into()),
-        clickhouse::error::Error::Network(inner) => {
-            Error::Source(format!("clickhouse network: {inner}"))
-        }
+        clickhouse::error::Error::Network(inner) => Error::Source(format!(
+            "clickhouse network: {}",
+            tls.and_then(|tls| handshake_reason(inner.as_ref(), tls))
+                .unwrap_or_else(|| cause_chain(inner.as_ref()))
+        )),
         other => Error::Source(format!("clickhouse: {other}")),
     }
 }
 
+/// A client, with the TLS settings it runs when the store is `https`.
+struct Connection {
+    client: Client,
+    tls: Option<ProfileSettings>,
+}
+
+/// The client under `base`: the crate's own over `http`, else the same one on
+/// scalo's connector running `tls`.
+fn transport_for(base: &str, scheme: &str, tls: Option<&ClientTlsConfig>) -> Result<Connection> {
+    // No connect timeout over http: scalo's connector refuses an `http://` URL.
+    if scheme == "http" {
+        return match tls {
+            Some(_) => Err(Error::Config(
+                "clickhouse tls: needs an `https://` connection_string".into(),
+            )),
+            None => Ok(Connection {
+                client: Client::default(),
+                tls: None,
+            }),
+        };
+    }
+    let failed = |e| Error::Source(format!("clickhouse tls: {e}"));
+    let tls = with_clickhouse_default(&tls.cloned().unwrap_or_default())
+        .client_tls()
+        .map_err(failed)?
+        .with_connection(base);
+    let settings = tls.profile_settings().map_err(failed)?;
+    let options = ConnectorOptions::new().keepalive(TCP_KEEPALIVE);
+    let connector = HttpsConnector::new(&tls, options).map_err(failed)?;
+    Ok(Connection {
+        client: Client::with_http_client(
+            hyper_util::client::legacy::Client::builder(TokioExecutor::new())
+                .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+                .build(connector),
+        ),
+        tls: Some(settings),
+    })
+}
+
 /// A client from a URL of the form `http[s]://[user[:password]@]host[:port][/database]`,
-/// with the user, password and database percent-decoded.
+/// with the user, password and database percent-decoded, and `tls` as the
+/// trust of an `https` one.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Config`] when the URL does not parse, is not HTTP, or
-/// spells a user, password or database that is not UTF-8 once decoded.
-pub fn client_from_url(url: &str) -> Result<Client> {
+/// Returns [`Error::Config`] when the URL does not parse, is not HTTP, spells
+/// a user, password or database that is not UTF-8 once decoded, or is `http`
+/// with a `tls` section, and [`Error::Source`] when `tls` can't be built.
+pub fn client_from_url(url: &str, tls: Option<&ClientTlsConfig>) -> Result<Client> {
+    connect(url, tls).map(|connection| connection.client)
+}
+
+/// [`client_from_url`] keeping the TLS settings its errors are worded from.
+fn connect(url: &str, tls: Option<&ClientTlsConfig>) -> Result<Connection> {
     let parsed = url::Url::parse(url)
         .map_err(|e| Error::Config(format!("clickhouse connection_string: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -111,8 +204,10 @@ pub fn client_from_url(url: &str) -> Result<Client> {
         base.push(':');
         base.push_str(&port.to_string());
     }
-    let mut client = Client::default()
-        .with_url(base)
+    let connection = transport_for(&base, parsed.scheme(), tls)?;
+    let mut client = connection
+        .client
+        .with_url(&base)
         .with_setting("output_format_json_quote_64bit_integers", "0")
         .with_setting("date_time_output_format", "iso")
         .with_setting("session_timezone", "UTC");
@@ -127,12 +222,16 @@ pub fn client_from_url(url: &str) -> Result<Client> {
     if !database.is_empty() {
         client = client.with_database(database);
     }
-    Ok(client)
+    Ok(Connection {
+        client,
+        ..connection
+    })
 }
 
 /// The body chunks of one query as leased blocks.
 struct Chunks {
     cursor: BytesCursor,
+    tls: Option<ProfileSettings>,
     lease: Arc<dyn Lease>,
     done: bool,
 }
@@ -150,7 +249,7 @@ impl Chunks {
             }
             Err(e) => {
                 self.done = true;
-                Some(Err(ch_error(e)))
+                Some(Err(ch_error(e, self.tls.as_ref())))
             }
         }
     }
@@ -252,7 +351,8 @@ fn parameter_value(placeholder: &str, value: Value) -> Result<Value> {
 /// One store on a ClickHouse HTTP endpoint.
 pub struct ChStore {
     url: Arc<ScaloSecret>,
-    client: OnceCell<Client>,
+    tls: Option<ClientTlsConfig>,
+    connection: OnceCell<Connection>,
     query: String,
     /// The key columns as configured, written into the SQL.
     keys: Vec<String>,
@@ -271,6 +371,7 @@ impl ChStore {
     pub fn new(
         unit: &str,
         url: Arc<ScaloSecret>,
+        tls: Option<ClientTlsConfig>,
         query: String,
         keys: Vec<String>,
         lease: Arc<dyn Lease>,
@@ -281,7 +382,8 @@ impl ChStore {
             .collect();
         Self {
             url,
-            client: OnceCell::new(),
+            tls,
+            connection: OnceCell::new(),
             query,
             keys,
             columns: Arc::from(columns),
@@ -291,9 +393,9 @@ impl ChStore {
         }
     }
 
-    async fn client(&self) -> Result<&Client> {
-        self.client
-            .get_or_try_init(|| async { client_from_url(self.url.value().await?) })
+    async fn connection(&self) -> Result<&Connection> {
+        self.connection
+            .get_or_try_init(|| async { connect(self.url.value().await?, self.tls.as_ref()) })
             .await
     }
 
@@ -301,13 +403,14 @@ impl ChStore {
     async fn key_types(&self) -> Result<&[String]> {
         self.key_types
             .get_or_try_init(|| async {
-                let client = self.client().await?;
+                let Connection { client, tls } = self.connection().await?;
+                let failed = |e| ch_error(e, tls.as_ref());
                 let mut cursor = client
                     .query_raw(&format!("DESCRIBE ({})", self.query))
                     .fetch_bytes("JSONEachRow")
-                    .map_err(ch_error)?;
+                    .map_err(failed)?;
                 let mut body = Vec::new();
-                while let Some(chunk) = cursor.next().await.map_err(ch_error)? {
+                while let Some(chunk) = cursor.next().await.map_err(failed)? {
                     if body.len() + chunk.len() > MAX_DESCRIBE_BYTES {
                         return Err(Error::Decode(format!(
                             "DESCRIBE answer passed {MAX_DESCRIBE_BYTES} bytes"
@@ -343,14 +446,17 @@ impl ChStore {
         params: Vec<Value>,
     ) -> futures::stream::BoxStream<'_, Result<LeasedBlock>> {
         let start = async move {
-            let client = self.client().await?;
+            let Connection { client, tls } = self.connection().await?;
             let mut query = client.query_raw(&sql);
             for (i, value) in params.into_iter().enumerate() {
                 query = query.param(&format!("k{i}"), value);
             }
-            let cursor = query.fetch_bytes("JSONEachRow").map_err(ch_error)?;
+            let cursor = query
+                .fetch_bytes("JSONEachRow")
+                .map_err(|e| ch_error(e, tls.as_ref()))?;
             let chunks = Chunks {
                 cursor,
+                tls: tls.clone(),
                 lease: Arc::clone(&self.lease),
                 done: false,
             };
@@ -391,7 +497,11 @@ impl Store for ChStore {
     }
 
     fn probe(&self) -> BoxFuture<'_, Result<()>> {
-        async move { self.client().await?.ping().await.map_err(ch_error) }.boxed()
+        async move {
+            let Connection { client, tls } = self.connection().await?;
+            client.ping().await.map_err(|e| ch_error(e, tls.as_ref()))
+        }
+        .boxed()
     }
 }
 
@@ -401,7 +511,7 @@ mod tests {
 
     #[test]
     fn the_url_carries_identity_database_and_the_json_settings() {
-        let client = client_from_url("https://reader:s3cret@ch.example:8443/audit").unwrap();
+        let client = client_from_url("https://reader:s3cret@ch.example:8443/audit", None).unwrap();
         assert_eq!(client.database(), Some("audit"));
         assert_eq!(
             client.get_setting("output_format_json_quote_64bit_integers"),
@@ -413,17 +523,17 @@ mod tests {
             Some("UTC"),
             "a zone-less DateTime parameter parses as the UTC instant the row reported"
         );
-        let bare = client_from_url("http://localhost:8123").unwrap();
+        let bare = client_from_url("http://localhost:8123", None).unwrap();
         assert_eq!(bare.database(), None);
         let encoded =
-            client_from_url("https://re%40der:p%40ss%3Aw%23rd@ch.example/my%5Fdb").unwrap();
+            client_from_url("https://re%40der:p%40ss%3Aw%23rd@ch.example/my%5Fdb", None).unwrap();
         assert_eq!(encoded.database(), Some("my_db"), "decoded as HANA decodes");
         for (url, what) in [
             ("https://%FF:p@ch.example/db", "user name"),
             ("https://u:%FF@ch.example/db", "password"),
             ("https://u:p@ch.example/%FF", "database"),
         ] {
-            let err = client_from_url(url).expect_err("not UTF-8");
+            let err = client_from_url(url, None).expect_err("not UTF-8");
             assert!(
                 matches!(&err, Error::Config(text) if text.contains(what)),
                 "{url}: {err}"
@@ -440,6 +550,7 @@ mod tests {
             Arc::new(ScaloSecret::new(SensitiveString::from(
                 "http://x".to_owned(),
             ))),
+            None,
             "SELECT ts, id, body FROM audit".into(),
             vec!["ts".into(), "id".into()],
             Arc::new(NoLease),
@@ -512,13 +623,55 @@ mod tests {
     #[test]
     fn a_non_http_url_is_a_config_error() {
         assert!(matches!(
-            client_from_url("tcp://localhost:9000"),
+            client_from_url("tcp://localhost:9000", None),
             Err(Error::Config(_))
         ));
         assert!(matches!(
-            client_from_url("not a url"),
+            client_from_url("not a url", None),
             Err(Error::Config(_))
         ));
+    }
+
+    #[test]
+    fn a_tls_section_the_client_cannot_use_fails_the_build() {
+        let tls = ClientTlsConfig {
+            ca_paths: vec!["/nonexistent/ca.pem".into()],
+            ..ClientTlsConfig::default()
+        };
+        let missing = client_from_url("https://ch.example:8443", Some(&tls))
+            .expect_err("the CA file is not there");
+        assert!(
+            matches!(&missing, Error::Source(text) if text.contains("/nonexistent/ca.pem")),
+            "{missing}"
+        );
+        let cleartext = client_from_url("http://ch.example:8123", Some(&tls))
+            .expect_err("nothing would be verified");
+        assert!(matches!(cleartext, Error::Config(_)), "{cleartext}");
+    }
+
+    #[test]
+    fn the_secp256r1_hint_needs_a_group_or_unnamed_failure_on_a_profile_with_exceptions() {
+        use scalo::crypto::CryptoProfile::{Cnsa2, Cnsa2Strict};
+
+        let cases = [
+            ("the peer named nothing", Cnsa2, None, true),
+            ("no group", Cnsa2, Some(ExceptionAxis::Groups), true),
+            // A P-256 CA signing with SHA-384.
+            ("no scheme", Cnsa2, Some(ExceptionAxis::Signatures), false),
+            ("no suite", Cnsa2, Some(ExceptionAxis::Ciphers), false),
+            ("strict", Cnsa2Strict, None, false),
+            (
+                "strict, no group",
+                Cnsa2Strict,
+                Some(ExceptionAxis::Groups),
+                false,
+            ),
+        ];
+        for (case, profile, axis, want) in cases {
+            let failure = TlsFailure::NoSharedParameters { profile, axis };
+            assert_eq!(p256_may_help(&failure), want, "{case}");
+        }
+        assert!(!p256_may_help(&TlsFailure::UntrustedChain));
     }
 
     #[test]
@@ -526,15 +679,15 @@ mod tests {
         let denied = clickhouse::error::Error::BadResponse(
             "Code: 516. DB::Exception: default: Authentication failed. (AUTHENTICATION_FAILED) (version 26.3.1)".into(),
         );
-        assert!(matches!(ch_error(denied), Error::Credential(_)));
+        assert!(matches!(ch_error(denied, None), Error::Credential(_)));
         let missing = clickhouse::error::Error::BadResponse(
             "Code: 60. DB::Exception: Unknown table expression identifier 'nope'. (UNKNOWN_TABLE) (version 26.3.1)".into(),
         );
-        let mapped = ch_error(missing);
+        let mapped = ch_error(missing, None);
         assert!(matches!(mapped, Error::Source(_)));
         assert!(mapped.to_string().contains("60 UNKNOWN_TABLE"));
         assert_eq!(
-            ch_error(clickhouse::error::Error::TimedOut).api_error_code(),
+            ch_error(clickhouse::error::Error::TimedOut, None).api_error_code(),
             "timeout"
         );
     }

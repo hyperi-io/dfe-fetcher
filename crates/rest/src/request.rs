@@ -34,12 +34,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use scalo::backoff::{Backoff, hinted_delay, parse_retry_after};
-use scalo::crypto::CryptoProfile;
 use scalo::http_client::{HttpClientConfig, RequestSigner};
-use scalo::tls::{ClientTlsConfig, TlsException, TrustChoice};
+use scalo::tls::{ClientTlsConfig, ProfileSettings, TlsFailure};
 
-use dfe_fetcher_core::error::{Error, Result};
+use dfe_fetcher_core::error::{Error, Result, cause_chain};
 use dfe_fetcher_core::metric_names;
+use dfe_fetcher_core::tls::with_public_rest_default;
 
 use crate::auth::{AuthMode, credential_error};
 use crate::origin::OriginSet;
@@ -117,7 +117,7 @@ pub fn http_client_with(
             "rest_client.tls.server_name is not taken: the URL's host is the name checked".into(),
         ));
     }
-    let mut tls = rest_client_tls(tls)
+    let mut tls = with_public_rest_default(tls)
         .client_tls()
         .map(|tls| tls.with_connection("rest_client"))
         .and_then(|tls| scalo::tls::build_client_tls(&tls))
@@ -183,9 +183,17 @@ impl ExchangeClients {
             max_retry_interval_ms: 0,
             retry_non_idempotent: false,
             user_agent: Some(concat!("dfe-fetcher/", env!("CARGO_PKG_VERSION")).to_owned()),
-            tls: rest_client_tls(tls),
+            tls: with_public_rest_default(tls),
             ..Default::default()
         }
+    }
+
+    /// The TLS settings `rest_client.tls` gives the data and exchange clients.
+    pub(crate) fn tls_settings(&self) -> Option<ProfileSettings> {
+        with_public_rest_default(&self.tls)
+            .client_tls()
+            .and_then(|tls| tls.profile_settings())
+            .ok()
     }
 
     /// The settings an exchange's acquisition deadline is computed from.
@@ -256,45 +264,6 @@ fn build_exchange_client(tls: &ClientTlsConfig, origin: &str) -> Result<Arc<Exch
     ExchangeClient::with_redirect_policy(config, reqwest::redirect::Policy::none())
         .map(Arc::new)
         .map_err(|e| Error::Source(format!("failed to build the exchange HTTP client: {e}")))
-}
-
-/// scalo's built-in `public-rest` exception, which a REST client trusting only
-/// the stock OS CA roots takes on `cnsa2`, since every server it can verify then
-/// has a public CA chain. scalo reserves the name, so a spelt-out copy is refused.
-fn public_rest_exception() -> Option<TlsException> {
-    TlsException::built_in("public-rest").ok()
-}
-
-/// `tls` with [`public_rest_exception`] added when it names no exception, its
-/// profile takes one, and it trusts the stock OS CA roots and no CA file.
-/// `public-web` already offers what the exception adds, and scalo refuses an
-/// exception that adds nothing to its profile, so that profile takes none.
-fn rest_client_tls(tls: &ClientTlsConfig) -> ClientTlsConfig {
-    with_public_rest(tls, os_roots_replaced())
-}
-
-/// Whether `SSL_CERT_FILE` or `SSL_CERT_DIR` replaces the OS roots, which is
-/// one way a private CA reaches them.
-fn os_roots_replaced() -> bool {
-    ["SSL_CERT_FILE", "SSL_CERT_DIR"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-}
-
-/// [`rest_client_tls`] with the OS roots' state given.
-fn with_public_rest(tls: &ClientTlsConfig, os_roots_replaced: bool) -> ClientTlsConfig {
-    let mut tls = tls.clone();
-    let public_roots_only = matches!(tls.trust, TrustChoice::Native | TrustChoice::Platform)
-        && tls.ca_paths.is_empty()
-        && !os_roots_replaced;
-    if public_roots_only
-        && tls.exception.is_none()
-        && tls.profile.takes_exceptions()
-        && tls.profile != CryptoProfile::PublicWeb
-    {
-        tls.exception = public_rest_exception();
-    }
-    tls
 }
 
 /// Follow a redirect only when it stays on the origin the request went to.
@@ -389,6 +358,7 @@ pub struct RequestExecutor {
     retry: RetrySpec,
     error_at: Option<String>,
     quota: Vec<(String, String)>,
+    tls: Option<ProfileSettings>,
 }
 
 impl RequestExecutor {
@@ -406,7 +376,15 @@ impl RequestExecutor {
             retry,
             error_at,
             quota,
+            tls: None,
         }
+    }
+
+    /// Word a handshake failure for the settings the client was built on.
+    #[must_use]
+    pub fn with_tls(mut self, tls: Option<ProfileSettings>) -> Self {
+        self.tls = tls;
+        self
     }
 
     /// The client the shape builds its requests on, so a request reaches
@@ -507,7 +485,14 @@ impl RequestExecutor {
                     // reqwest's Display appends the request URL, which carries
                     // the credential under `auth.api_key.query`.
                     let timed_out = e.is_timeout();
-                    let text = format!("request failed: {}", e.without_url());
+                    let e = e.without_url();
+                    // scalo's words for a handshake, which the log masker leaves whole.
+                    let reason = self
+                        .tls
+                        .as_ref()
+                        .and_then(|tls| TlsFailure::find(&e, tls))
+                        .map_or_else(|| cause_chain(&e), |failure| failure.to_string());
+                    let text = format!("request failed: {reason}");
                     let error = if timed_out {
                         Error::Timeout(text)
                     } else {
@@ -589,6 +574,9 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::auth::{Placed, Secret};
+    use dfe_fetcher_core::tls::public_rest_exception;
+    use scalo::crypto::CryptoProfile;
+    use scalo::tls::{TlsException, TrustChoice};
 
     #[test]
     fn the_shared_client_builds_on_this_platform() {
@@ -750,88 +738,6 @@ pub(crate) mod tests {
             let named = exception.as_ref().map(TlsException::name);
             assert_eq!(server_saw, agreed, "{server_kind:?}, exception {named:?}");
             assert_eq!(sent.is_ok(), agreed.is_some(), "{server_kind:?}: {sent:?}");
-        }
-    }
-
-    /// The `public-rest` exception reaches a client that trusts the stock OS
-    /// CA roots alone, and never one with a CA file, replaced OS roots, its
-    /// own exception or `cnsa2-strict`.
-    #[test]
-    fn the_public_rest_exception_reaches_only_a_client_on_the_public_roots() {
-        let ca = || vec![std::path::PathBuf::from("/etc/tls/ca.pem")];
-        let operator = TlsException::new("operator-ca", "the operator's API signs with RSA")
-            .signatures(["public_pki"]);
-        let cases = [
-            (
-                "native",
-                ClientTlsConfig::default(),
-                false,
-                Some("public-rest"),
-            ),
-            (
-                "platform",
-                ClientTlsConfig {
-                    trust: TrustChoice::Platform,
-                    ..ClientTlsConfig::default()
-                },
-                false,
-                Some("public-rest"),
-            ),
-            ("replaced OS roots", ClientTlsConfig::default(), true, None),
-            (
-                "bundle",
-                ClientTlsConfig {
-                    trust: TrustChoice::Bundle,
-                    ca_paths: ca(),
-                    ..ClientTlsConfig::default()
-                },
-                false,
-                None,
-            ),
-            (
-                "native with a CA file",
-                ClientTlsConfig {
-                    ca_paths: ca(),
-                    ..ClientTlsConfig::default()
-                },
-                false,
-                None,
-            ),
-            (
-                "its own exception",
-                ClientTlsConfig {
-                    exception: Some(operator),
-                    ..ClientTlsConfig::default()
-                },
-                false,
-                Some("operator-ca"),
-            ),
-            (
-                "cnsa2-strict",
-                ClientTlsConfig {
-                    profile: "cnsa2-strict".parse().unwrap(),
-                    ..ClientTlsConfig::default()
-                },
-                false,
-                None,
-            ),
-            (
-                "public-web",
-                ClientTlsConfig {
-                    profile: CryptoProfile::PublicWeb,
-                    ..ClientTlsConfig::default()
-                },
-                false,
-                None,
-            ),
-        ];
-        for (case, tls, replaced, want) in cases {
-            let tls = with_public_rest(&tls, replaced);
-            assert_eq!(
-                tls.exception.as_ref().map(TlsException::name),
-                want,
-                "{case}"
-            );
         }
     }
 

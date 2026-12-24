@@ -1192,6 +1192,7 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -1204,6 +1205,7 @@ dependencies = [
  "dfe-clickhouse",
  "dfe-fetcher-core",
  "futures",
+ "hyper-util",
  "metrics",
  "percent-encoding",
  "scalo",

@@ -31,9 +31,11 @@ use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::output::OutputManager;
 use dfe_fetcher::pipeline::PipelineState;
 use dfe_fetcher_core::CheckpointValue;
+use dfe_fetcher_core::RowSource;
 use dfe_fetcher_core::batch::Lease;
 use dfe_fetcher_core::checkpoint::CursorStore;
 use dfe_fetcher_db::{DbInstance, DbShape};
+use dfe_fetcher_rest::{RestInstance, RestProfile, RestShape};
 
 struct Counting(AtomicI64);
 
@@ -301,4 +303,307 @@ async fn a_clickhouse_tail_resumes_from_the_committed_keyset_through_typed_place
         ["a", "b", "c", "d", "e"],
         "every row once, in key order, across the restart"
     );
+}
+
+/// One tick of `shape`, returning its row count or the error's text.
+async fn tick_once(shape: Box<dyn RowSource>, config: Config) -> Result<u64, String> {
+    let transport = Arc::new(
+        MemoryTransport::new(&MemoryConfig {
+            buffer_size: 100,
+            ..MemoryConfig::default()
+        })
+        .expect("memory transport"),
+    );
+    let shared = SharedConfig::new(config.clone());
+    let metrics = Arc::new(Metrics::new());
+    let state = Arc::new(
+        PipelineState::new(
+            shared.clone(),
+            Arc::clone(&metrics),
+            Some(OutputManager::memory(transport)),
+            CancellationToken::new(),
+        )
+        .expect("pipeline state"),
+    );
+    Driver::new(DriverParts {
+        shape,
+        connection_id: "ca".into(),
+        instance_id: "inst".into(),
+        shared_config: shared,
+        emitter: Emitter::new(
+            Arc::clone(&state),
+            Arc::clone(&metrics),
+            config.accumulate.in_flight,
+        ),
+        pressure: None,
+        memory_guard: Arc::clone(state.memory_guard()),
+        checkpoints: None,
+        metrics,
+        shutdown: CancellationToken::new(),
+    })
+    .run_tick(None)
+    .await
+    .map(|report| report.rows)
+    .map_err(|e| e.to_string())
+}
+
+/// `text` as the service's log writes it, under scalo's default masking.
+fn masked(text: &str) -> String {
+    let fields = scalo::logger::default_sensitive_fields();
+    let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+    scalo::logger::mask_sensitive_string(text, &fields)
+}
+
+/// A CA file holding `pem`.
+fn ca_file(pem: &[u8]) -> tempfile::NamedTempFile {
+    let mut file = tempfile::NamedTempFile::new().expect("temp file");
+    std::io::Write::write_all(&mut file, pem).expect("write the CA");
+    file
+}
+
+/// A ClickHouse store and a REST instance, each against a server on a private
+/// CA: they read with the CA named and fail naming the certificate without it.
+#[tokio::test]
+async fn a_private_ca_is_trusted_only_when_the_tls_section_names_it() {
+    let Some(server) = common::acquire_clickhouse_tls().await else {
+        return;
+    };
+    let right = ca_file(&server.ca_pem);
+    let other = ca_file(common::private_chain("localhost").ca.as_bytes());
+    let ca = |file: &tempfile::NamedTempFile| format!("ca_paths: '{}'", file.path().display());
+    let untrusted = Err("does not chain to a trusted CA");
+    // The REST client is tried on the first three rows.
+    let cases = [
+        ("the CA named", Some(ca(&right)), Ok(1)),
+        ("no tls section", None, untrusted),
+        ("another CA", Some(ca(&other)), untrusted),
+        (
+            "a CA file that is not there",
+            Some("ca_paths: /nonexistent/ca.pem".to_owned()),
+            Err("/nonexistent/ca.pem"),
+        ),
+        (
+            "cnsa2-strict on a P-384 chain",
+            Some(format!("profile: cnsa2-strict, {}", ca(&right))),
+            Err("shares no suite, group or signature scheme"),
+        ),
+    ];
+    let check = |who: &str, case: &str, want: &Result<u64, &str>, got: &Result<u64, String>| match (
+        want, got,
+    ) {
+        (Ok(rows), Ok(seen)) => assert_eq!(seen, rows, "{who}, {case}"),
+        (Err(text), Err(seen)) => {
+            assert!(seen.contains(text), "{who}, {case}: {seen}");
+            assert_eq!(
+                &masked(seen),
+                seen,
+                "{who}, {case}: the log masker leaves the reason whole"
+            );
+        }
+        _ => panic!("{who}, {case}: wanted {want:?}, got {got:?}"),
+    };
+
+    for (case, tls, want) in &cases {
+        let section = tls
+            .as_ref()
+            .map_or_else(String::new, |tls| format!("tls: {{ {tls} }}\n"));
+        let instance: DbInstance = scalo::yaml::from_str(
+            &format!(
+                "engine: clickhouse\nconnection_string: '{}/default'\n{section}topic: ch\nstores:\n  - {{ unit: one, shape: tail, query: 'SELECT toUInt64(1) AS n', key: [n] }}\n",
+                server.url
+            ),
+            "config.yaml",
+            scalo::yaml::Profile::Config,
+        )
+        .expect("instance parses");
+        let lease: Arc<dyn Lease> = Arc::new(Counting(AtomicI64::new(0)));
+        let mut config = Config::default();
+        config.dlq.enabled = false;
+        // A section no client can be built from is refused before any tick.
+        let got = match DbShape::from_instance(&instance, "ca", &lease) {
+            Ok(store) => Box::pin(tick_once(Box::new(store), config)).await,
+            Err(e) => Err(e.to_string()),
+        };
+        check("clickhouse", case, want, &got);
+    }
+
+    let profile: RestProfile = scalo::yaml::from_str(
+        "profile: ch_rest\nbase_url: \"{{ vars.base_url }}\"\nauth: { accepts: [none] }\nendpoints:\n  - unit: one\n    path: /\n    query: { query: 'SELECT 1 AS n FORMAT JSONEachRow' }\n    rows: { decoder: ndjson }\n",
+        "profile.yaml",
+        scalo::yaml::Profile::Config,
+    )
+    .expect("profile parses");
+    let mut instance: RestInstance = scalo::yaml::from_str(
+        "profile: ch_rest\ntopic: ch\nauth: { mode: none }\n",
+        "instance.yaml",
+        scalo::yaml::Profile::Config,
+    )
+    .expect("instance parses");
+    instance
+        .vars
+        .insert("base_url".into(), Value::String(server.url.clone()));
+    for (case, tls, want) in &cases[..3] {
+        let section = tls
+            .as_ref()
+            .map_or_else(String::new, |tls| format!("tls: {{ {tls} }}"));
+        let mut config = Config::default();
+        config.rest_client = scalo::yaml::from_str(
+            &format!("{{ {section} }}"),
+            "rest_client.yaml",
+            scalo::yaml::Profile::Config,
+        )
+        .expect("rest_client parses");
+        config.dlq.enabled = false;
+        let shape = RestShape::from_instance(
+            &profile,
+            &instance,
+            "ca",
+            dfe_fetcher_rest::http_client(&config.rest_client.tls).expect("client"),
+            &dfe_fetcher_rest::exchange_clients(&config.rest_client.tls).expect("exchange"),
+        )
+        .expect("bind");
+        let got = Box::pin(tick_once(Box::new(shape), config)).await;
+        check("rest", case, want, &got);
+    }
+}
+
+/// The store sends `date_time_output_format=iso` and `session_timezone=UTC`,
+/// which a `readonly = 1` user may not change.
+#[tokio::test]
+async fn a_readonly_user_reads_when_it_may_take_the_stores_settings() {
+    let Some(db) = common::acquire_clickhouse("db-clickhouse-readonly").await else {
+        return;
+    };
+    let url = format!("http://{}:{}", db.host, db.port);
+    let cases = [
+        ("readonly_one", "readonly = 1", Err("164 READONLY")),
+        ("readonly_two", "readonly = 2", Ok(1)),
+        (
+            "readonly_one_preset",
+            "date_time_output_format = 'iso', session_timezone = 'UTC', readonly = 1",
+            Ok(1),
+        ),
+    ];
+    for (user, settings, want) in cases {
+        seed(
+            &url,
+            &format!(
+                "CREATE USER OR REPLACE {user} IDENTIFIED BY 'readonly-pw' SETTINGS {settings}"
+            ),
+        )
+        .await;
+        let instance: DbInstance = scalo::yaml::from_str(
+            &format!(
+                "engine: clickhouse\nconnection_string: 'http://{user}:readonly-pw@{}:{}/default'\ntopic: ch\nstores:\n  - {{ unit: one, shape: tail, query: 'SELECT toUInt64(1) AS n', key: [n] }}\n",
+                db.host, db.port
+            ),
+            "config.yaml",
+            scalo::yaml::Profile::Config,
+        )
+        .expect("instance parses");
+        let lease: Arc<dyn Lease> = Arc::new(Counting(AtomicI64::new(0)));
+        let store = DbShape::from_instance(&instance, "readonly", &lease).expect("shape");
+        let mut config = Config::default();
+        config.dlq.enabled = false;
+        match (want, Box::pin(tick_once(Box::new(store), config)).await) {
+            (Ok(rows), Ok(seen)) => assert_eq!(seen, rows, "{user}"),
+            (Err(text), Err(seen)) => assert!(seen.contains(text), "{user}: {seen}"),
+            (want, got) => panic!("{user}: wanted {want:?}, got {got:?}"),
+        }
+    }
+}
+
+/// ClickHouse 25.3 exchanges keys over HTTPS on `secp256r1` alone. A store
+/// with no CA named reaches its certificate, and one with a CA named fails
+/// naming what to add.
+#[tokio::test]
+async fn a_clickhouse_that_offers_p256_alone_is_reached_or_says_what_to_add() {
+    if !runs_on_the_os_roots(
+        "db_clickhouse::a_clickhouse_that_offers_p256_alone_is_reached_or_says_what_to_add",
+    ) {
+        return;
+    }
+    let Some(server) = common::acquire_clickhouse_p256_tls().await else {
+        return;
+    };
+    let right = ca_file(&server.ca_pem);
+    let ca = format!("ca_paths: '{}'", right.path().display());
+    let exception = |axes: &str| {
+        format!("{ca}, exception: {{ name: old-clickhouse, reason: an older server, {axes} }}")
+    };
+    // Trusting the OS roots alone, the handshake ends at the private CA.
+    let untrusted = Err("does not chain to a trusted CA");
+    let no_group = Err("`secp256r1`");
+    let cases = [
+        ("no tls section", None, untrusted),
+        ("an empty tls section", Some(String::new()), untrusted),
+        ("the CA named", Some(ca.clone()), no_group),
+        (
+            "the CA and public_pki",
+            Some(exception("signatures: public_pki")),
+            no_group,
+        ),
+        (
+            "the CA and secp256r1",
+            Some(exception("groups: [secp256r1]")),
+            Ok(1),
+        ),
+    ];
+    for (case, tls, want) in &cases {
+        let got = tick_clickhouse(&format!("{}/default", server.url), tls.as_deref()).await;
+        match (want, &got) {
+            (Ok(rows), Ok(seen)) => assert_eq!(seen, rows, "{case}"),
+            (Err(text), Err(seen)) => {
+                assert!(seen.contains(text), "{case}: {seen}");
+                assert_eq!(
+                    &masked(seen),
+                    seen,
+                    "{case}: the log masker leaves the reason whole"
+                );
+            }
+            _ => panic!("{case}: wanted {want:?}, got {got:?}"),
+        }
+    }
+}
+
+/// Cargo sets `SSL_CERT_FILE` and `SSL_CERT_DIR` in a test process, which
+/// drops the default exception. With either set, this runs `test` again
+/// without them, asserts it passed there and returns false.
+fn runs_on_the_os_roots(test: &str) -> bool {
+    let names = ["SSL_CERT_FILE", "SSL_CERT_DIR"];
+    if names.iter().all(|name| std::env::var_os(name).is_none()) {
+        return true;
+    }
+    let mut run = std::process::Command::new(std::env::current_exe().expect("the test binary"));
+    run.args(["--exact", test, "--nocapture"]);
+    for name in names {
+        run.env_remove(name);
+    }
+    let out = run.output().expect("the test runs again");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{test} on the OS roots:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
+/// One tick of a tail of one row on `url`, with `tls` as the body of the
+/// instance's section.
+async fn tick_clickhouse(url: &str, tls: Option<&str>) -> Result<u64, String> {
+    let section = tls.map_or_else(String::new, |tls| format!("tls: {{ {tls} }}\n"));
+    let instance: DbInstance = scalo::yaml::from_str(
+        &format!(
+            "engine: clickhouse\nconnection_string: '{url}'\n{section}topic: ch\nstores:\n  - {{ unit: one, shape: tail, query: 'SELECT toUInt64(1) AS n', key: [n] }}\n"
+        ),
+        "config.yaml",
+        scalo::yaml::Profile::Config,
+    )
+    .expect("instance parses");
+    let lease: Arc<dyn Lease> = Arc::new(Counting(AtomicI64::new(0)));
+    let store = DbShape::from_instance(&instance, "ca", &lease).expect("shape");
+    let mut config = Config::default();
+    config.dlq.enabled = false;
+    Box::pin(tick_once(Box::new(store), config)).await
 }
