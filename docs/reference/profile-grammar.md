@@ -44,46 +44,46 @@ Every closed enum of the grammar, with the shipped profiles that use each
 entry.
 
 | Axis | Vocabulary | Shipped profiles that use it |
-|------|------------|------------------------------|
+| --- | --- | --- |
 | Auth mode (`auth.accepts`, instance `auth.mode`) | `none` | pypi, crates_io, go_modules |
-| | `bearer` (static token) | github, cloudflare, onepassword, slack, okta, runzero, gcp |
-| | `api_key` (named header with a prefix, or a query parameter) | okta (`SSWS`) |
-| | `basic` | s4hana |
-| | `oauth2_client_credentials` (cached until shortly before expiry. Per-unit `auth.scope`. `expose` allow-lists token-response fields for templates. `client_assertion` authenticates the exchange with a private-key JWT in place of a client secret) | azure, m365, bitwarden, crowdstrike, salesforce, runzero, okta, s4hana |
-| | `jwt_bearer` (RFC 7523 RS256 assertion from a service-account key, a key file or a bare PEM. Claim templates) | gcp, gcp_pubsub, google_workspace, salesforce |
-| | `gce_metadata` (the workload's token from the metadata server) | gcp, gcp_pubsub |
-| | `signature` (a keyed digest over a canonical string of the request, in the digest, canonical layout and placement the profile names. Duo's versions are presets of it) | duo |
-| | `sigv4` (AWS Signature v4, service and region rendered per request) | aws, object_store |
-| | `credentials` (more than one credential on the one request, each where the profile places it. A placement may compose several into one value) | datadog |
-| | `session_login` (a login call mints a session token, read from a JSON pointer or a response header and carried in a header of the appliance's naming) | none shipped |
+|  | `bearer` (static token) | github, cloudflare, onepassword, slack, okta, runzero, gcp |
+|  | `api_key` (named header with a prefix, or a query parameter) | okta (`SSWS`) |
+|  | `basic` | s4hana |
+|  | `oauth2_client_credentials` (cached until shortly before expiry. Per-unit `auth.scope`. `expose` allow-lists token-response fields for templates. `client_assertion` authenticates the exchange with a private-key JWT in place of a client secret) | azure, m365, bitwarden, crowdstrike, salesforce, runzero, okta, s4hana |
+|  | `jwt_bearer` (RFC 7523 RS256 assertion from a service-account key, a key file or a bare PEM. Claim templates) | gcp, gcp_pubsub, google_workspace, salesforce |
+|  | `gce_metadata` (the workload's token from the metadata server) | gcp, gcp_pubsub |
+|  | `signature` (a keyed digest over a canonical string of the request, in the digest, canonical layout and placement the profile names. Duo's versions are presets of it) | duo |
+|  | `sigv4` (AWS Signature v4, service and region rendered per request) | aws, object_store |
+|  | `credentials` (more than one credential on the one request, each where the profile places it. A placement may compose several into one value) | datadog |
+|  | `session_login` (a login call mints a session token, read from a JSON pointer or a response header and carried in a header of the appliance's naming) | none shipped |
 | Pager (`paginate.strategy`) | `none` | runzero, azure `log_analytics` |
-| | `link_header` (RFC 5988 `rel="next"`) | github, okta |
-| | `cursor` (a token from the body or a header, injected into `query:`, `body:`, `body_replace:` or the path, and a list cursor is comma-joined) | aws, bitwarden, datadog, duo, gcp, google_workspace, onepassword, slack |
-| | `page_number` (bounded by `total_pages_at`) | cloudflare |
-| | `offset` (advanced by rows received, bounded by `total_at` or a short page) | crowdstrike |
-| | `request_path` (the next URL from the body or a header, relative resolved against the page) | azure, crates_io, m365, salesforce, s4hana |
+|  | `link_header` (RFC 5988 `rel="next"`) | github, okta |
+|  | `cursor` (a token from the body or a header, injected into `query:`, `body:`, `body_replace:` or the path, and a list cursor is comma-joined) | aws, bitwarden, datadog, duo, gcp, google_workspace, onepassword, slack |
+|  | `page_number` (bounded by `total_pages_at`) | cloudflare |
+|  | `offset` (advanced by rows received, bounded by `total_at` or a short page) | crowdstrike |
+|  | `request_path` (the next URL from the body or a header, relative resolved against the page) | azure, crates_io, m365, salesforce, s4hana |
 | Decoder (`rows.decoder`) | `json_array` (streamed) | github, okta, m365 |
-| | `ndjson` (streamed) | runzero, object_store |
-| | `json_at` (a wrapped page, rows at a JSON pointer) | aws, azure, bitwarden, cloudflare, crates_io `versions`, crowdstrike, datadog, duo, gcp, gcp_pubsub, google_workspace, m365 `alerts`, onepassword, s4hana, salesforce, slack |
-| | `document` (the whole body is one row) | pypi, crates_io, go_modules, aws `cloudwatch_metrics` |
-| | `json` (an array is its elements, anything else one row) | object_store |
-| | `lines` (plain text, one row per line) | go_modules, object_store |
-| | `csv` (one object per record, optional header) | salesforce `event_log_file` |
-| | `xml` (one object per record element, streamed, a SOAP envelope unwrapped and a Fault fails the unit) | object_store |
+|  | `ndjson` (streamed) | runzero, object_store |
+|  | `json_at` (a wrapped page, rows at a JSON pointer) | aws, azure, bitwarden, cloudflare, crates_io `versions`, crowdstrike, datadog, duo, gcp, gcp_pubsub, google_workspace, m365 `alerts`, onepassword, s4hana, salesforce, slack |
+|  | `document` (the whole body is one row) | pypi, crates_io, go_modules, aws `cloudwatch_metrics` |
+|  | `json` (an array is its elements, anything else one row) | object_store |
+|  | `lines` (plain text, one row per line) | go_modules, object_store |
+|  | `csv` (one object per record, optional header) | salesforce `event_log_file` |
+|  | `xml` (one object per record element, streamed, a SOAP envelope unwrapped and a Fault fails the unit) | object_store |
 | Row flags (`rows.*`) | `gzip` (inflate a gzip member sequence before framing), `quoted` (each row is a JSON string holding the row), `header` (CSV) | object_store, aws `config`, salesforce |
 | Construct (`construct.*`, at most one of the last three per unit) | `keyset` (one page sequence per key of a list, from a template or a first request) | aws, azure, pypi, crates_io, go_modules |
-| | `lookup` (a second request per batch of ids the pages yield, with its rows and pager) | aws `guardduty`, aws `cloudwatch_metrics`, crowdstrike |
-| | `manifest` (a second request per item the pages point at. `key` and `position` give each row an item checkpoint) | m365, object_store, salesforce, go_modules |
-| | `queue` (rows have an ack id. The ack request goes out after delivery) | gcp_pubsub |
+|  | `lookup` (a second request per batch of ids the pages yield, with its rows and pager) | aws `guardduty`, aws `cloudwatch_metrics`, crowdstrike |
+|  | `manifest` (a second request per item the pages point at. `key` and `position` give each row an item checkpoint) | m365, object_store, salesforce, go_modules |
+|  | `queue` (rows have an ack id. The ack request goes out after delivery) | gcp_pubsub |
 | `prelude` | idempotent requests sent once per tick before the first page | m365 (the subscription start) |
 | Row builder (`rows.builder`, or `fold` for a folding one) | `columnar_table` | azure `log_analytics` |
-| | `cloudwatch_logs` | aws `cloudwatch_logs` |
-| | `cloudwatch_metrics` | aws `cloudwatch_metrics` |
-| | `go_module_aggregate` (a fold) | go_modules |
-| | `wrap_non_object` | object_store |
-| | `pubsub_message` | gcp_pubsub |
-| | `cloudtrail_event` | aws `cloudtrail` |
-| | `event_time` | azure `entra_signins`, `entra_directory_audits`, `entra_provisioning` |
+|  | `cloudwatch_logs` | aws `cloudwatch_logs` |
+|  | `cloudwatch_metrics` | aws `cloudwatch_metrics` |
+|  | `go_module_aggregate` (a fold) | go_modules |
+|  | `wrap_non_object` | object_store |
+|  | `pubsub_message` | gcp_pubsub |
+|  | `cloudtrail_event` | aws `cloudtrail` |
+|  | `event_time` | azure `entra_signins`, `entra_directory_audits`, `entra_provisioning` |
 | Lister (`lister`) | `s3` (`ListObjectsV2`, the keys modified after the unit's checkpoint) | object_store |
 | Window (`window.format`) | `rfc3339_secs`, `rfc3339_millis`, `epoch_secs`, `epoch_millis`, `strftime:<pattern>`. `step` chunks the window, `lookback` is the window of a tick run with none, which a scheduled tick never is. A unit may override the format | every incremental profile |
 | Method | `GET` (retried by default), `POST` (retried with `retry.retry_non_idempotent` set, never otherwise) | every profile |
@@ -93,20 +93,20 @@ entry.
 ## Profile
 
 | Field | Meaning |
-|-------|---------|
-| `profile` | Registry key of a shipped profile. An inline profile may leave it empty. |
-| `maturity` | `alpha`, `beta` or `stable`. The fetcher warns at startup for an enabled non-stable source. |
-| `base_url` | Template. Must reference a variable, never a literal URL, because a profile has no identity. Rendered per unit, so a unit's `vars` can pick the host. |
-| `allow_hosts` | Origins a rendered URL may name besides `base_url`'s, for an API that answers on a second host (a sovereign cloud repointing `management_url`). Each entry is a template like `base_url`, so the host comes from the instance's vars, and names one exact origin: there are no wildcards, because a suffix match lets `example.com.evil.net` pass for `example.com`. Empty by default. The shipped `salesforce` profile declares its org's `instance_url`. |
-| `shape` | Default `shape` of every endpoint (`incremental` or `dump`). |
-| `auth` | Accepted modes and the settings of each ([Auth](#auth)). |
-| `headers` | Header templates on every request. |
-| `retry`, `error`, `quota` | [Retry, errors and quota](#retry-errors-and-quota). |
-| `window` | [Window](#window). |
-| `probe` | The health-check request ([Probe](#probe)). |
-| `defaults` | Values every endpoint inherits unless it sets one ([Endpoints](#endpoints)). |
-| `endpoints` | The units. |
-| `vars` | Default `vars` an instance may override. |
+| --- | --- |
+| `profile` | Registry key of a shipped profile. An inline profile may leave it empty |
+| `maturity` | `alpha`, `beta` or `stable`. The fetcher warns at startup for an enabled non-stable source |
+| `base_url` | Template. Must reference a variable, never a literal URL, because a profile has no identity. Rendered per unit, so a unit's `vars` can pick the host |
+| `allow_hosts` | Origins a rendered URL may name besides `base_url`'s, for an API that answers on a second host (a sovereign cloud repointing `management_url`). Each entry is a template like `base_url`, so the host comes from the instance's vars, and names one exact origin: there are no wildcards, because a suffix match lets `example.com.evil.net` pass for `example.com`. Empty by default. The shipped `salesforce` profile declares its org's `instance_url` |
+| `shape` | Default `shape` of every endpoint (`incremental` or `dump`) |
+| `auth` | Accepted modes and the settings of each ([Auth](#auth)) |
+| `headers` | Header templates on every request |
+| `retry`, `error`, `quota` | [Retry, errors and quota](#retry-errors-and-quota) |
+| `window` | [Window](#window) |
+| `probe` | The health-check request ([Probe](#probe)) |
+| `defaults` | Values every endpoint inherits unless it sets one ([Endpoints](#endpoints)) |
+| `endpoints` | The units |
+| `vars` | Default `vars` an instance may override |
 
 ## Auth
 
@@ -115,16 +115,16 @@ the settings of each mode. Identity (tokens, keys, secrets) lives on the
 instance, never here.
 
 | Mode | Fields |
-|------------|--------|
-| `api_key` | `header` (the header carrying the key), `query` (the query parameter carrying it), `prefix` (text put in front of the key in a header, e.g. `"SSWS "`. A query parameter has the key alone, so a prefix beside `query` is refused rather than dropped). |
-| `oauth2_client_credentials` | `token_url` (template), `scope` (omitted from the form when empty), `expires_in_fallback_secs` (lifetime assumed when the response has no `expires_in`), `early_refresh_secs`, `expose` (top-level token-response fields the templates read as `auth.<name>`. `access_token`, `refresh_token`, `id_token` and `client_secret` are refused), `client_assertion` (see [Authenticating the exchange with a key instead of a secret](#authenticating-the-exchange-with-a-key-instead-of-a-secret)). The exchange posts `grant_type=client_credentials`, `client_id`, `client_secret` and the scope as a form. |
-| `jwt_bearer` | `token_url` (template. May read `auth.token_uri` from a service-account key), `claims` (templates for `iss`, `scope`, `aud` and an optional `sub`. A claim that renders empty is left out), `ttl_secs` (`exp - iat`), `expires_in_fallback_secs`, `early_refresh_secs`, `expose`. The authenticator exposes `client_email` and `token_uri` from a service-account key and `token_url` once rendered. |
-| `gce_metadata` | `url` (the service account's token URL on the metadata server, a template), `expires_in_fallback_secs`, `early_refresh_secs`. |
-| `sigv4` | `service` and `region` (both templates, rendered per request from the unit's context. The body's SHA-256 is the payload hash). |
-| `signature` | `preset` (a shipped scheme by name), or the scheme spelled out: `digest`, `keying`, `canonical`, `encoding`, `headers`, `signed_header_prefix`, `place`, `header`, `prefix`. See [Signing a request](#signing-a-request). |
-| `credentials` | A list of placements: `header` or `query` (exactly one) with an optional `prefix`, carrying either `from` (one named credential as it resolved) or `value` (a value composed of `{{ credentials.<name> }}` placeholders). See [More than one credential on a request](#more-than-one-credential-on-a-request). |
-| `session_login` | `url` (the login endpoint, a template), `send`, `username_field` / `password_field`, `body`, `token_at` or `token_header`, `ttl_secs`, `early_refresh_secs`, `header`, `prefix`. See [Logging in for a session token](#logging-in-for-a-session-token). |
-| `bearer`, `basic`, `none` | No profile-side settings. |
+| --- | --- |
+| `api_key` | `header` (the header carrying the key), `query` (the query parameter carrying it), `prefix` (text put in front of the key in a header, e.g. `"SSWS "`. A query parameter has the key alone, so a prefix beside `query` is refused rather than dropped) |
+| `oauth2_client_credentials` | `token_url` (template), `scope` (omitted from the form when empty), `expires_in_fallback_secs` (lifetime assumed when the response has no `expires_in`), `early_refresh_secs`, `expose` (top-level token-response fields the templates read as `auth.<name>`. `access_token`, `refresh_token`, `id_token` and `client_secret` are refused), `client_assertion` (see [Authenticating the exchange with a key instead of a secret](#authenticating-the-exchange-with-a-key-instead-of-a-secret)). The exchange posts `grant_type=client_credentials`, `client_id`, `client_secret` and the scope as a form |
+| `jwt_bearer` | `token_url` (template. May read `auth.token_uri` from a service-account key), `claims` (templates for `iss`, `scope`, `aud` and an optional `sub`. A claim that renders empty is left out), `ttl_secs` (`exp - iat`), `expires_in_fallback_secs`, `early_refresh_secs`, `expose`. The authenticator exposes `client_email` and `token_uri` from a service-account key and `token_url` once rendered |
+| `gce_metadata` | `url` (the service account's token URL on the metadata server, a template), `expires_in_fallback_secs`, `early_refresh_secs` |
+| `sigv4` | `service` and `region` (both templates, rendered per request from the unit's context. The body's SHA-256 is the payload hash) |
+| `signature` | `preset` (a shipped scheme by name), or the scheme spelled out: `digest`, `keying`, `canonical`, `encoding`, `headers`, `signed_header_prefix`, `place`, `header`, `prefix`. See [Signing a request](#signing-a-request) |
+| `credentials` | A list of placements: `header` or `query` (exactly one) with an optional `prefix`, carrying either `from` (one named credential as it resolved) or `value` (a value composed of `{{ credentials.<name> }}` placeholders). See [More than one credential on a request](#more-than-one-credential-on-a-request) |
+| `session_login` | `url` (the login endpoint, a template), `send`, `username_field` / `password_field`, `body`, `token_at` or `token_header`, `ttl_secs`, `early_refresh_secs`, `header`, `prefix`. See [Logging in for a session token](#logging-in-for-a-session-token) |
+| `bearer`, `basic`, `none` | No profile-side settings |
 
 A mode that mints a token for a scope (`oauth2_client_credentials`,
 `jwt_bearer`) lets a unit ask for a different scope with `endpoints[].auth.scope`. Units
@@ -167,9 +167,9 @@ auth:
 ```
 
 | Field | Meaning |
-|-------|---------|
-| `ttl_secs` | Assertion lifetime, `exp - iat`. An hour at most -- a longer one is refused at load, because Okta answers `invalid_client` rather than shortening it. Short is right anyway: an assertion is spent the moment it is posted. |
-| `claims` | Claim templates added to the assertion, or replacing `iss`, `sub` or `aud`. Each reads `vars`, `base_url` and `auth.token_url` / `auth.client_id`, and is held to the instance's context like every other credential template. The `expose` fields of the token response are NOT among them: they arrive with the token the assertion is minting. |
+| --- | --- |
+| `ttl_secs` | Assertion lifetime, `exp - iat`. An hour at most -- a longer one is refused at load, because Okta answers `invalid_client` rather than shortening it. Short is right anyway: an assertion is spent the moment it is posted |
+| `claims` | Claim templates added to the assertion, or replacing `iss`, `sub` or `aud`. Each reads `vars`, `base_url` and `auth.token_url` / `auth.client_id`, and is held to the instance's context like every other credential template. The `expose` fields of the token response are NOT among them: they arrive with the token the assertion is minting |
 
 The assertion always has `iss` and `sub` as the client id and `aud` as the
 rendered token endpoint, which is what RFC 7523 s2.2 asks of a client
@@ -310,17 +310,17 @@ the lifetime the profile declares, and has it in the header the profile
 names. It is NOT a bearer, and the grammar does not pretend otherwise.
 
 | Field | Meaning |
-|-------|---------|
-| `url` | The login endpoint, a template (may read `base_url`). |
-| `send` | `body` puts the credentials in the JSON body, `basic` in the login's `Authorization: Basic` header. |
-| `username_field`, `password_field` | The body members the credentials are written into under `send: body`. `username` and `password` unless the appliance names them otherwise. |
-| `body` | Further members of the login body, each a template (F5's `loginProviderName`). The profile's text -- a credential never travels here. Refused under `send: basic`, which posts no body at all. |
-| `token_at` | JSON pointer to the token in the login response. The empty pointer is the whole body, which is what vCenter answers: a JSON string that IS the session id. |
-| `token_header` | The response header carrying the token instead (F5's `X-F5-Auth-Token`). Exactly one of this and `token_at`. |
-| `ttl_secs` | How long the token is held. The appliance does not say, so this is the session lifetime it documents. |
-| `early_refresh_secs` | How long before that lifetime is up the login runs again, with the same meaning it has on the OAuth2 spec: capped at half the lifetime. |
-| `header` | The request header every later request has the token in. Required -- there is no default, because there is no convention. |
-| `prefix` | Text in front of the token in that header, for the appliances that want one. |
+| --- | --- |
+| `url` | The login endpoint, a template (may read `base_url`) |
+| `send` | `body` puts the credentials in the JSON body, `basic` in the login's `Authorization: Basic` header |
+| `username_field`, `password_field` | The body members the credentials are written into under `send: body`. `username` and `password` unless the appliance names them otherwise |
+| `body` | Further members of the login body, each a template (F5's `loginProviderName`). The profile's text -- a credential never travels here. Refused under `send: basic`, which posts no body at all |
+| `token_at` | JSON pointer to the token in the login response. The empty pointer is the whole body, which is what vCenter answers: a JSON string that IS the session id |
+| `token_header` | The response header carrying the token instead (F5's `X-F5-Auth-Token`). Exactly one of this and `token_at` |
+| `ttl_secs` | How long the token is held. The appliance does not say, so this is the session lifetime it documents |
+| `early_refresh_secs` | How long before that lifetime is up the login runs again, with the same meaning it has on the OAuth2 spec: capped at half the lifetime |
+| `header` | The request header every later request has the token in. Required -- there is no default, because there is no convention |
+| `prefix` | Text in front of the token in that header, for the appliances that want one |
 
 The instance supplies `username` and `password`, the same two fields the `basic`
 mode takes.
@@ -377,33 +377,33 @@ string it is taken over and where the digest goes differ by provider, so
 they are the `signature` mode's config rather than a separate mode.
 
 | Field | Meaning |
-|-------|---------|
-| `preset` | A shipped scheme by name: `duo_v5` or `duo_v2`. A preset is the WHOLE scheme, so a block that names one and sets another key is refused. |
-| `digest` | `sha1`, `sha256` or `sha512`. The same digest takes the body hash and the header hash. `sha1` is there for Duo's legacy scheme and is never a default. |
-| `keying` | `hmac` (the secret keys an HMAC over the canonical string, RFC 2104) or `prefix` (the secret is hashed in front of the canonical string, with no HMAC). |
-| `canonical` | The canonical string, ONE LINE per entry, joined by newlines. Each is a template over `signature.*` and nothing else. |
-| `encoding` | `hex` (lowercase) or `base64`, for the digest that goes on the request. A body or header hash is always lowercase hex. |
-| `headers` | Headers set on the request BEFORE it is signed, each a template over the same facts less `signature.headers_hash`, which is computed after them and so is refused here. A scheme that signs a timestamp or a nonce has it this way. |
-| `signed_header_prefix` | The lowercase name prefix of the headers `signature.headers_hash` covers. Unset covers none, so the hash is of the empty string. |
-| `place` | `basic` (`Basic base64(<key_id>:<digest>)`) or `digest` (the encoded digest alone, after `prefix`). |
-| `header` | The header the digest goes in. `authorization` unless set. |
-| `prefix` | Text in front of the digest, under `place: digest` and no other placement. |
+| --- | --- |
+| `preset` | A shipped scheme by name: `duo_v5` or `duo_v2`. A preset is the WHOLE scheme, so a block that names one and sets another key is refused |
+| `digest` | `sha1`, `sha256` or `sha512`. The same digest takes the body hash and the header hash. `sha1` is there for Duo's legacy scheme and is never a default |
+| `keying` | `hmac` (the secret keys an HMAC over the canonical string, RFC 2104) or `prefix` (the secret is hashed in front of the canonical string, with no HMAC) |
+| `canonical` | The canonical string, ONE LINE per entry, joined by newlines. Each is a template over `signature.*` and nothing else |
+| `encoding` | `hex` (lowercase) or `base64`, for the digest that goes on the request. A body or header hash is always lowercase hex |
+| `headers` | Headers set on the request BEFORE it is signed, each a template over the same facts less `signature.headers_hash`, which is computed after them and so is refused here. A scheme that signs a timestamp or a nonce has it this way |
+| `signed_header_prefix` | The lowercase name prefix of the headers `signature.headers_hash` covers. Unset covers none, so the hash is of the empty string |
+| `place` | `basic` (`Basic base64(<key_id>:<digest>)`) or `digest` (the encoded digest alone, after `prefix`) |
+| `header` | The header the digest goes in. `authorization` unless set |
+| `prefix` | Text in front of the digest, under `place: digest` and no other placement |
 
 The facts a `canonical` or `headers` template may read, all of them the built
 request's values:
 
 | Fact | Value |
-|------|-------|
-| `signature.date` | The request's instant in RFC 2822, with a `-0000` zone. |
-| `signature.timestamp`, `signature.timestamp_ms` | The same instant in Unix seconds and milliseconds. |
-| `signature.nonce` | A fresh nonce per request, a UUIDv4 in hex. |
-| `signature.method` | The method, uppercase. |
-| `signature.host` | The host, lowercase, with the port when the URL states one. |
-| `signature.path` | The path. |
-| `signature.query` | The query pairs percent-encoded to the RFC 3986 unreserved set, then sorted and `&`-joined. |
-| `signature.body_hash` | The body's digest as lowercase hex. The empty string's when there is no body. |
-| `signature.headers_hash` | The digest of the signed headers -- each name lowercase, then its trimmed value, in name order, NUL-separated -- as lowercase hex. |
-| `signature.key_id` | The instance's `key_id`, the public half naming the key. |
+| --- | --- |
+| `signature.date` | The request's instant in RFC 2822, with a `-0000` zone |
+| `signature.timestamp`, `signature.timestamp_ms` | The same instant in Unix seconds and milliseconds |
+| `signature.nonce` | A fresh nonce per request, a UUIDv4 in hex |
+| `signature.method` | The method, uppercase |
+| `signature.host` | The host, lowercase, with the port when the URL states one |
+| `signature.path` | The path |
+| `signature.query` | The query pairs percent-encoded to the RFC 3986 unreserved set, then sorted and `&`-joined |
+| `signature.body_hash` | The body's digest as lowercase hex. The empty string's when there is no body |
+| `signature.headers_hash` | The digest of the signed headers -- each name lowercase, then its trimmed value, in name order, NUL-separated -- as lowercase hex |
+| `signature.key_id` | The instance's `key_id`, the public half naming the key |
 
 Duo's Admin API on the scheme Duo documents, which is what the shipped `duo`
 profile has:
@@ -556,16 +556,16 @@ about](#what-a-signature-may-be-about)).
 ## Retry, errors and quota
 
 | Field | Meaning |
-|-------|---------|
-| `retry.max_retries` | Attempts after the first. |
-| `retry.min_backoff_ms`, `retry.max_backoff_ms` | First backoff and the ceiling. |
-| `retry.retry_on` | Statuses that are retried: a code, or a class such as `5xx`. |
-| `retry.never_retry` | Statuses never retried whatever `retry_on` says (every shipped profile lists 401 and 403). |
-| `retry.retry_after_header` | Honour `Retry-After` on a retried response. |
-| `retry.retry_non_idempotent` | Retry POST as well as GET. Off by default, set where every POST of the profile is safe to repeat: a read, or an idempotent write such as a Pub/Sub acknowledgement or the M365 subscription start. |
-| `retry.throttle_when` | What a refusal meaning "slow down" looks like where the status does not say so (`status` and `body_contains`, as AWS answers 400 with a `ThrottlingException` body): retried whatever `retry_on` lists, and counted `throttle` rather than a client error. A status in `never_retry` is never one. |
-| `error.at` | JSON pointer to the error text in a non-2xx body. The whole body is used when unset. |
-| `quota.headers` | Gauge-name suffix -> response header, surfaced as `dfe_fetcher_api_quota_<suffix>` labelled by source. |
+| --- | --- |
+| `retry.max_retries` | Attempts after the first |
+| `retry.min_backoff_ms`, `retry.max_backoff_ms` | First backoff and the ceiling |
+| `retry.retry_on` | Statuses that are retried: a code, or a class such as `5xx` |
+| `retry.never_retry` | Statuses never retried whatever `retry_on` says (every shipped profile lists 401 and 403) |
+| `retry.retry_after_header` | Honour `Retry-After` on a retried response |
+| `retry.retry_non_idempotent` | Retry POST as well as GET. Off by default, set where every POST of the profile is safe to repeat: a read, or an idempotent write such as a Pub/Sub acknowledgement or the M365 subscription start |
+| `retry.throttle_when` | What a refusal meaning "slow down" looks like where the status does not say so (`status` and `body_contains`, as AWS answers 400 with a `ThrottlingException` body): retried whatever `retry_on` lists, and counted `throttle` rather than a client error. A status in `never_retry` is never one |
+| `error.at` | JSON pointer to the error text in a non-2xx body. The whole body is used when unset |
+| `quota.headers` | Gauge-name suffix -> response header, surfaced as `dfe_fetcher_api_quota_<suffix>` labelled by source |
 
 A final retry failure fails the tick, and a failed tick does not advance the
 window. A status listed in an endpoint's `ignore_status` is neither retried nor
@@ -574,13 +574,13 @@ counted as an API error.
 ## Window
 
 | Field | Meaning |
-|-------|---------|
-| `window.format` | How `window.start` and `window.end` render: `rfc3339_secs`, `rfc3339_millis`, `epoch_secs`, `epoch_millis` or `strftime:<pattern>`. |
-| `window.step` | Split the window into steps of at most this length (`<n>s\|m\|h\|d`), one page sequence each. |
-| `window.lookback` | Window of a tick run with none. The scheduler always passes one, from the stored cursor or `cursor.default_window_hours` back, so a scheduled tick never reads this. |
-| `window.delay` | How long after the fact the provider publishes a record (`<n>s\|m\|h\|d`). Every window ends at least this long before now, so the cursor never passes a record not yet visible. Duo's is `2m`. |
-| `window.overlap` | How far back from the scheduler's window start each tick reads again (`<n>s\|m\|h\|d`). A record that becomes visible within `delay` plus `overlap` of its timestamp is read, and the rows read twice are delivered twice, so use it where the consumer takes at-least-once delivery. The driver widens the window once, before any split under a page ceiling, so the halves tile the widened window. A tick with no scheduler window reads its `lookback` and no more. s4hana's is `5m`. |
-| `endpoints[].window.format` | A unit's rendering when its API differs from the profile's. |
+| --- | --- |
+| `window.format` | How `window.start` and `window.end` render: `rfc3339_secs`, `rfc3339_millis`, `epoch_secs`, `epoch_millis` or `strftime:<pattern>` |
+| `window.step` | Split the window into steps of at most this length (`<n>s\|m\|h\|d`), one page sequence each |
+| `window.lookback` | Window of a tick run with none. The scheduler always passes one, from the stored cursor or `cursor.default_window_hours` back, so a scheduled tick never reads this |
+| `window.delay` | How long after the fact the provider publishes a record (`<n>s\|m\|h\|d`). Every window ends at least this long before now, so the cursor never passes a record not yet visible. Duo's is `2m` |
+| `window.overlap` | How far back from the scheduler's window start each tick reads again (`<n>s\|m\|h\|d`). A record that becomes visible within `delay` plus `overlap` of its timestamp is read, and the rows read twice are delivered twice, so use it where the consumer takes at-least-once delivery. The driver widens the window once, before any split under a page ceiling, so the halves tile the widened window. A tick with no scheduler window reads its `lookback` and no more. s4hana's is `5m` |
+| `endpoints[].window.format` | A unit's rendering when its API differs from the profile's |
 
 A unit with templates that read no `window` runs once per tick, whatever the
 step. A typed epoch number comes from the [CEL](https://cel.dev/) ([spec](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md)) cast: `"{{ int(window.start) }}"`
@@ -597,61 +597,61 @@ POST endpoints and no others, and an endpoint's `prelude: []` or `construct: {}`
 opts out of the defaults'.
 
 | Field | Meaning |
-|-------|---------|
-| `unit` | Unit name: the `_source_fetcher` suffix, the dump `store` suffix, the topic suffix. |
-| `shape` | Overrides the profile's `shape` for this unit. |
-| `base_url` | This unit's base URL template when its host differs from the profile's. |
-| `allow_hosts` | Origins this unit's rendered URLs may name on top of the profile's `allow_hosts`, which it widens rather than replaces. Held to the same rules. |
-| `auth.scope` | The scope (OAuth2) or `scope` claim (JWT bearer) this unit's token is minted for. |
-| `window.format` | This unit's window rendering. |
-| `vars` | Values this unit's templates read as `vars.*`, over the instance's and under the instance's `units.<name>.vars`. |
-| `method` | `GET` or `POST`. The defaults' when unset, else GET. |
-| `path` | Path template appended to `base_url`. `{{ unit.name }}` lets one default path serve many units. |
-| `query`, `headers` | Templates. An empty query rendering is omitted. |
-| `body` | JSON body for POST. String leaves are templates, a leaf that is one expression keeps its type, a member that renders `null` is left out. |
-| `rows` | Row framing ([Rows](#rows)). |
-| `row_key` | JSON pointer to the row's identity, for the oversize stub and logs. |
-| `paginate` | Pagination ([Pagination](#pagination)). |
-| `fail_when` | CEL over a 2xx body. True fails the tick with the text at `error.at`. |
-| `max_pages` | Page ceiling per key per window step, and pulls per tick on a queue unit. A unit that reads the window, a dump and a lister fail when pages remain past it, so nothing is committed past rows never read (a windowed unit is read again in narrower halves). A unit that reads no window is cut short. |
-| `rate` | The provider's rate limit for this unit's requests (`requests_per_sec`, a fraction for a limit slower than one a second), held to across its pages, window steps and ticks. The defaults' when unset, and unpaced when neither sets one. |
-| `timeout_secs` | Total bound on one request of this endpoint, its body included. Refused on a unit with a streaming decoder: a streamed store takes as long as it takes and the client's idle read timeout bounds each read instead. |
-| `max_page_bytes` | Bytes a page-bounded decoder may buffer. A lookup or manifest unit's listing page is read whole under it whatever its decoder, because its body would sit unread while the items are fetched. |
-| `add_fields` | Fields added to every row: a template, or a JSON object or array with templates as its string leaves. One that reads `key` renders per key of the unit's keyset. |
-| `fold` | A folding row builder: the rows of one key become the one row it builds. |
-| `lister` | A listing protocol standing in for the page fetch. |
-| `construct` | How the unit's requests are multiplied ([Constructs and prelude](#constructs-and-prelude)). |
-| `prelude` | Requests sent once per tick before the first page. |
-| `ignore_status` | Non-2xx statuses answered as an empty page instead of a failure. |
+| --- | --- |
+| `unit` | Unit name: the `_source_fetcher` suffix, the dump `store` suffix, the topic suffix |
+| `shape` | Overrides the profile's `shape` for this unit |
+| `base_url` | This unit's base URL template when its host differs from the profile's |
+| `allow_hosts` | Origins this unit's rendered URLs may name on top of the profile's `allow_hosts`, which it widens rather than replaces. Held to the same rules |
+| `auth.scope` | The scope (OAuth2) or `scope` claim (JWT bearer) this unit's token is minted for |
+| `window.format` | This unit's window rendering |
+| `vars` | Values this unit's templates read as `vars.*`, over the instance's and under the instance's `units.<name>.vars` |
+| `method` | `GET` or `POST`. The defaults' when unset, else GET |
+| `path` | Path template appended to `base_url`. `{{ unit.name }}` lets one default path serve many units |
+| `query`, `headers` | Templates. An empty query rendering is omitted |
+| `body` | JSON body for POST. String leaves are templates, a leaf that is one expression keeps its type, a member that renders `null` is left out |
+| `rows` | Row framing ([Rows](#rows)) |
+| `row_key` | JSON pointer to the row's identity, for the oversize stub and logs |
+| `paginate` | Pagination ([Pagination](#pagination)) |
+| `fail_when` | CEL over a 2xx body. True fails the tick with the text at `error.at` |
+| `max_pages` | Page ceiling per key per window step, and pulls per tick on a queue unit. A unit that reads the window, a dump and a lister fail when pages remain past it, so nothing is committed past rows never read (a windowed unit is read again in narrower halves). A unit that reads no window is cut short |
+| `rate` | The provider's rate limit for this unit's requests (`requests_per_sec`, a fraction for a limit slower than one a second), held to across its pages, window steps and ticks. The defaults' when unset, and unpaced when neither sets one |
+| `timeout_secs` | Total bound on one request of this endpoint, its body included. Refused on a unit with a streaming decoder: a streamed store takes as long as it takes and the client's idle read timeout bounds each read instead |
+| `max_page_bytes` | Bytes a page-bounded decoder may buffer. A lookup or manifest unit's listing page is read whole under it whatever its decoder, because its body would sit unread while the items are fetched |
+| `add_fields` | Fields added to every row: a template, or a JSON object or array with templates as its string leaves. One that reads `key` renders per key of the unit's keyset |
+| `fold` | A folding row builder: the rows of one key become the one row it builds |
+| `lister` | A listing protocol standing in for the page fetch |
+| `construct` | How the unit's requests are multiplied ([Constructs and prelude](#constructs-and-prelude)) |
+| `prelude` | Requests sent once per tick before the first page |
+| `ignore_status` | Non-2xx statuses answered as an empty page instead of a failure |
 
 ## Rows
 
 | Field | Meaning |
-|-------|---------|
-| `rows.decoder` | The framing: `json_array`, `ndjson`, `json_at`, `document`, `json`, `lines`, `csv`, `xml`. `json_at`, `document`, `json` and `csv` read the whole page into memory, bounded by `max_page_bytes`. The others stream, except on a lookup or manifest unit's listing. |
-| `rows.at` | JSON pointer to the row array (for `json_at`). A pointer that leads nowhere fails the unit with a decode error and the checkpoint does not move, so a 2xx error body or a changed response format cannot read as an empty page. `null` there is an empty page. |
-| `rows.when_absent` | What an `at` pointer that leads nowhere means (for `json_at`): `fail` (default) or `empty`, an empty page. Set `empty` where the provider documents omitting the key, nowhere else, when there is nothing to list: shipped for `google_workspace`, `gcp` (`entries`, `scc`) and `gcp_pubsub`. |
-| `rows.gzip` | The body is a gzip member sequence to inflate before framing (a `Content-Encoding: gzip` response is inflated by the client regardless). |
-| `rows.header` | The first CSV record names the columns. |
-| `rows.xml` | Settings for the `xml` decoder, every key optional. `record`: `auto` (the children of the first element down the document that repeats a child name, else the whole document) or a slash path of local names such as `/feed/entry`. `arrays`: `always` (every child is an array, the default) or `auto`. `namespaces`: `strip` (default), `keep` or `expand`. `dialects`: `auto` unwraps a SOAP 1.1 or 1.2 envelope (the default), and a Fault fails the unit as `soap_fault`, `off` reads it as plain XML. `limits.max_depth`: element nesting cap (default 64, 0 is refused). The block is grippo's XML reader config, the same block dfe-receiver takes for `server.xml`, so its other keys (`single`, `carry`, `attr_prefix`, `text_key`, `trim_text`, `meta_key`, `envelopes` and the rest of `limits`) are read too. A declared encoding such as ISO-8859-1 is decoded to UTF-8. A DOCTYPE, an unknown encoding, a record past `max_page_bytes` (or a lower `limits.max_record_bytes`) and a document that ends inside an element all fail the unit. |
-| `rows.quoted` | Each framed row is a JSON string holding the row. It is unquoted first. |
-| `rows.builder` | A row builder applied to each framed row: `columnar_table`, `cloudwatch_logs`, `cloudwatch_metrics`, `wrap_non_object`, `pubsub_message`, `cloudtrail_event`, `event_time`. The folding builder `go_module_aggregate` is set under `fold`, never here. |
-| `rows.content` | `json` (the default) or `binary`, a template rendered once when the unit binds, so a builder with output a var decides can say which (aws `cloudwatch_metrics` emits OTLP as `binary`). A binary row is emitted verbatim, never enriched, filtered, routed or unwrapped, and a dump unit cannot be binary. |
+| --- | --- |
+| `rows.decoder` | The framing: `json_array`, `ndjson`, `json_at`, `document`, `json`, `lines`, `csv`, `xml`. `json_at`, `document`, `json` and `csv` read the whole page into memory, bounded by `max_page_bytes`. The others stream, except on a lookup or manifest unit's listing |
+| `rows.at` | JSON pointer to the row array (for `json_at`). A pointer that leads nowhere fails the unit with a decode error and the checkpoint does not move, so a 2xx error body or a changed response format cannot read as an empty page. `null` there is an empty page |
+| `rows.when_absent` | What an `at` pointer that leads nowhere means (for `json_at`): `fail` (default) or `empty`, an empty page. Set `empty` where the provider documents omitting the key, nowhere else, when there is nothing to list: shipped for `google_workspace`, `gcp` (`entries`, `scc`) and `gcp_pubsub` |
+| `rows.gzip` | The body is a gzip member sequence to inflate before framing (a `Content-Encoding: gzip` response is inflated by the client regardless) |
+| `rows.header` | The first CSV record names the columns |
+| `rows.xml` | Settings for the `xml` decoder, every key optional. `record`: `auto` (the children of the first element down the document that repeats a child name, else the whole document) or a slash path of local names such as `/feed/entry`. `arrays`: `always` (every child is an array, the default) or `auto`. `namespaces`: `strip` (default), `keep` or `expand`. `dialects`: `auto` unwraps a SOAP 1.1 or 1.2 envelope (the default), and a Fault fails the unit as `soap_fault`, `off` reads it as plain XML. `limits.max_depth`: element nesting cap (default 64, 0 is refused). The block is grippo's XML reader config, the same block dfe-receiver takes for `server.xml`, so its other keys (`single`, `carry`, `attr_prefix`, `text_key`, `trim_text`, `meta_key`, `envelopes` and the rest of `limits`) are read too. A declared encoding such as ISO-8859-1 is decoded to UTF-8. A DOCTYPE, an unknown encoding, a record past `max_page_bytes` (or a lower `limits.max_record_bytes`) and a document that ends inside an element all fail the unit |
+| `rows.quoted` | Each framed row is a JSON string holding the row. It is unquoted first |
+| `rows.builder` | A row builder applied to each framed row: `columnar_table`, `cloudwatch_logs`, `cloudwatch_metrics`, `wrap_non_object`, `pubsub_message`, `cloudtrail_event`, `event_time`. The folding builder `go_module_aggregate` is set under `fold`, never here |
+| `rows.content` | `json` (the default) or `binary`, a template rendered once when the unit binds, so a builder with output a var decides can say which (aws `cloudwatch_metrics` emits OTLP as `binary`). A binary row is emitted verbatim, never enriched, filtered, routed or unwrapped, and a dump unit cannot be binary |
 
 ## Pagination
 
 | Field | Meaning |
-|-------|---------|
-| `paginate.strategy` | `none`, `link_header`, `cursor`, `page_number`, `offset`, `request_path`. |
-| `paginate.from` | Where the token or URL comes from: `body:/pointer` or `header:Name`. |
-| `paginate.into` | Where the token goes on the next request: `query:name`, `body:/pointer`, `body_replace:/pointer` (the next body is the token and nothing else) or `path`. |
-| `paginate.stop_when` | CEL over `body` and `headers`. True stops after this page. |
-| `paginate.total_pages_at` | JSON pointer to the total page count (`page_number`). |
-| `paginate.total_at` | JSON pointer to the total row count (`offset`). |
-| `paginate.page_size` | Rows per page (`offset`). A shorter page is the last. Optional when `total_at` is set. |
-| `paginate.param` | Query parameter carrying the page number or offset. |
-| `paginate.start` | First page number or first offset. |
-| `paginate.base` | Base URL a relative `request_path` value is resolved against. Without one it resolves against the page's URL. |
+| --- | --- |
+| `paginate.strategy` | `none`, `link_header`, `cursor`, `page_number`, `offset`, `request_path` |
+| `paginate.from` | Where the token or URL comes from: `body:/pointer` or `header:Name` |
+| `paginate.into` | Where the token goes on the next request: `query:name`, `body:/pointer`, `body_replace:/pointer` (the next body is the token and nothing else) or `path` |
+| `paginate.stop_when` | CEL over `body` and `headers`. True stops after this page |
+| `paginate.total_pages_at` | JSON pointer to the total page count (`page_number`) |
+| `paginate.total_at` | JSON pointer to the total row count (`offset`) |
+| `paginate.page_size` | Rows per page (`offset`). A shorter page is the last. Optional when `total_at` is set |
+| `paginate.param` | Query parameter carrying the page number or offset |
+| `paginate.start` | First page number or first offset |
+| `paginate.base` | Base URL a relative `request_path` value is resolved against. Without one it resolves against the page's URL |
 
 A cursor that is a list of scalars is sent comma-joined. An empty list, null
 or a list of objects ends the sequence.
@@ -668,12 +668,12 @@ when it renders one, with its host held to the rule under
 [Templates](#templates)), `query`, `headers`, `body`, `ignore_status` and `timeout_secs` (a total bound, for a request that reads its rows whole and no other).
 
 | Construct | Fields | Context |
-|-----------|--------|---------|
-| `construct.keyset` | `from` (a template rendering the list of keys) or `request` plus `keys_at` (the keys come from one request the unit sends first). Exactly one. One page sequence per key. | `{{ key }}` in the unit's templates and `add_fields`. |
-| `construct.lookup` | `id_at` (pointer into each first-stage row to its id. Unset when the row is the id), `batch`, `request`, `rows`, `paginate`, `max_pages`. A second request per batch of ids. A lookup with a request that reads `key` flushes its ids before the next key. | `{{ ids }}` in the batch request. |
-| `construct.manifest` | `item_request`, `rows`, `key` and `position` (templates of the item's identity and RFC 3339 position, set together, giving every row an item checkpoint mark), `resume` (the listing request reads `checkpoint.position` and `checkpoint.key` and lists only the items after them, so the cap ends the tick and the next one carries on. Needs `key` and `position` and no `keyset`), `max_items` (items per key per tick: a lister with `key` and `position`, or a manifest with `resume`, lists the rest on the next tick from its committed item checkpoint, otherwise a unit that reads the window or is a dump fails like a page ceiling, and one that reads no window stops paging at the cap, with a warning that has the skipped count and the first 20 ids, and a count in `dfe_fetcher_manifest_items_skipped_total`), `add_fields` (rendered per item). The pages' rows are pointers. The unit's rows are what each item answers. | `{{ item }}` in the item request and fields. |
-| `construct.queue` | `ack_at` (pointer into each framed row to its ack id), `ack_request` (POST by default), `ack_batch` (ids per acknowledgement). The ack request is sent for each batch of ids the driver hands back after the batch is delivered. | `{{ ids }}` in the ack request. |
-| `prelude` | A list of `LookupRequest`s sent once per tick before the unit's first page, rendered from the unit's vars alone (never the window, a key or an item). | -- |
+| --- | --- | --- |
+| `construct.keyset` | `from` (a template rendering the list of keys) or `request` plus `keys_at` (the keys come from one request the unit sends first). Exactly one. One page sequence per key | `{{ key }}` in the unit's templates and `add_fields` |
+| `construct.lookup` | `id_at` (pointer into each first-stage row to its id. Unset when the row is the id), `batch`, `request`, `rows`, `paginate`, `max_pages`. A second request per batch of ids. A lookup with a request that reads `key` flushes its ids before the next key | `{{ ids }}` in the batch request |
+| `construct.manifest` | `item_request`, `rows`, `key` and `position` (templates of the item's identity and RFC 3339 position, set together, giving every row an item checkpoint mark), `resume` (the listing request reads `checkpoint.position` and `checkpoint.key` and lists only the items after them, so the cap ends the tick and the next one carries on. Needs `key` and `position` and no `keyset`), `max_items` (items per key per tick: a lister with `key` and `position`, or a manifest with `resume`, lists the rest on the next tick from its committed item checkpoint, otherwise a unit that reads the window or is a dump fails like a page ceiling, and one that reads no window stops paging at the cap, with a warning that has the skipped count and the first 20 ids, and a count in `dfe_fetcher_manifest_items_skipped_total`), `add_fields` (rendered per item). The pages' rows are pointers. The unit's rows are what each item answers | `{{ item }}` in the item request and fields |
+| `construct.queue` | `ack_at` (pointer into each framed row to its ack id), `ack_request` (POST by default), `ack_batch` (ids per acknowledgement). The ack request is sent for each batch of ids the driver hands back after the batch is delivered | `{{ ids }}` in the ack request |
+| `prelude` | A list of `LookupRequest`s sent once per tick before the unit's first page, rendered from the unit's vars alone (never the window, a key or an item) | -- |
 
 ## Probe
 
@@ -693,16 +693,16 @@ first as the `unit tick failed` warning and `dfe_fetcher_api_errors_total`.
 Templates are `{{ cel }}` expressions over:
 
 | Name | Available |
-|------|-----------|
-| `vars.*` | The profile's defaults, overlaid by the instance's `vars`, the endpoint's `vars`, then the instance's `units.<name>.vars`. |
-| `base_url` | The rendered base URL. The instance's in a `token_url` template, the unit's everywhere else. |
-| `window.start`, `window.end` | The step's bounds, rendered per `window.format`. `int(...)` gives a number. |
-| `unit.name` | The unit's name. |
-| `key` | The current keyset key. |
-| `item` | The current manifest item. |
-| `checkpoint` | On a manifest with `resume`: `position` and `key` of the last item committed, empty before the first. |
-| `ids` | The current lookup or ack batch, a typed list. |
-| `auth.*` | What the mode exposes: `client_email`, `token_uri`, `token_url` for a JWT bearer, plus the token-response fields listed under `expose`. |
+| --- | --- |
+| `vars.*` | The profile's defaults, overlaid by the instance's `vars`, the endpoint's `vars`, then the instance's `units.<name>.vars` |
+| `base_url` | The rendered base URL. The instance's in a `token_url` template, the unit's everywhere else |
+| `window.start`, `window.end` | The step's bounds, rendered per `window.format`. `int(...)` gives a number |
+| `unit.name` | The unit's name |
+| `key` | The current keyset key |
+| `item` | The current manifest item |
+| `checkpoint` | On a manifest with `resume`: `position` and `key` of the last item committed, empty before the first |
+| `ids` | The current lookup or ack batch, a typed list |
+| `auth.*` | What the mode exposes: `client_email`, `token_uri`, `token_url` for a JWT bearer, plus the token-response fields listed under `expose` |
 
 A body leaf that is exactly one expression keeps its JSON type. A mixed leaf
 is a string.
@@ -722,26 +722,26 @@ check covers the URL a `link_header`, a `cursor` with `into: path` or a
 An instance (`sources.rest.<id>`, or a typed block mapped at load) has:
 
 | Field | Meaning |
-|-------|---------|
-| `enabled` | Whether the instance runs. |
-| `profile` | A shipped profile by name, or the profile itself inline. |
-| `interval_secs` | Fetch interval. The scheduler default when unset. |
-| `topic` | Topic base. Dump units land on `<topic>-<unit>`. |
-| `topic_per_dump_unit` | `true` by default. `false` lands dump units on `<topic>`, with the incremental units. |
-| `filter` | CEL keep-filter over each row, hot-reloaded. |
-| `autoparse` | Off by default. Parses each `lines` or `ndjson` row a format detects into its fields ([Autoparse](#autoparse)). |
-| `auth` | The mode and its credentials (below). |
-| `vars` | Values the profile's templates read as `vars.*`. |
-| `units` | Per-unit narrowing, keyed by unit name (below). |
-| `window` | `delay` and `overlap` for this instance, over the profile's. How long a system takes to make a record visible is a property of the system, so the instance sets it. |
-| `accumulate` | Batch bounds for this instance. The deployment's when unset. |
-| `allow_insecure_transport` | `false` by default. Lets an instance under auth mode `none` reach a plain `http://` URL off loopback when `APP_ENV` is `production`, which is otherwise refused at bind. |
+| --- | --- |
+| `enabled` | Whether the instance runs |
+| `profile` | A shipped profile by name, or the profile itself inline |
+| `interval_secs` | Fetch interval. The scheduler default when unset |
+| `topic` | Topic base. Dump units land on `<topic>-<unit>` |
+| `topic_per_dump_unit` | `true` by default. `false` lands dump units on `<topic>`, with the incremental units |
+| `filter` | CEL keep-filter over each row, hot-reloaded |
+| `autoparse` | Off by default. Parses each `lines` or `ndjson` row a format detects into its fields ([Autoparse](#autoparse)) |
+| `auth` | The mode and its credentials (below) |
+| `vars` | Values the profile's templates read as `vars.*` |
+| `units` | Per-unit narrowing, keyed by unit name (below) |
+| `window` | `delay` and `overlap` for this instance, over the profile's. How long a system takes to make a record visible is a property of the system, so the instance sets it |
+| `accumulate` | Batch bounds for this instance. The deployment's when unset |
+| `allow_insecure_transport` | `false` by default. Lets an instance under auth mode `none` reach a plain `http://` URL off loopback when `APP_ENV` is `production`, which is otherwise refused at bind |
 
 Every secret in `auth` is a credential spec (`vault:<mount>/data/<path>:<key>`,
 `env:VAR`, or a literal) resolved when first used:
 
 | Mode | Instance fields |
-|------|-----------------|
+| --- | --- |
 | `bearer` | `token` |
 | `api_key` | `key` |
 | `basic` | `username`, `password` |
@@ -770,9 +770,9 @@ place of the instance's), `query` and `headers` (merged over the endpoint's),
 `autoparse` is a block on a `sources.rest` or `sources.file` instance. With `enabled: true` each line goes through grippo's format detection, and a line a format takes lands as the JSON of its fields in place of the row it would have been. A line no format takes lands exactly as it does with autoparse off.
 
 | Field | Meaning |
-|-------|---------|
-| `enabled` | `false` by default. |
-| `candidates` | The formats to detect, by name. Unset detects `syslog`, `cef`, `leef` and `xml` on a plain-text line and `gelf` on an NDJSON line. A set list applies to both, and an empty list or a name this build lacks fails the load with the names it has. |
+| --- | --- |
+| `enabled` | `false` by default |
+| `candidates` | The formats to detect, by name. Unset detects `syslog`, `cef`, `leef` and `xml` on a plain-text line and `gelf` on an NDJSON line. A set list applies to both, and an empty list or a name this build lacks fails the load with the names it has |
 
 - It runs on a REST unit's `lines` and `ndjson` rows, a file tail's lines and an NDJSON dump's lines.
 - It never runs on a unit's listing pages when the unit has a `lookup` or `manifest` (those rows are ids or items), on a `queue` message (it holds the ack id) or on a `quoted` row.

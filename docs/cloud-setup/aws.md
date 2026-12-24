@@ -41,7 +41,7 @@ resource-level ARN scoping for these read operations, so use
 permission.
 
 | Service | IAM Actions | Notes |
-|---------|-------------|-------|
+| --- | --- | --- |
 | CloudTrail | `cloudtrail:LookupEvents` (or managed policy `AWSCloudTrail_ReadOnlyAccess`) | `LookupEvents` covers the last 90 days of management events |
 | GuardDuty | `guardduty:ListDetectors`, `guardduty:ListFindings`, `guardduty:GetFindings` | One detector per region. The fetcher walks all detectors and looks findings up under the detector that listed them |
 | SecurityHub | `securityhub:GetFindings` | Needs SecurityHub enabled in the account. Fetches every finding with a record changed in the window, in any workflow status, so a finding's resolution arrives as an update. The `workflow_status` knob narrows it |

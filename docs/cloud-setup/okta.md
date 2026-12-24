@@ -48,9 +48,9 @@ The source is the shipped `okta` REST profile (`crates/fetcher/profiles/okta.yam
 ## Required Permissions
 
 | Service | Endpoint | Permission or Scope | Notes |
-|---------|----------|---------------------|-------|
-| `system_log` | `GET {tenant_url}/api/v1/logs` | SSWS token from a service account with read access to System Log | Token inherits the creating admin's privileges. Read-only Admin or System Log query custom role is sufficient. |
-| `system_log` | `GET {tenant_url}/api/v1/logs` | OAuth scope `okta.logs.read` | Granted to an API Service app using the client-credentials flow. |
+| --- | --- | --- | --- |
+| `system_log` | `GET {tenant_url}/api/v1/logs` | SSWS token from a service account with read access to System Log | Token inherits the creating admin's privileges. Read-only Admin or System Log query custom role is sufficient |
+| `system_log` | `GET {tenant_url}/api/v1/logs` | OAuth scope `okta.logs.read` | Granted to an API Service app using the client-credentials flow |
 
 All access is read-only.
 
@@ -123,7 +123,7 @@ the fetcher can hold the key and mint the token itself:
 ```yaml
 sources:
   rest:
-    okta:
+    okta_app:
       profile: okta
       topic: "okta"
       auth:

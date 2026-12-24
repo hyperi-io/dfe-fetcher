@@ -21,7 +21,7 @@ the `sources.db` and `sources.file` blocks), see
 [../reference/profile-grammar.md](../reference/profile-grammar.md).
 
 | Provider | Data it pulls | Guide |
-|----------|---------------|-------|
+| --- | --- | --- |
 | AWS | Security and operational logs | [aws.md](aws.md) |
 | Azure | Platform and security logs | [azure.md](azure.md) |
 | Microsoft 365 | Audit and security logs | [m365.md](m365.md) |

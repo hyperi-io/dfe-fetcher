@@ -61,7 +61,7 @@ All permissions are read-only. The OAuth scope needs nothing but **`api`** (Acce
 Salesforce API) - no `full` or write scope.
 
 | Service | sObject / endpoint | Integration-user permission | Add-on |
-|---------|--------------------|-----------------------------|--------|
+| --- | --- | --- | --- |
 | `setup_audit_trail` | `SetupAuditTrail` (SOQL) | API Enabled + View Setup and Configuration | None (every org) |
 | `login_history` | `LoginHistory` (SOQL) | API Enabled + Manage Users (or View All Users) | None (every org) |
 | `event_log_file` | `EventLogFile` (SOQL + LogFile download) | API Enabled + View Event Log Files | Free event types with limited retention. The full event-type set and longer retention require Event Monitoring / Shield |
@@ -195,7 +195,7 @@ DFE_FETCHER_SOURCES__SALESFORCE__ENABLED="true"
 DFE_FETCHER_SOURCES__SALESFORCE__CLIENT_ID="your-consumer-key"
 # JWT bearer:
 DFE_FETCHER_SOURCES__SALESFORCE__USERNAME="integration@yourco.com"
-DFE_FETCHER_SOURCES__SALESFORCE__PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
+DFE_FETCHER_SOURCES__SALESFORCE__PRIVATE_KEY="$(cat salesforce_dfe.key)"   # real newlines, not \n
 # or client credentials:
 DFE_FETCHER_SOURCES__SALESFORCE__CLIENT_SECRET="your-consumer-secret"
 ```

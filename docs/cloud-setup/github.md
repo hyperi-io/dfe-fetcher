@@ -53,11 +53,11 @@ ends the tick, and a tick that fails does not advance the fetch window.
 ## Required Permissions
 
 | Service | Endpoint | Permission or Scope | Notes |
-|---------|----------|---------------------|-------|
-| `audit_log` (org) | `GET /orgs/{org}/audit-log` | Classic PAT scope `read:audit_log` | Reliable path. Token owner must be able to read the org audit log. |
-| `audit_log` (org) | `GET /orgs/{org}/audit-log` | Fine-grained / GitHub App: org `Administration: Read` | Supported but historically flaky. Verify with the `X-Accepted-GitHub-Permissions` response header. |
-| `audit_log` (enterprise) | `GET /enterprises/{enterprise}/audit-log` | Classic PAT scope `read:audit_log` | Token owner must be an enterprise admin. |
-| `audit_log` (enterprise) | `GET /enterprises/{enterprise}/audit-log` | Fine-grained / GitHub App: enterprise `Enterprise administration: Read` | Alternative to classic PAT. |
+| --- | --- | --- | --- |
+| `audit_log` (org) | `GET /orgs/{org}/audit-log` | Classic PAT scope `read:audit_log` | Reliable path. Token owner must be able to read the org audit log |
+| `audit_log` (org) | `GET /orgs/{org}/audit-log` | Fine-grained / GitHub App: org `Administration: Read` | Supported but historically flaky. Verify with the `X-Accepted-GitHub-Permissions` response header |
+| `audit_log` (enterprise) | `GET /enterprises/{enterprise}/audit-log` | Classic PAT scope `read:audit_log` | Token owner must be an enterprise admin |
+| `audit_log` (enterprise) | `GET /enterprises/{enterprise}/audit-log` | Fine-grained / GitHub App: enterprise `Enterprise administration: Read` | Alternative to classic PAT |
 
 All access is read-only. There is no GitHub OAuth scope literally named
 `read:enterprise` for this endpoint - enterprise access uses the same

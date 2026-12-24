@@ -33,7 +33,7 @@ The source is the shipped `bitwarden` profile (`crates/fetcher/profiles/bitwarde
 ## Required Permissions
 
 | Service | Object/Endpoint | Permission or Scope | Notes |
-|---------|-----------------|---------------------|-------|
+| --- | --- | --- | --- |
 | Identity | `/connect/token` on the identity host | grant_type `client_credentials`, scope `api.organization` | Token lives ~60 min, and dfe-fetcher caches and refreshes it |
 | Public API | `/public/events` | Organization API key | Read-only event log, GET with `start`/`end`/`continuationToken` |
 
@@ -61,7 +61,7 @@ against the Public API. Access is read-only.
 3. Identify your region / host
 
    | Deployment | API base (`api_url_override`) | Identity/token (`identity_url_override`) |
-   |------------|-------------------------------|------------------------------------------|
+   | --- | --- | --- |
    | Cloud US (default) | `https://api.bitwarden.com` | `https://identity.bitwarden.com/connect/token` |
    | Cloud EU | `https://api.bitwarden.eu` | `https://identity.bitwarden.eu/connect/token` |
    | Self-hosted | `https://your-host/api` | `https://your-host/identity/connect/token` |

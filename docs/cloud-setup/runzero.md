@@ -42,7 +42,7 @@ doubles a server-side throttle delay on every refusal, so repeating the call
 lengthens the penalty.
 
 | Store | Row key | Export token | OAuth2 client with Inventory read |
-|-------|---------|--------------|-----------------------------------|
+| --- | --- | --- | --- |
 | `assets` | `/id` | yes | yes |
 | `sites` | `/id` | yes | yes |
 | `certificates` | `/id` | yes | yes |
@@ -67,9 +67,9 @@ The row key names the object's identity for the oversize stub and the logs. On t
 ## Required Permissions
 
 | Path | Credential | Where it is created | Grants |
-|------|------------|---------------------|--------|
+| --- | --- | --- | --- |
 | Export token | The organisation's export token, sent as `Authorization: Bearer` | Organizations -> the organisation -> Export token | Read-only access to every export of that one organisation, and bound to it, so no `_oid` is needed |
-| OAuth2 API client | A client id and secret exchanged for a bearer at `/account/api/token` | Account -> API clients | The client's own permission scope. `Inventory: read` is what the exports check. Bind it to the organisation or send `_oid`. |
+| OAuth2 API client | A client id and secret exchanged for a bearer at `/account/api/token` | Account -> API clients | The client's own permission scope. `Inventory: read` is what the exports check. Bind it to the organisation or send `_oid` |
 
 Both paths are read-only. dfe-fetcher never scans, creates, modifies or deletes
 anything on the console. The export token cannot reach the account API and
@@ -136,6 +136,7 @@ it, or the console answers 400.
 The stanzas below are the ones in [config.example.yaml](../../config.example.yaml), the annotated reference, which ships them with `enabled: false` and a few more comments:
 
 ```yaml
+instance_id: "runzero"                # required with two instances
 sources:
   rest:
     runzero_self_hosted:

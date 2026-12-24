@@ -42,7 +42,7 @@ administers Pub/Sub.
 ## Required Permissions
 
 | Service | Object/Endpoint/Scope | IAM role or grant | Notes |
-|---------|-----------------------|-------------------|-------|
+| --- | --- | --- | --- |
 | Cloud Logging sink | `pubsub.googleapis.com/projects/<p>/topics/<t>` | `roles/logging.configWriter` (operator, to create the sink) | gcloud does NOT auto-grant the publish role |
 | Sink writer identity | the sink's `writerIdentity` SA | `roles/pubsub.publisher` on the topic | Without this, no messages are routed |
 | Fetcher service account | `.../subscriptions/<sub>:pull` and `:acknowledge`, scope `https://www.googleapis.com/auth/pubsub` | `roles/pubsub.subscriber` on the subscription | Subscription-scoped (least privilege) |

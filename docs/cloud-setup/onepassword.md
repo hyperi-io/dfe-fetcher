@@ -44,7 +44,7 @@ The token is scoped per integration to a set of event types. dfe-fetcher
 needs a single token that can read all three streams it polls.
 
 | Service | Object/Endpoint | Permission or Scope | Notes |
-|---------|-----------------|---------------------|-------|
+| --- | --- | --- | --- |
 | Events Reporting | `/api/v2/signinattempts` | Sign-in attempts event type | Failed and successful sign-ins, with location/device detail |
 | Events Reporting | `/api/v2/itemusages` | Item usages event type | Item view/copy/edit events in shared vaults |
 | Events Reporting | `/api/v2/auditevents` | Audit events event type | Vault/group/user/account administration changes |
@@ -92,7 +92,7 @@ another token. You cannot edit an existing one.
    The default is the US host. Override it when your account is hosted elsewhere:
 
    | Account hosted on | Base URL |
-   |--------|----------|
+   | --- | --- |
    | `1password.com` (default) | `https://events.1password.com` |
    | `ent.1password.com` | `https://events.ent.1password.com` |
    | `1password.ca` | `https://events.1password.ca` |

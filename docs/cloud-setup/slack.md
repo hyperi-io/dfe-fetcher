@@ -40,7 +40,7 @@ does not advance the fetch window. A missing token is refused at load, naming
 ## Required Permissions
 
 | Service | Object/Endpoint | Permission or Scope | Notes |
-|---------|-----------------|---------------------|-------|
+| --- | --- | --- | --- |
 | Audit Logs | `audit/v1/logs` | `auditlogs:read` (User Token Scope) | The single scope that enables Audit Logs API access, org-wide |
 | Org install helper | n/a | `users:read` (Bot Token Scope) | Not used for reads, but org-level install is often blocked without it |
 

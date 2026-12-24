@@ -102,9 +102,9 @@ flowchart TB
 
 *Figure 1. L4 Detail -- Configuration cascade. The reload arrow fires on SIGHUP, a file change or every `config_reload_secs`.* Up: [L3 Components -- dfe-fetcher](../architecture.md).
 
-The file is the one `--config` names, and there is no `DFE_FETCHER_CONFIG` variable. Without `--config`, scalo's cascade stands in for the file: `.env` from the working directory, then `settings.<env>.yaml`, `settings.yaml` and `defaults.yaml` from the working directory, `./config/`, `/config/` and the user's config directory. A nested name reaches its key with either separator after the prefix (`DFE_FETCHER_SOURCES__AWS__REGION` and `DFE_FETCHER__SOURCES__AWS__REGION`), and an empty value counts as unset. The flat names `apply_flat_env` reads (`DFE_FETCHER_KAFKA_BROKERS` and the like) are applied last. The runtime's sections (`logger`, `metrics`, `version_check`) come from the `--config` file, or from scalo's cascade without one.
+The file is the one `--config` names, else the one `DFE_FETCHER_CONFIG` names. With neither, scalo's cascade stands in for the file: `.env` from the working directory, then `settings.<env>.yaml`, `settings.yaml` and `defaults.yaml` from the working directory, `./config/`, `/config/` and the user's config directory. A nested name reaches its key with either separator after the prefix (`DFE_FETCHER_SOURCES__AWS__REGION` and `DFE_FETCHER__SOURCES__AWS__REGION`), and an empty value counts as unset. The flat names `apply_flat_env` reads (`DFE_FETCHER_KAFKA_BROKERS` and the like) are applied last. The runtime's sections (`logger`, `metrics`, `memory`, `version_check`) come from the named file, or from scalo's cascade without one.
 
-Validation binds every profile, database and file instance, so a bad field fails the load with its path rather than the first tick. Outside the profile grammar, a key inside one of the fetcher's sections of the `--config` file that neither the fetcher nor the scalo runtime reads fails the load, named by its dotted path. A top-level key that no section is called logs a warning and is otherwise ignored. Keys inside a section only scalo reads are not checked, the free-form `config` map of a listed service takes any key, and settings layered from the standard locations without `--config` are not checked.
+Validation binds every profile, database and file instance, so a bad field fails the load with its path rather than the first tick. Outside the profile grammar, a key inside one of the fetcher's sections of the `--config` file that neither the fetcher nor the scalo runtime reads fails the load, named by its dotted path. A top-level key that no section is called logs a warning and is otherwise ignored. Keys inside a section only scalo reads are not checked, the free-form `config` map of a listed service takes any key, and settings layered from the standard locations with no file named are not checked.
 
 ## REST client TLS
 
@@ -118,11 +118,7 @@ A private CA drops that default, because the client then reaches a private endpo
 rest_client:
   tls:
     ca_paths: [/etc/dfe/ca/private-ca.pem]
-    exception:
-      name: public-rest
-      reason: the sources reach public APIs on RSA or P-256 chains beside the private CA's
-      signatures: public_pki
-      groups: x25519
+    exception: public-rest
 ```
 
 ## Kafka in production
@@ -131,10 +127,21 @@ In production (`APP_ENV=production`) a `plaintext` or `sasl_plaintext` producer 
 
 ## What reloads
 
-The file is polled for a change at least every 5 s. A reload that does not validate is refused and the running config kept.
+The file is polled for a change every 5 s, or every `config_reload_secs` where that is longer. A reload that does not validate is refused and the running config kept.
 
 Each source reads its filter, the routes, the topic suffix, the org, `unwrap_nested_json`, its batch bounds, the oversize policy and the memory brake once per tick. The scheduler re-reads the interval, the jitter and the `cursor` window settings. A reload that adds, removes or changes a source starts, stops or rebuilds that source as a restart would, its `env:` and `vault:` specs resolved first.
 
 A reload that changes `ingest` closes the listener and starts it again. One that adds, removes or changes a container extractor starts, stops or replaces that container, and one that changes `extractors.vector` or the topic suffix rebuilds the Vector extractor. A listener that cannot start on a reload stops the process, as at startup.
 
 The outputs, the DLQ, the memory guard, the cursor store, `scheduler.max_concurrent_fetches` and the instance id are built once, so a change to them needs a restart. On Kubernetes the chart rolls the pod for any config edit outside the deployment contract's `hot_paths` (`crates/fetcher/src/deployment.rs`), so there most edits restart the pod whatever the process could have reloaded.
+
+## Memory
+
+The memory guard is the runtime's, set in the `memory` section.
+
+| Key | Env | Default |
+|---|---|---|
+| `memory.limit_bytes` | `DFE_FETCHER_MEMORY_LIMIT_BYTES` | `0`, read from the cgroup |
+| `memory.pressure_threshold` | `DFE_FETCHER_MEMORY_PRESSURE_THRESHOLD` | `0.8` |
+
+A limit read that way is the cgroup's times `memory.cgroup_headroom`, `0.85` by default. Past the threshold `/readyz` fails, sources wait to fetch and `/ingest` answers `503`. A threshold outside 0 to 1 logs an error and takes `0.8`. A `buffer` section is ignored with a warning.

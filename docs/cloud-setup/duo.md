@@ -73,9 +73,9 @@ fetch window. A missing host or key is refused at load, naming `sources.duo`.
 ## Required Permissions
 
 | Service | Object/Endpoint | Permission or Scope | Notes |
-|---------|-----------------|---------------------|-------|
-| Authentication logs | `GET /admin/v2/logs/authentication` | **Grant read log** | Read-only. The one permission dfe-fetcher needs. |
-| Health probe | `GET /admin/v1/check` | (covered by the same application keys) | Cheap auth check, no extra permission. |
+| --- | --- | --- | --- |
+| Authentication logs | `GET /admin/v2/logs/authentication` | **Grant read log** | Read-only. The one permission dfe-fetcher needs |
+| Health probe | `GET /admin/v1/check` | (covered by the same application keys) | Cheap auth check, no extra permission |
 
 Grant **only** "Grant read log". Leave all other Admin API permission toggles
 unchecked (least privilege).

@@ -21,7 +21,7 @@ detect unexpected publications, yanks, ownership changes, or commit-hash
 drift - the classic indicators of a hijacked package.
 
 | Source | Endpoint(s) | Record unit | Auth |
-|--------|-------------|-------------|--------|
+| --- | --- | --- | --- |
 | `pypi` | `https://pypi.org/pypi/<package>/json` | one record per package | no credentials |
 | `crates_io` | `https://crates.io/api/v1/crates/<name>` then `.../<name>/versions` | one record per crate (without its versions) and one per version | no credentials |
 | `go_modules` | `https://proxy.golang.org/<module>/@v/list` then `.../@v/<version>.info` | one record per module (the first 100 versions of the list, and their info) | no credentials |
@@ -52,10 +52,10 @@ with no authentication. There is no IAM, no token, and no role to grant.
 The registries do, however, ask consumers to be polite:
 
 | Registry | Operator expectation |
-|----------|----------------------|
-| PyPI | Set a descriptive User-Agent, and respect `ETag` / `X-Cache` so repeated requests hit the CDN. No hard edge rate limit is published, but PyPI may throttle or ban irresponsible consumers. |
-| crates.io | A descriptive User-Agent is REQUIRED (a bare client UA like `reqwest/x` invites blocking). Limit to a maximum of 1 request per second. dfe-fetcher sends `dfe-fetcher (https://github.com/hyperi-io/dfe-fetcher)`. |
-| Go module proxy | Public, no auth. The proxy receives module paths and versions and nothing else. Use `GOPRIVATE` upstream for truly private modules so they are never queried against the public mirror. |
+| --- | --- |
+| PyPI | Set a descriptive User-Agent, and respect `ETag` / `X-Cache` so repeated requests hit the CDN. No hard edge rate limit is published, but PyPI may throttle or ban irresponsible consumers |
+| crates.io | A descriptive User-Agent is REQUIRED (a bare client UA like `reqwest/x` invites blocking). Limit to a maximum of 1 request per second. dfe-fetcher sends `dfe-fetcher (https://github.com/hyperi-io/dfe-fetcher)` |
+| Go module proxy | Public, no auth. The proxy receives module paths and versions and nothing else. Use `GOPRIVATE` upstream for truly private modules so they are never queried against the public mirror |
 
 ## Source-Side Setup
 
@@ -89,6 +89,7 @@ Each source takes a list of names to monitor plus a `topic`. No field is
 required, and an empty list fetches nothing.
 
 ```yaml
+instance_id: "supply-chain"           # required with more than one source
 sources:
   pypi:
     enabled: true
@@ -105,7 +106,7 @@ sources:
       - "scalo"
     # api_url_override: "https://crates.io"   # default
     topic: "crates_io"
-    # filter: 'versions.size() > 0'           # hot-reloaded
+    # filter: 'yanked == true'                # yanked versions, drops the crate rows too
 
   go_modules:
     enabled: true
