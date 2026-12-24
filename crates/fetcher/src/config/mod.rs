@@ -4556,6 +4556,7 @@ fn default_stable_after() -> u64 {
     300
 }
 
+/// Container extractor env names that also reach the docker/podman CLI's own
 /// process, not just the container's.
 ///
 /// The launcher passes each `env` entry to the CLI as `--env NAME`, with the
