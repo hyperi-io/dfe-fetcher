@@ -35,9 +35,7 @@ use dfe_fetcher::config::{Config, derive_instance_id, reload_config, unset_insta
 use dfe_fetcher::cursor;
 use dfe_fetcher::driver::{Driver, DriverParts, Shape};
 use dfe_fetcher::emit::Emitter;
-use dfe_fetcher::extractor::container::ContainerExtractor;
-use dfe_fetcher::extractor::vector::VectorManager;
-use dfe_fetcher::ingest;
+use dfe_fetcher::intakes::Intakes;
 use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::pipeline::{IntakeAcks, Orchestrator, PipelineState};
 use dfe_fetcher::scheduler::{Planned, Scheduler, SourceFactory, fingerprint};
@@ -623,70 +621,33 @@ async fn run_fetcher_service(
         shutdown_token.clone(),
     )?;
 
-    // Start ingest HTTP server (for container extractors using HTTP
-    // communication). A listener that cannot start leaves the intake dead
-    // while the pod reads Ready, so the process drains, stops and exits
-    // non-zero to be restarted.
-    let mut intake_failed: Option<anyhow::Error> = None;
-    let ingest_server = match ingest::spawn_ingest_server(
-        &config.ingest,
+    // The ingest listener (for container extractors posting over HTTP), the
+    // container extractors and Vector, kept on the live config. One that cannot
+    // start leaves its intake dead while the pod reads Ready, so the process
+    // drains, stops and exits non-zero to be restarted.
+    let mut intakes = Intakes::new(
         Arc::clone(&pipeline_state),
         Arc::clone(&metrics),
+        pressure.clone(),
         shutdown_token.clone(),
-    )
-    .await
-    {
-        Ok(server) => server,
+    );
+    let started = intakes.apply(&config).await;
+    let intakes = match started {
+        Ok(()) => {
+            let shared = pipeline_state.shared_config();
+            tokio::spawn(intakes.watch(shared))
+        }
         Err(e) => {
-            error!(error = %e, "The ingest listener failed to start: shutting down to exit non-zero");
+            error!(error = %e, "An intake failed to start: shutting down to exit non-zero");
             shutdown_token.cancel();
-            intake_failed = Some(e);
-            None
+            tokio::spawn(async move {
+                if let Err(close) = intakes.close().await {
+                    warn!(error = %close, "Error stopping the intakes");
+                }
+                Err(e)
+            })
         }
     };
-
-    // Start container extractors
-    for container_config in &config.extractors.containers {
-        let extractor = Arc::new(ContainerExtractor::new(
-            container_config.clone(),
-            Arc::clone(&pipeline_state),
-            Arc::clone(&metrics),
-            shutdown_token.clone(),
-        ));
-
-        info!(
-            name = %container_config.name,
-            image = %container_config.image,
-            mode = %container_config.mode,
-            communication = %container_config.communication,
-            "Starting container extractor"
-        );
-
-        extractor.spawn();
-    }
-
-    // Start Vector manager
-    let vector_manager = VectorManager::new(
-        config.extractors.vector.clone(),
-        Arc::clone(&pipeline_state),
-        Arc::clone(&metrics),
-        shutdown_token.clone(),
-    )
-    .with_pressure(pressure.clone());
-    // A listener that cannot bind leaves the intake dead while the pod reads
-    // Ready, so the process drains, stops and exits non-zero to be restarted.
-    let vector_failed = if vector_manager.is_enabled() {
-        vector_manager.start().await.err()
-    } else {
-        None
-    };
-    if let Some(e) = &vector_failed {
-        error!(
-            error = %e,
-            "The Vector extractor failed to start: shutting down to exit non-zero"
-        );
-        shutdown_token.cancel();
-    }
 
     // The outputs close only after the fetch tasks and drivers stop, so a flush in
     // flight can finish.
@@ -694,28 +655,13 @@ async fn run_fetcher_service(
 
     // Before any exit: process::exit skips drops, leaving the managed Vector
     // containers running and their inline configs on disk.
-    if let Err(e) = vector_manager.stop().await {
-        warn!(error = %e, "Error stopping Vector manager");
-    }
+    shutdown_token.cancel();
+    let intakes = intakes.await;
     if let Err(e) = run {
         error!(error = %e, "Pipeline error");
         std::process::exit(1);
     }
-    if let Some(e) = vector_failed {
-        return Err(anyhow::anyhow!("the Vector extractor failed to start: {e}"));
-    }
-    if let Some(server) = ingest_server {
-        match server.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => intake_failed = intake_failed.or(Some(e)),
-            Err(e) => {
-                intake_failed = intake_failed.or(Some(anyhow::anyhow!("ingest server task: {e}")));
-            }
-        }
-    }
-    if let Some(e) = intake_failed {
-        return Err(e);
-    }
+    intakes.map_err(|e| anyhow::anyhow!("intake task: {e}"))??;
 
     info!("Shutdown complete");
     Ok(())

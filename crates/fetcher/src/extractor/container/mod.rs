@@ -576,7 +576,7 @@ impl ContainerExtractor {
 
     /// Run the extractor on the pipeline's intake tracker, so shutdown keeps
     /// the outputs open while it delivers what its container still writes.
-    pub fn spawn(self: Arc<Self>) {
+    pub fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         let is_scheduled = self.config.mode == "scheduled";
         let interval_secs = self.config.interval_secs.unwrap_or(300);
         let name = self.config.name.clone();
@@ -666,7 +666,7 @@ impl ContainerExtractor {
                     }
                 }
             }
-        });
+        })
     }
 }
 
