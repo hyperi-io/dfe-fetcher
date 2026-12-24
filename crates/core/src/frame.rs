@@ -20,17 +20,21 @@
 pub mod scan;
 pub mod xml;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Instant;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_core::Stream;
 use futures_core::stream::BoxStream;
 
 use scalo::grippo::format::csv::{ColumnNames, CsvConfig, CsvReader, Quoting};
-use scalo::grippo::framing::{Frame, ScanStep, Scanner, StreamConfig, StreamSplit};
+use scalo::grippo::framing::{
+    Frame, FrameError, FrameState, FramingConfig, FramingPlan, StreamConfig, StreamSplit,
+};
 use scalo::grippo::number::NumberReading;
 use scalo::grippo::parse::{Fields, ParseError};
 
@@ -147,125 +151,76 @@ fn line_row(line: &Bytes, wrap: bool, autoparse: Option<&Autoparser>) -> Option<
     })
 }
 
-/// Bytes of a block first joined to an open element. Each further join doubles
-/// the held bytes, so an element closing early in a big block copies little of it.
-const JOIN_STEP: usize = 4096;
-
-/// A grippo JSON array split whose elements come out as slices of the block
-/// that held them, or owned when one was joined across blocks.
+/// Records cut from a block sequence by a grippo stream plan, which holds one
+/// cut across blocks and never more than `max` bytes of it. Each comes out as a
+/// slice of the block that held it, or owned when it was joined across blocks.
 #[derive(Debug)]
 struct Split {
-    scanner: Scanner,
-    /// The open element: bytes fed and not yet framed.
-    held: Vec<u8>,
+    plan: FramingPlan,
+    state: FrameState,
+    max: usize,
     /// Whether a byte other than whitespace has been fed.
     started: bool,
-    max: usize,
 }
 
 impl Split {
-    fn new(max: usize) -> Self {
+    #[allow(
+        clippy::expect_used,
+        reason = "a plan refuses only a zero bound, clamped here, and binary splits"
+    )]
+    fn new(split: StreamSplit, max: usize) -> Self {
         let mut config = StreamConfig::default();
-        config.split = StreamSplit::JsonArray;
-        config.max_bytes = max;
+        config.split = split;
+        config.max_bytes = max.max(1);
+        // A line keeps its byte order mark, as `split_lines` does.
+        config.strip_bom = split == StreamSplit::JsonArray;
         Self {
-            scanner: Scanner::new(&config),
-            held: Vec::new(),
-            started: false,
+            plan: FramingPlan::new(FramingConfig::Stream(config))
+                .expect("a UTF-8 stream split with a bound above zero builds"),
+            state: FrameState::default(),
             max,
+            started: false,
         }
     }
 
-    /// Bytes of the open element: fed and not yet framed.
-    fn open(&self) -> usize {
-        self.held.len()
-    }
-
-    /// Frame `chunk`, handing each row to `row`.
+    /// Frame `chunk`, handing each record to `row`.
     fn feed(&mut self, chunk: &Bytes, mut row: impl FnMut(Bytes)) -> Result<()> {
         if !self.started {
             self.started = chunk.iter().any(|b| !b.is_ascii_whitespace());
         }
-        let Some(from) = self.close_held(chunk, &mut row)? else {
-            return Ok(());
-        };
-        let mut rest = chunk.slice(from..);
-        loop {
-            let step = self.scanner.next(&rest, false);
-            if step == ScanStep::Need {
-                self.held.extend_from_slice(&rest);
-                return Ok(());
-            }
-            if let Some(record) = self.record(&rest, &step)? {
-                row(rest.slice_ref(record));
-            }
-            rest = rest.slice(step.consume(&rest)..);
-        }
+        self.plan
+            .frame_each(chunk, &mut self.state, Instant::now(), |frame| {
+                row(match frame.bytes {
+                    Cow::Borrowed(record) => chunk.slice_ref(record),
+                    Cow::Owned(record) => Bytes::from(record),
+                });
+            })
+            .map_err(|e| self.error(e))
     }
 
-    /// Join the front of `chunk` to the open element until a frame ends, and
-    /// return where the rest of `chunk` starts, or `None` while the element
-    /// runs past it.
-    fn close_held(&mut self, chunk: &Bytes, row: &mut impl FnMut(Bytes)) -> Result<Option<usize>> {
-        let mut joined = 0;
-        while !self.held.is_empty() {
-            let more = (chunk.len() - joined).min(self.held.len().max(JOIN_STEP));
-            self.held.extend_from_slice(&chunk[joined..joined + more]);
-            joined += more;
-            let step = self.scanner.next(&self.held, false);
-            if step == ScanStep::Need {
-                if joined == chunk.len() {
-                    return Ok(None);
-                }
-                continue;
-            }
-            if let Some(record) = self.record(&self.held, &step)? {
-                row(Bytes::copy_from_slice(record));
-            }
-            let used = step.consume(&self.held);
-            let before = self.held.len() - joined;
-            if used >= before {
-                self.held.clear();
-                return Ok(Some(used - before));
-            }
-            self.held.drain(..used);
-        }
-        Ok(Some(joined))
-    }
-
-    /// The elements still open at the end of the blocks.
+    /// The records still held at the end of the blocks.
     fn finish(&mut self, mut row: impl FnMut(Bytes)) -> Result<()> {
-        let held = std::mem::take(&mut self.held);
-        let mut front = held.as_slice();
-        loop {
-            let step = self.scanner.next(front, true);
-            if step == ScanStep::Need {
-                return Ok(());
-            }
-            if let Some(record) = self.record(front, &step)? {
-                row(Bytes::copy_from_slice(record));
-            }
-            front = &front[step.consume(front)..];
+        let mut frames = Vec::new();
+        let ended = self.plan.finish(&mut self.state, &mut frames);
+        for frame in frames {
+            row(Bytes::from(frame.bytes.into_owned()));
         }
+        ended.map_err(|e| self.error(e))
     }
 
-    /// The element `step` read from `buf`, when it read one.
-    fn record<'b>(&self, buf: &'b [u8], step: &ScanStep) -> Result<Option<&'b [u8]>> {
-        match step {
-            ScanStep::Record { record, .. } => Ok(Some(&buf[record.clone()])),
-            // grippo reports an oversize element where it ends: fail on its first skipped bytes.
-            ScanStep::Skip { .. } if self.scanner.discarding() => {
-                Err(Error::OversizePage { max: self.max })
+    fn error(&self, error: FrameError) -> Error {
+        match error {
+            FrameError::TooLong { .. } => Error::OversizePage { max: self.max },
+            FrameError::Truncated { len } if len > self.max as u64 => {
+                Error::OversizePage { max: self.max }
             }
-            ScanStep::Skip { .. } | ScanStep::Need => Ok(None),
-            ScanStep::Oversize { .. } => Err(Error::OversizePage { max: self.max }),
-            ScanStep::Malformed { offset, reason, .. } => Err(Error::Decode(format!(
-                "json_array: byte {offset}: {reason}"
-            ))),
-            ScanStep::Cut { .. } => Err(Error::Decode(
-                "json_array: the body ended before the closing `]`".into(),
-            )),
-            other => Err(Error::Decode(format!("framing: {other:?}"))),
+            FrameError::Truncated { .. } => {
+                Error::Decode("json_array: the body ended before the closing `]`".into())
+            }
+            FrameError::Malformed { offset, reason } => {
+                Error::Decode(format!("json_array: byte {offset}: {reason}"))
+            }
+            other => Error::Decode(format!("framing: {other}")),
         }
     }
 }
@@ -299,14 +254,13 @@ pub fn split_lines(page: &Bytes, wrap: bool, autoparse: &Autoparsers) -> Vec<Byt
 /// Streams `\n`-terminated lines: those wholly inside a block are slices of
 /// it, a line completed from a carried prefix is one allocation. With `wrap`
 /// each line lands as `{"line": ...}`; without it the trimmed line is the row.
-/// The open line is bounded by [`LineFramer::bounded`]: a body with no
-/// newline (an HTML error page under a 200, a `.json` export declared
-/// `ndjson`) fails at the bound instead of being carried whole.
+/// A line longer than [`LineFramer::bounded`] allows is never held and fails
+/// where it ends: a body with no newline (an HTML error page under a 200, a
+/// `.json` export declared `ndjson`) fails at the end of the body.
 #[derive(Debug)]
 pub struct LineFramer {
-    carry: BytesMut,
+    split: Split,
     wrap: bool,
-    max: usize,
     autoparse: Option<Arc<Autoparser>>,
 }
 
@@ -321,9 +275,8 @@ impl LineFramer {
     #[must_use]
     pub fn new(wrap: bool) -> Self {
         Self {
-            carry: BytesMut::new(),
+            split: Split::new(StreamSplit::Lf, usize::MAX),
             wrap,
-            max: usize::MAX,
             autoparse: None,
         }
     }
@@ -335,60 +288,31 @@ impl LineFramer {
         self
     }
 
-    /// Refuse an open line longer than `max` bytes.
+    /// Refuse a line longer than `max` bytes, its newline included.
     #[must_use]
     pub fn bounded(mut self, max: usize) -> Self {
-        self.max = max;
+        self.split = Split::new(StreamSplit::Lf, max);
         self
-    }
-
-    /// Bytes of the open line held right now.
-    #[must_use]
-    pub fn carried(&self) -> usize {
-        self.carry.len()
-    }
-
-    /// Whether the open line can grow by `more` bytes.
-    fn fits(&self, more: usize) -> Result<()> {
-        if self.carry.len().saturating_add(more) > self.max {
-            return Err(Error::OversizePage { max: self.max });
-        }
-        Ok(())
     }
 }
 
 impl Framer for LineFramer {
     fn feed(&mut self, chunk: &Bytes, out: &mut Vec<Bytes>) -> Result<()> {
-        let mut start = 0;
-        while let Some(pos) = next_newline(&chunk[start..]) {
-            let end = start + pos + 1;
-            let line = if self.carry.is_empty() {
-                chunk.slice(start..end)
-            } else {
-                self.fits(end - start)?;
-                self.carry.extend_from_slice(&chunk[start..end]);
-                std::mem::take(&mut self.carry).freeze()
-            };
-            out.extend(line_row(&line, self.wrap, self.autoparse.as_deref()));
-            start = end;
-        }
-        if start < chunk.len() {
-            self.fits(chunk.len() - start)?;
-            self.carry.extend_from_slice(&chunk[start..]);
-        }
-        Ok(())
+        let (wrap, parser) = (self.wrap, self.autoparse.as_deref());
+        self.split
+            .feed(chunk, |line| out.extend(line_row(&line, wrap, parser)))
     }
 
     fn finish(&mut self, out: &mut Vec<Bytes>) -> Result<()> {
-        let tail = std::mem::take(&mut self.carry).freeze();
-        out.extend(line_row(&tail, self.wrap, self.autoparse.as_deref()));
-        Ok(())
+        let (wrap, parser) = (self.wrap, self.autoparse.as_deref());
+        self.split
+            .finish(|line| out.extend(line_row(&line, wrap, parser)))
     }
 }
 
 /// Streams the elements of a top-level array, holding at most one open
-/// element, which [`ArrayFramer::bounded`] caps: an element longer than the
-/// bound fails once the block that crosses it has been scanned.
+/// element: one longer than [`ArrayFramer::bounded`] allows is never held and
+/// fails where it ends.
 #[derive(Debug)]
 pub struct ArrayFramer {
     split: Split,
@@ -397,7 +321,7 @@ pub struct ArrayFramer {
 impl Default for ArrayFramer {
     fn default() -> Self {
         Self {
-            split: Split::new(usize::MAX),
+            split: Split::new(StreamSplit::JsonArray, usize::MAX),
         }
     }
 }
@@ -407,14 +331,8 @@ impl ArrayFramer {
     #[must_use]
     pub fn bounded(self, max: usize) -> Self {
         Self {
-            split: Split::new(max),
+            split: Split::new(StreamSplit::JsonArray, max),
         }
-    }
-
-    /// Bytes of the open element seen so far.
-    #[must_use]
-    pub fn carried(&self) -> usize {
-        self.split.open()
     }
 }
 
@@ -741,46 +659,6 @@ mod tests {
         );
     }
 
-    /// An open line past the bound fails after the rows before it, and the
-    /// carry never grows past the bound: a body with no newline cannot be
-    /// buffered whole.
-    #[test]
-    fn a_line_longer_than_the_bound_fails_before_it_is_carried() {
-        let mut framer = LineFramer::new(false).bounded(64);
-        let mut out = Vec::new();
-        let no_newline = vec![b'x'; 1024 * 1024];
-        let mut chunk = b"{\"a\":1}\n".to_vec();
-        chunk.extend_from_slice(&no_newline);
-        let err = framer
-            .feed(&Bytes::from(chunk), &mut out)
-            .expect_err("a megabyte with no newline");
-        assert!(matches!(err, Error::OversizePage { max: 64 }), "{err:?}");
-        assert_eq!(
-            out,
-            vec![Bytes::from_static(b"{\"a\":1}")],
-            "the row before it is out"
-        );
-        assert_eq!(
-            framer.carried(),
-            0,
-            "nothing of the oversize line was copied"
-        );
-
-        let mut framer = LineFramer::new(false).bounded(64);
-        let mut out = Vec::new();
-        for _ in 0..3 {
-            match framer.feed(&Bytes::from(vec![b'y'; 40]), &mut out) {
-                Ok(()) => assert!(framer.carried() <= 64),
-                Err(Error::OversizePage { max: 64 }) => {
-                    assert!(framer.carried() <= 64, "the carry stayed under the bound");
-                    return;
-                }
-                Err(other) => panic!("{other:?}"),
-            }
-        }
-        panic!("three 40-byte chunks with no newline must trip a 64-byte bound");
-    }
-
     /// One case of a bound: its blocks, the rows framed before the failure,
     /// and the block that fails, `None` when none does.
     type BoundCase<'a> = (&'a str, Vec<&'a [u8]>, usize, Option<usize>);
@@ -814,34 +692,61 @@ mod tests {
         bad
     }
 
-    /// An array element past the bound fails on the block that takes it past,
-    /// after the elements before it. grippo reports an oversize element only
-    /// where it ends, so one that never ends would otherwise never fail.
+    /// Feed `blocks` then end the stream: the rows out, and where it failed --
+    /// the block's index, or `blocks.len()` for the end.
+    fn bounded_run(mut framer: impl Framer, blocks: &[&[u8]]) -> (usize, Option<usize>) {
+        let mut out = Vec::new();
+        for (at, block) in blocks.iter().enumerate() {
+            if let Err(e) = framer.feed(&Bytes::copy_from_slice(block), &mut out) {
+                assert!(matches!(e, Error::OversizePage { max: 64 }), "{e:?}");
+                return (out.len(), Some(at));
+            }
+        }
+        match framer.finish(&mut out) {
+            Ok(()) => (out.len(), None),
+            Err(e) => {
+                assert!(matches!(e, Error::OversizePage { max: 64 }), "{e:?}");
+                (out.len(), Some(blocks.len()))
+            }
+        }
+    }
+
+    /// Blocks, then the rows out and where it failed.
+    type Bounded<'a> = (&'a [&'a [u8]], (usize, Option<usize>));
+
+    /// A line past the bound fails where it ends, after the rows before it,
+    /// and one the body never ends fails at the end of the body.
     #[test]
-    fn an_array_element_longer_than_the_bound_fails_on_the_block_that_passes_it() {
-        let head = &b"[{\"a\":1},{\"blob\":\""[..];
-        let blob = [head, &[b'x'; 200][..]].concat();
-        let ended = [&blob[..], b"\"}]"].concat();
-        let thirty = &[b'x'; 30][..];
-        let cases: Vec<BoundCase<'_>> = vec![
-            ("passes inside one block", vec![&blob[..]], 1, Some(0)),
-            (
-                "passes once joined",
-                vec![head, &[b'x'; 200][..]],
-                1,
-                Some(1),
-            ),
-            (
-                "passes over blocks under the bound",
-                vec![head, thirty, thirty, thirty],
-                1,
-                Some(2),
-            ),
-            ("ends in its block", vec![&ended[..]], 1, Some(0)),
-            ("small elements", vec![&b"[1,2,3]"[..]], 3, None),
+    fn a_line_longer_than_the_bound_fails_where_it_ends() {
+        let long = [b'x'; 200];
+        let ended = [&long[..], b"\n"].concat();
+        let cases: [Bounded<'_>; 4] = [
+            (&[b"{\"a\":1}\n", &ended[..]], (1, Some(1))),
+            (&[b"{\"a\":1}\n", &long[..]], (1, Some(2))),
+            (&[&long[..40], &long[..40], b"\n"], (0, Some(2))),
+            (&[&long[..40], b"\n"], (1, None)),
         ];
-        let bad = bound_mismatches(|| ArrayFramer::default().bounded(64), cases);
-        assert!(bad.is_empty(), "{bad:#?}");
+        for (blocks, want) in cases {
+            let framer = LineFramer::new(false).bounded(64);
+            assert_eq!(bounded_run(framer, blocks), want, "{blocks:?}");
+        }
+    }
+
+    /// An array element past the bound fails where it ends, and one the body
+    /// never ends fails at the end of the body.
+    #[test]
+    fn an_array_element_longer_than_the_bound_fails_where_it_ends() {
+        let head = &b"[{\"a\":1},{\"blob\":\""[..];
+        let blob = [b'x'; 200];
+        let cases: [Bounded<'_>; 3] = [
+            (&[head, &blob[..], b"\"}]"], (1, Some(2))),
+            (&[head, &blob[..]], (1, Some(2))),
+            (&[b"[1,2,3]"], (3, None)),
+        ];
+        for (blocks, want) in cases {
+            let framer = ArrayFramer::default().bounded(64);
+            assert_eq!(bounded_run(framer, blocks), want, "{blocks:?}");
+        }
     }
 
     #[tokio::test]
