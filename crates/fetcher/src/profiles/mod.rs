@@ -1007,8 +1007,12 @@ mod tests {
             login.query["q"].starts_with("SELECT Id, UserId, LoginTime, LoginType, SourceIp, Status, Application, Browser, Platform, CountryIso, ApiType, TlsProtocol FROM LoginHistory WHERE LoginTime >= {{ window.start }}")
         );
         let elf = &profile.endpoints[2];
-        assert!(elf.query["q"].contains("FROM EventLogFile WHERE LogDate >= {{ window.start }} AND LogDate < {{ window.end }} AND Interval = '{{ vars.interval }}'"));
-        assert!(elf.query["q"].ends_with("ORDER BY LogDate ASC"));
+        assert!(
+            elf.query["q"].contains(
+                "AND CreatedDate < {{ window.end }} AND Interval = '{{ vars.interval }}'"
+            )
+        );
+        assert!(elf.query["q"].ends_with("ORDER BY CreatedDate ASC, Id ASC"));
         let manifest = profile.manifest_of(elf).expect("a manifest per log file");
         assert!(
             manifest
@@ -1027,9 +1031,11 @@ mod tests {
             manifest.add_fields["_dfe_fetcher_log_date"],
             "{{ item.LogDate }}"
         );
+        assert_eq!(manifest.key.as_deref(), Some("{{ item.Id }}"));
+        assert_eq!(manifest.position.as_deref(), Some("{{ item.CreatedDate }}"));
         assert!(
-            manifest.key.is_none(),
-            "the window narrows the files, not a checkpoint"
+            manifest.resume,
+            "the cap ends a tick rather than failing it"
         );
     }
 

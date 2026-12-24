@@ -5955,6 +5955,11 @@
           ],
           "default": null
         },
+        "resume": {
+          "description": "The listing request reads `checkpoint` (`checkpoint.position`, RFC 3339,\nand `checkpoint.key`, both empty before the first commit) and lists only\nthe items after it, in `(position, key)` order. The cap then ends the\ntick and the next one lists the rest. Needs `key` and `position`, and no\n`keyset`.",
+          "type": "boolean",
+          "default": false
+        },
         "max_items": {
           "description": "Items fetched per key per tick. A lister with `key` and `position`\nlists the rest on the next tick, from its committed item checkpoint.\nA unit that reads the window, or a dump, fails the tick past the cap\nrather than skip items. Any other unit stops paging at the cap and\ncounts the items left on that page.",
           "type": [

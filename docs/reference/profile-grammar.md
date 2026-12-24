@@ -671,7 +671,7 @@ when it renders one, with its host held to the rule under
 |-----------|--------|---------|
 | `construct.keyset` | `from` (a template rendering the list of keys) or `request` plus `keys_at` (the keys come from one request the unit sends first). Exactly one. One page sequence per key. | `{{ key }}` in the unit's templates and `add_fields`. |
 | `construct.lookup` | `id_at` (pointer into each first-stage row to its id. Unset when the row is the id), `batch`, `request`, `rows`, `paginate`, `max_pages`. A second request per batch of ids. A lookup with a request that reads `key` flushes its ids before the next key. | `{{ ids }}` in the batch request. |
-| `construct.manifest` | `item_request`, `rows`, `key` and `position` (templates of the item's identity and RFC 3339 position, set together, giving every row an item checkpoint mark), `max_items` (items per key per tick: a lister with `key` and `position` lists the rest on the next tick from its committed item checkpoint, otherwise a unit that reads the window or is a dump fails like a page ceiling, and one that reads no window stops paging at the cap, with a warning that has the skipped count and the first 20 ids, and a count in `dfe_fetcher_manifest_items_skipped_total`), `add_fields` (rendered per item). The pages' rows are pointers. The unit's rows are what each item answers. | `{{ item }}` in the item request and fields. |
+| `construct.manifest` | `item_request`, `rows`, `key` and `position` (templates of the item's identity and RFC 3339 position, set together, giving every row an item checkpoint mark), `resume` (the listing request reads `checkpoint.position` and `checkpoint.key` and lists only the items after them, so the cap ends the tick and the next one carries on. Needs `key` and `position` and no `keyset`), `max_items` (items per key per tick: a lister with `key` and `position`, or a manifest with `resume`, lists the rest on the next tick from its committed item checkpoint, otherwise a unit that reads the window or is a dump fails like a page ceiling, and one that reads no window stops paging at the cap, with a warning that has the skipped count and the first 20 ids, and a count in `dfe_fetcher_manifest_items_skipped_total`), `add_fields` (rendered per item). The pages' rows are pointers. The unit's rows are what each item answers. | `{{ item }}` in the item request and fields. |
 | `construct.queue` | `ack_at` (pointer into each framed row to its ack id), `ack_request` (POST by default), `ack_batch` (ids per acknowledgement). The ack request is sent for each batch of ids the driver hands back after the batch is delivered. | `{{ ids }}` in the ack request. |
 | `prelude` | A list of `LookupRequest`s sent once per tick before the unit's first page, rendered from the unit's vars alone (never the window, a key or an item). | -- |
 
@@ -700,6 +700,7 @@ Templates are `{{ cel }}` expressions over:
 | `unit.name` | The unit's name. |
 | `key` | The current keyset key. |
 | `item` | The current manifest item. |
+| `checkpoint` | On a manifest with `resume`: `position` and `key` of the last item committed, empty before the first. |
 | `ids` | The current lookup or ack batch, a typed list. |
 | `auth.*` | What the mode exposes: `client_email`, `token_uri`, `token_url` for a JWT bearer, plus the token-response fields listed under `expose`. |
 

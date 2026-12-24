@@ -22,6 +22,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -31,6 +32,8 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 use dfe_fetcher::config::{
     Config, SalesforceConnection, SalesforceService, SalesforceSourceConfig,
 };
+use dfe_fetcher::cursor::CursorStore;
+use dfe_fetcher::cursor::file::FileCursorStore;
 use dfe_fetcher_core::FetchWindow;
 
 use crate::builtin_run::{Landed, enriched};
@@ -502,7 +505,7 @@ async fn a_pinned_instance_url_on_another_host_is_permitted() {
 async fn event_log_file_lists_the_windows_files_and_lands_each_csv_row() {
     let server = MockServer::start().await;
     let app = connected_app(&server, &server.uri()).await;
-    let file = |id: &str, event_type: &str| json!({"attributes": {"type": "EventLogFile"}, "Id": id, "EventType": event_type, "LogDate": "2026-05-21T00:00:00.000+0000", "LogFileLength": 512.0, "Interval": "Daily"});
+    let file = |id: &str, event_type: &str| json!({"attributes": {"type": "EventLogFile"}, "Id": id, "EventType": event_type, "LogDate": "2026-05-21T00:00:00.000+0000", "CreatedDate": "2026-05-21T14:00:00.000+0000", "Sequence": 0, "LogFileLength": 512.0, "Interval": "Daily"});
     mount_query(
         &server,
         "",
@@ -532,7 +535,7 @@ async fn event_log_file_lists_the_windows_files_and_lands_each_csv_row() {
     assert_eq!(
         soqls(&server).await,
         [
-            "SELECT Id, EventType, LogDate, LogFileLength, Interval FROM EventLogFile WHERE LogDate >= 2026-05-21T13:30:00Z AND LogDate < 2026-05-21T14:30:00Z AND Interval = 'Daily' ORDER BY LogDate ASC"
+            "SELECT Id, EventType, LogDate, CreatedDate, Sequence, LogFileLength, Interval FROM EventLogFile WHERE CreatedDate >= 2026-05-21T13:30:00Z AND CreatedDate < 2026-05-21T14:30:00Z AND Interval = 'Daily' ORDER BY CreatedDate ASC, Id ASC"
         ]
     );
     assert_eq!(
@@ -598,23 +601,34 @@ async fn event_log_file_knobs_narrow_the_listing() {
     assert_eq!(
         soqls(&server).await,
         [
-            "SELECT Id, EventType, LogDate, LogFileLength, Interval FROM EventLogFile WHERE LogDate >= 2026-05-21T13:30:00Z AND LogDate < 2026-05-21T14:30:00Z AND Interval = 'Hourly' AND EventType IN ('Login','O\\'Reilly') ORDER BY LogDate ASC"
+            "SELECT Id, EventType, LogDate, CreatedDate, Sequence, LogFileLength, Interval FROM EventLogFile WHERE CreatedDate >= 2026-05-21T13:30:00Z AND CreatedDate < 2026-05-21T14:30:00Z AND Interval = 'Hourly' AND EventType IN ('Login','O\\'Reilly') ORDER BY CreatedDate ASC, Id ASC"
         ]
     );
 }
 
-/// A window listing more than two hundred log files fails the unit at the
-/// two hundred and first, in list order, rather than succeed and let the
-/// scheduler advance past the files never downloaded. The driver then reads
-/// the window again in halves.
+/// The log file `n` of one day, as SOQL lists it.
+fn daily_file(n: u32) -> Value {
+    json!({"Id": format!("0AT{n:04}"), "EventType": "Login", "LogDate": "2026-05-21T00:00:00.000+0000", "CreatedDate": "2026-05-21T14:00:00.000+0000", "Sequence": 0, "LogFileLength": 1.0, "Interval": "Daily"})
+}
+
+/// 201 files share one `CreatedDate`: the first tick reads 200 and succeeds, the
+/// next asks for what follows the last of them and reads the 201st, though its
+/// window has moved past the day.
 #[tokio::test]
-async fn a_window_listing_more_than_200_log_files_fails_rather_than_skip_them() {
+async fn more_than_200_log_files_on_one_created_date_are_read_over_two_ticks() {
     let server = MockServer::start().await;
     let app = connected_app(&server, &server.uri()).await;
-    let files: Vec<Value> = (1..=205)
-        .map(|n| json!({"Id": format!("0AT{n:04}"), "EventType": "Login", "LogDate": "2026-05-21T00:00:00.000+0000", "LogFileLength": 1.0, "Interval": "Daily"}))
-        .collect();
-    mount_query(&server, "", "EventLogFile", soql_page(&files, None)).await;
+    let after = "(CreatedDate > 2026-05-21T14:00:00Z OR (CreatedDate = 2026-05-21T14:00:00Z \
+                 AND Id > '0AT0200'))";
+    Mock::given(method("GET"))
+        .and(path("/services/data/v60.0/query"))
+        .and(move |request: &Request| query_value(request, "q").is_some_and(|q| q.contains(after)))
+        .respond_with(soql_page(&[daily_file(201)], None))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let all: Vec<Value> = (1..=201).map(daily_file).collect();
+    mount_query(&server, "", "EventLogFile", soql_page(&all, None)).await;
     Mock::given(method("GET"))
         .and(path_regex(
             r"^/services/data/v60\.0/sobjects/EventLogFile/[^/]+/LogFile$",
@@ -622,32 +636,190 @@ async fn a_window_listing_more_than_200_log_files_fails_rather_than_skip_them() 
         .respond_with(ResponseTemplate::new(200).set_body_string("EVENT_TYPE\nLogin\n"))
         .mount(&server)
         .await;
-    // The landed rows depend on when the batch window flushed, so only the
-    // failure and the downloads are asserted.
-    let (outcome, _rows) = run(
-        config(jwt_config(&server, &app, &["event_log_file"])),
-        Some(&window()),
-    )
-    .await;
-    // The mock lists all 205 files for any window, so every half is over the
-    // cap too and the tick fails once the window cannot be halved further.
-    let err = outcome.expect_err("205 files under a cap of 200");
-    assert!(
-        err.contains("`event_log_file` hit max_items (200)"),
-        "{err}"
-    );
+    let config = config(jwt_config(&server, &app, &["event_log_file"]));
+    let built = crate::builtin_run::built_instance(&config, "salesforce").expect("instance");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn CursorStore> =
+        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")).expect("store"));
+    let next = FetchWindow {
+        start: at("2026-05-22T00:00:00Z"),
+        end: at("2026-05-22T01:00:00Z"),
+    };
+
+    for (tick, window, landed) in [(1, window(), 200), (2, next, 1)] {
+        let (outcome, rows) = Box::pin(crate::builtin_run::run_checkpointed(
+            config.clone(),
+            &built,
+            Some(&window),
+            Arc::clone(&store),
+        ))
+        .await;
+        outcome.unwrap_or_else(|e| panic!("tick {tick}: {e}"));
+        assert_eq!(rows.len(), landed, "tick {tick}");
+    }
+
     let downloads: Vec<String> = paths(&server)
         .await
         .into_iter()
         .filter(|p| p.ends_with("/LogFile"))
         .collect();
-    assert!(downloads[0].contains("0AT0001"), "list order");
-    assert!(
-        downloads
-            .iter()
-            .all(|p| (201..=205).all(|n| !p.contains(&format!("0AT{n:04}")))),
-        "no file past the cap is downloaded"
+    assert_eq!(downloads.len(), 201, "each file once");
+    assert!(downloads[200].contains("0AT0201"), "{:?}", downloads.last());
+}
+
+/// An hourly file for an earlier hour, published after the one for a later
+/// hour was read, is still read: the listing resumes on `CreatedDate`.
+#[tokio::test]
+async fn an_older_log_date_published_later_is_still_read() {
+    let server = MockServer::start().await;
+    let app = connected_app(&server, &server.uri()).await;
+    let file = |id: &str, log_date: &str, created: &str| json!({"Id": id, "EventType": "Login", "LogDate": log_date, "CreatedDate": created, "Sequence": 1, "LogFileLength": 1.0, "Interval": "Hourly"});
+    let first = file(
+        "0AT9",
+        "2026-05-21T12:00:00.000+0000",
+        "2026-05-21T14:00:00.000+0000",
     );
+    let late = file(
+        "0AT1",
+        "2026-05-21T09:00:00.000+0000",
+        "2026-05-21T14:45:00.000+0000",
+    );
+    // What SOQL would return for the clause asked: the late file only where the
+    // resume is on `CreatedDate`.
+    Mock::given(method("GET"))
+        .and(path("/services/data/v60.0/query"))
+        .and(|request: &Request| {
+            query_value(request, "q")
+                .is_some_and(|q| q.contains("CreatedDate > 2026-05-21T14:00:00Z"))
+        })
+        .respond_with(soql_page(&[late], None))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/services/data/v60.0/query"))
+        .and(|request: &Request| {
+            query_value(request, "q").is_some_and(|q| q.contains("LogDate > 2026-05-21T12:00:00Z"))
+        })
+        .respond_with(soql_page(&[], None))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    mount_query(&server, "", "EventLogFile", soql_page(&[first], None)).await;
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/services/data/v60\.0/sobjects/EventLogFile/[^/]+/LogFile$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string("EVENT_TYPE\nLogin\n"))
+        .mount(&server)
+        .await;
+    let config = config(jwt_config(&server, &app, &["event_log_file"]));
+    let built = crate::builtin_run::built_instance(&config, "salesforce").expect("instance");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn CursorStore> =
+        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")).expect("store"));
+    let next = FetchWindow {
+        start: at("2026-05-21T14:30:00Z"),
+        end: at("2026-05-21T15:00:00Z"),
+    };
+
+    for (tick, window) in [(1, window()), (2, next)] {
+        let (outcome, rows) = Box::pin(crate::builtin_run::run_checkpointed(
+            config.clone(),
+            &built,
+            Some(&window),
+            Arc::clone(&store),
+        ))
+        .await;
+        outcome.unwrap_or_else(|e| panic!("tick {tick}: {e}"));
+        assert_eq!(rows.len(), 1, "tick {tick}");
+    }
+    assert!(
+        paths(&server)
+            .await
+            .iter()
+            .any(|p| p.ends_with("/EventLogFile/0AT1/LogFile")),
+        "the late file was downloaded"
+    );
+}
+
+/// The time after `clause` in a SOQL query, when the query has one.
+fn soql_time(q: &str, clause: &str) -> Option<DateTime<Utc>> {
+    let rest = &q[q.find(clause)? + clause.len()..];
+    DateTime::parse_from_rfc3339(rest.split([' ', ')']).next()?)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// A file that becomes visible after a newer one is still read: the listing
+/// ends five minutes before now, so the newer one isn't passed until then.
+#[tokio::test]
+async fn a_file_visible_after_a_newer_one_is_still_read() {
+    let server = MockServer::start().await;
+    let app = connected_app(&server, &server.uri()).await;
+    // The newer file turns five minutes old ten seconds into the test.
+    let newer = Utc::now() - chrono::Duration::seconds(290);
+    let older = newer - chrono::Duration::seconds(1);
+    let file = |id: &str, created: DateTime<Utc>| {
+        let created = created.format("%Y-%m-%dT%H:%M:%S.000+0000").to_string();
+        json!({"Id": id, "EventType": "Login", "LogDate": "2026-05-21T00:00:00.000+0000", "CreatedDate": created, "Sequence": 1, "LogFileLength": 1.0, "Interval": "Hourly"})
+    };
+    let visible = Arc::new(Mutex::new(vec![(newer, file("0ATnew", newer))]));
+    let listed = Arc::clone(&visible);
+    Mock::given(method("GET"))
+        .and(path("/services/data/v60.0/query"))
+        .respond_with(move |request: &Request| {
+            let q = query_value(request, "q").unwrap_or_default();
+            let end = soql_time(&q, "AND CreatedDate < ").expect("an upper bound");
+            let after = soql_time(&q, "(CreatedDate > ");
+            let files: Vec<Value> = listed
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|(created, _)| *created < end && after.is_none_or(|a| *created > a))
+                .map(|(_, file)| file.clone())
+                .collect();
+            soql_page(&files, None)
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/services/data/v60\.0/sobjects/EventLogFile/[^/]+/LogFile$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string("EVENT_TYPE\nLogin\n"))
+        .mount(&server)
+        .await;
+    let config = config(jwt_config(&server, &app, &["event_log_file"]));
+    let built = crate::builtin_run::built_instance(&config, "salesforce").expect("instance");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn CursorStore> =
+        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")).expect("store"));
+
+    let mut landed = 0;
+    for tick in 1..=2 {
+        if tick == 2 {
+            visible
+                .lock()
+                .expect("lock")
+                .insert(0, (older, file("0ATold", older)));
+            tokio::time::sleep(Duration::from_secs(12)).await;
+        }
+        let window = FetchWindow {
+            start: Utc::now() - chrono::Duration::hours(1),
+            end: Utc::now(),
+        };
+        let (outcome, rows) = Box::pin(crate::builtin_run::run_checkpointed(
+            config.clone(),
+            &built,
+            Some(&window),
+            Arc::clone(&store),
+        ))
+        .await;
+        outcome.unwrap_or_else(|e| panic!("tick {tick}: {e}"));
+        landed += rows.len();
+    }
+    assert_eq!(landed, 2, "both files are read");
 }
 
 /// A `LogFile` the org keeps failing to serve is retried per the policy
@@ -656,7 +828,7 @@ async fn a_window_listing_more_than_200_log_files_fails_rather_than_skip_them() 
 async fn a_failing_log_file_is_retried_and_then_fails_the_tick() {
     let server = MockServer::start().await;
     let app = connected_app(&server, &server.uri()).await;
-    let file = |id: &str| json!({"Id": id, "EventType": "Login", "LogDate": "2026-05-21T00:00:00.000+0000", "LogFileLength": 1.0, "Interval": "Daily"});
+    let file = |id: &str| json!({"Id": id, "EventType": "Login", "LogDate": "2026-05-21T00:00:00.000+0000", "CreatedDate": "2026-05-21T14:00:00.000+0000", "LogFileLength": 1.0, "Interval": "Daily"});
     mount_query(
         &server,
         "",
