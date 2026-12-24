@@ -691,7 +691,7 @@ impl Config {
         // address.
         if self.extractors.vector.enabled {
             for instance in &self.extractors.vector.instances {
-                if instance.mode == "container" {
+                if instance.mode == VectorMode::Container {
                     self.extractors.vector.image_for(instance)?;
                 }
             }
@@ -4399,6 +4399,60 @@ impl Default for ExtractorsConfig {
     }
 }
 
+/// How a container extractor runs.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContainerMode {
+    /// One run per tick.
+    #[default]
+    Scheduled,
+    /// Long-running, restarted when it stops.
+    Continuous,
+}
+
+/// How a container extractor's records reach the fetcher.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Communication {
+    /// JSON lines on stdout.
+    #[default]
+    Stdout,
+    /// POST to `/ingest`.
+    Http,
+}
+
+/// When a container extractor's image is pulled.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum PullPolicy {
+    /// Before every launch.
+    Always,
+    /// Only when the runtime has no copy.
+    #[default]
+    IfNotPresent,
+    /// The image must already be there.
+    Never,
+}
+
+/// How a Vector instance runs.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum VectorMode {
+    /// The fetcher runs it as a container.
+    #[default]
+    Container,
+    /// It runs beside the fetcher and pushes to it.
+    Sidecar,
+}
+
 /// Container-based extractor configuration.
 ///
 /// Each container runs an isolated extraction tool (any language/runtime).
@@ -4414,13 +4468,13 @@ pub struct ContainerExtractorConfig {
     /// Container runtime (docker, podman). Default: "docker".
     pub runtime: Option<String>,
 
-    /// Run mode: "scheduled" (one-shot per tick) or "continuous" (long-running).
-    #[serde(default = "default_scheduled")]
-    pub mode: String,
+    /// Run mode.
+    #[serde(default)]
+    pub mode: ContainerMode,
 
-    /// Communication mode: "stdout" (JSON lines) or "http" (POST to /ingest).
-    #[serde(default = "default_stdout")]
-    pub communication: String,
+    /// How the container's records reach the fetcher.
+    #[serde(default)]
+    pub communication: Communication,
 
     /// Output Kafka topic for this extractor's data.
     pub topic: String,
@@ -4456,9 +4510,9 @@ pub struct ContainerExtractorConfig {
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 
-    /// Image pull policy: "always", "if-not-present", "never". Default: "if-not-present".
-    #[serde(default = "default_pull_policy")]
-    pub pull_policy: String,
+    /// Image pull policy.
+    #[serde(default)]
+    pub pull_policy: PullPolicy,
 
     /// Maximum restart attempts for continuous mode (0 = unlimited).
     #[serde(default)]
@@ -4479,18 +4533,6 @@ fn default_restart_backoff_max() -> u64 {
 
 fn default_stable_after() -> u64 {
     300
-}
-
-fn default_pull_policy() -> String {
-    "if-not-present".to_string()
-}
-
-fn default_scheduled() -> String {
-    "scheduled".to_string()
-}
-
-fn default_stdout() -> String {
-    "stdout".to_string()
 }
 
 /// Container extractor env names that also reach the docker/podman CLI's own
@@ -4573,9 +4615,9 @@ pub struct VectorInstance {
     /// Instance name.
     pub name: String,
 
-    /// Run mode: "container" or "sidecar".
-    #[serde(default = "default_container_mode")]
-    pub mode: String,
+    /// Run mode.
+    #[serde(default)]
+    pub mode: VectorMode,
 
     /// Container image for container mode, pinned by digest. Unset, the
     /// instance runs `extractors.vector.image`.
@@ -4603,10 +4645,6 @@ pub struct VectorInstance {
     /// own listener serves a sidecar in the pod or a container on the host.
     #[serde(default)]
     pub grpc_bind_address: Option<String>,
-}
-
-fn default_container_mode() -> String {
-    "container".to_string()
 }
 
 /// The topic, before the suffix, that the shared Vector listener's pushes land
@@ -6032,8 +6070,8 @@ mod tests {
             name: "dup-name".to_string(),
             image: "img:latest".to_string(),
             runtime: None,
-            mode: "scheduled".to_string(),
-            communication: "stdout".to_string(),
+            mode: ContainerMode::Scheduled,
+            communication: Communication::Stdout,
             topic: "topic-a".to_string(),
             interval_secs: None,
             env: HashMap::new(),
@@ -6043,7 +6081,7 @@ mod tests {
             cpu_limit: None,
             command: None,
             timeout_secs: None,
-            pull_policy: "if-not-present".to_string(),
+            pull_policy: PullPolicy::IfNotPresent,
             max_restart_attempts: 0,
             max_restart_backoff_secs: 60,
             stable_after_secs: 300,
@@ -6066,8 +6104,8 @@ mod tests {
             name: "env-spec-test".to_string(),
             image: "img:latest".to_string(),
             runtime: None,
-            mode: "scheduled".to_string(),
-            communication: "stdout".to_string(),
+            mode: ContainerMode::Scheduled,
+            communication: Communication::Stdout,
             topic: "t".to_string(),
             interval_secs: None,
             env: HashMap::from([("AWS_SECRET_ACCESS_KEY".to_string(), value.to_string())]),
@@ -6077,7 +6115,7 @@ mod tests {
             cpu_limit: None,
             command: None,
             timeout_secs: None,
-            pull_policy: "if-not-present".to_string(),
+            pull_policy: PullPolicy::IfNotPresent,
             max_restart_attempts: 0,
             max_restart_backoff_secs: 60,
             stable_after_secs: 300,
@@ -6123,8 +6161,8 @@ mod tests {
             name: "env-name-test".to_string(),
             image: "img:latest".to_string(),
             runtime: None,
-            mode: "scheduled".to_string(),
-            communication: "stdout".to_string(),
+            mode: ContainerMode::Scheduled,
+            communication: Communication::Stdout,
             topic: "t".to_string(),
             interval_secs: None,
             env: HashMap::from([(key.to_string(), "value".to_string())]),
@@ -6134,7 +6172,7 @@ mod tests {
             cpu_limit: None,
             command: None,
             timeout_secs: None,
-            pull_policy: "if-not-present".to_string(),
+            pull_policy: PullPolicy::IfNotPresent,
             max_restart_attempts: 0,
             max_restart_backoff_secs: 60,
             stable_after_secs: 300,
@@ -6172,8 +6210,8 @@ mod tests {
             name: "empty-topic-test".to_string(),
             image: "img:latest".to_string(),
             runtime: None,
-            mode: "scheduled".to_string(),
-            communication: "stdout".to_string(),
+            mode: ContainerMode::Scheduled,
+            communication: Communication::Stdout,
             topic: String::new(), // empty
             interval_secs: None,
             env: HashMap::new(),
@@ -6183,7 +6221,7 @@ mod tests {
             cpu_limit: None,
             command: None,
             timeout_secs: None,
-            pull_policy: "if-not-present".to_string(),
+            pull_policy: PullPolicy::IfNotPresent,
             max_restart_attempts: 0,
             max_restart_backoff_secs: 60,
             stable_after_secs: 300,
@@ -6283,7 +6321,7 @@ mod tests {
     fn vector_instance(name: &str, address: Option<&str>) -> VectorInstance {
         VectorInstance {
             name: name.into(),
-            mode: "sidecar".into(),
+            mode: VectorMode::Sidecar,
             image: None,
             vector_config: None,
             vector_config_path: None,
@@ -6340,7 +6378,7 @@ mod tests {
         const SHARED: &str = "timberio/vector:9.9.9-alpine@sha256:aa";
         const OWN: &str = "timberio/vector:1.1.1-alpine@sha256:bb";
         let container = |name: &str, image: Option<&str>| VectorInstance {
-            mode: "container".into(),
+            mode: VectorMode::Container,
             image: image.map(str::to_owned),
             ..vector_instance(name, Some("127.0.0.1:6001"))
         };

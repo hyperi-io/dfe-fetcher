@@ -151,8 +151,8 @@ impl Intakes {
             info!(
                 name = %config.name,
                 image = %config.image,
-                mode = %config.mode,
-                communication = %config.communication,
+                mode = ?config.mode,
+                communication = ?config.communication,
                 "Starting container extractor"
             );
             let cancel = self.shutdown.child_token();

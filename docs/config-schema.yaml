@@ -6434,12 +6434,12 @@ $defs:
         - string
         - "null"
       mode:
-        description: "Run mode: \"scheduled\" (one-shot per tick) or \"continuous\" (long-running)."
-        type: string
+        description: Run mode.
+        $ref: "#/$defs/ContainerMode"
         default: scheduled
       communication:
-        description: "Communication mode: \"stdout\" (JSON lines) or \"http\" (POST to /ingest)."
-        type: string
+        description: How the container's records reach the fetcher.
+        $ref: "#/$defs/Communication"
         default: stdout
       topic:
         description: Output Kafka topic for this extractor's data.
@@ -6501,8 +6501,8 @@ $defs:
         minimum: 0
         default: null
       pull_policy:
-        description: "Image pull policy: \"always\", \"if-not-present\", \"never\". Default: \"if-not-present\"."
-        type: string
+        description: Image pull policy.
+        $ref: "#/$defs/PullPolicy"
         default: if-not-present
       max_restart_attempts:
         description: Maximum restart attempts for continuous mode (0 = unlimited).
@@ -6526,6 +6526,36 @@ $defs:
     - name
     - image
     - topic
+  ContainerMode:
+    description: How a container extractor runs.
+    oneOf:
+    - description: One run per tick.
+      type: string
+      const: scheduled
+    - description: Long-running, restarted when it stops.
+      type: string
+      const: continuous
+  Communication:
+    description: How a container extractor's records reach the fetcher.
+    oneOf:
+    - description: JSON lines on stdout.
+      type: string
+      const: stdout
+    - description: POST to `/ingest`.
+      type: string
+      const: http
+  PullPolicy:
+    description: When a container extractor's image is pulled.
+    oneOf:
+    - description: Before every launch.
+      type: string
+      const: always
+    - description: Only when the runtime has no copy.
+      type: string
+      const: if-not-present
+    - description: The image must already be there.
+      type: string
+      const: never
   VectorExtractorConfig:
     description: Vector.dev extractor configuration.
     type: object
@@ -6578,8 +6608,8 @@ $defs:
         description: Instance name.
         type: string
       mode:
-        description: "Run mode: \"container\" or \"sidecar\"."
-        type: string
+        description: Run mode.
+        $ref: "#/$defs/VectorMode"
         default: container
       image:
         description: |-
@@ -6623,6 +6653,15 @@ $defs:
     required:
     - name
     - topic
+  VectorMode:
+    description: How a Vector instance runs.
+    oneOf:
+    - description: The fetcher runs it as a container.
+      type: string
+      const: container
+    - description: It runs beside the fetcher and pushes to it.
+      type: string
+      const: sidecar
   AcknowledgementsConfig:
     description: |-
       The `acknowledgements` section of an ack-capable transport.
