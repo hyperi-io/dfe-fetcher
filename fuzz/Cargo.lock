@@ -4527,9 +4527,9 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "scalo"
-version = "2.14.84"
+version = "2.14.86"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "515a7762ce4c88a407fc1b4a6787675c84b74a52f89d5a3b5e4bc22e6638a684"
+checksum = "c10ad9905079110be51558331af445d9e0b5ca11c2b8d89db4c7e944ae3d6e3c"
 dependencies = [
  "aes-gcm",
  "arc-swap",
