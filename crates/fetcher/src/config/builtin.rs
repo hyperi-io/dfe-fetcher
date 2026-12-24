@@ -3353,10 +3353,7 @@ mod tests {
                 .into_iter()
                 .collect();
             let err = cfg.instances().unwrap_err().to_string();
-            assert!(
-                err.contains("not a list of names"),
-                "{not_a_list}: {err}"
-            );
+            assert!(err.contains("not a list of names"), "{not_a_list}: {err}");
         }
         let mut cfg = m365();
         cfg.services[0].config = [("content_types".to_string(), json!([]))]
