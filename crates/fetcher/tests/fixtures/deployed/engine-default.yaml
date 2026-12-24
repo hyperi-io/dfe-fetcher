@@ -1,0 +1,14 @@
+# dfe-engine's fetcher-default.yaml.
+# DFE Fetcher -- Development defaults
+# SaaS API fetcher -- pulls from cloud APIs and routes to Kafka
+
+kafka:
+  brokers:
+    - localhost:9092
+  client_id: dfe-fetcher
+  tls:
+    enabled: false
+
+metrics:
+  enabled: true
+  address: "0.0.0.0:9090"

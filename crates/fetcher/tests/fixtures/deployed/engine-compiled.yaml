@@ -1,0 +1,89 @@
+# What dfe-engine compiles for a fetcher with a source of every type it declares.
+default_org_id: unassigned
+kafka:
+  brokers:
+  - kafka:9092
+org_id: acme-prod
+output:
+  destinations:
+    filebeat:
+      kafka:
+        topic: filebeat
+  routes:
+  - destination: filebeat
+    match_field: event.kind
+    match_value: alert
+  type: kafka
+sources:
+  aws:
+    enabled: true
+    topic: src-aws
+  azure:
+    enabled: true
+    topic: src-azure
+  bitwarden:
+    enabled: true
+    topic: src-bitwarden
+  cloudflare:
+    enabled: true
+    topic: src-cloudflare
+  crates_io:
+    enabled: true
+    topic: src-crates-io
+  crowdstrike:
+    enabled: true
+    topic: src-crowdstrike
+  db:
+    src-db:
+      enabled: true
+      topic: src-db
+      topic_per_dump_unit: false
+  duo:
+    enabled: true
+    topic: src-duo
+  file:
+    src-file:
+      enabled: true
+      topic: src-file
+      topic_per_dump_unit: false
+  gcp:
+    enabled: true
+    topic: src-gcp
+  gcp_pubsub:
+    enabled: true
+    topic: src-gcp-pubsub
+  github:
+    enabled: true
+    topic: src-github
+  go_modules:
+    enabled: true
+    topic: src-go-modules
+  google_workspace:
+    enabled: true
+    topic: src-google-workspace
+  m365:
+    enabled: true
+    topic: src-m365
+  object_store:
+    enabled: true
+    topic: src-object-store
+  okta:
+    enabled: true
+    topic: src-okta
+  onepassword:
+    enabled: true
+    topic: src-onepassword
+  pypi:
+    enabled: true
+    topic: src-pypi
+  rest:
+    src-rest:
+      enabled: true
+      topic: src-rest
+      topic_per_dump_unit: false
+  salesforce:
+    enabled: true
+    topic: src-salesforce
+  slack:
+    enabled: true
+    topic: src-slack

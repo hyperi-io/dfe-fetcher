@@ -4661,8 +4661,8 @@ endpoints:
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("xml_soap"), "names the bad value: {err}");
-        assert!(err.contains("line"), "carries the line: {err}");
+        assert!(!err.contains("xml_soap"), "quotes the bad value: {err}");
+        assert!(err.contains("at line"), "carries the line: {err}");
         assert!(
             err.contains("json_array"),
             "lists the accepted values: {err}"
@@ -4679,7 +4679,11 @@ endpoints:
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("magic") && err.contains("line"), "{err}");
+        assert!(
+            err.contains("link_header") && err.contains("at line"),
+            "{err}"
+        );
+        assert!(!err.contains("magic"), "quotes the bad value: {err}");
         let yaml = GITHUB.replace("shape: incremental", "shape: snapshot");
         let err = scalo::yaml::from_str::<RestProfile>(
             &yaml,
@@ -4688,7 +4692,8 @@ endpoints:
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("snapshot") && err.contains("dump"), "{err}");
+        assert!(err.contains("dump") && err.contains("at line"), "{err}");
+        assert!(!err.contains("snapshot"), "quotes the bad value: {err}");
     }
 
     #[test]
@@ -5100,7 +5105,7 @@ endpoints:
         .unwrap_err()
         .to_string();
         assert!(
-            err.contains("magic") && err.contains("columnar_table"),
+            err.contains("columnar_table") && err.contains("line 13") && !err.contains("magic"),
             "{err}"
         );
     }
