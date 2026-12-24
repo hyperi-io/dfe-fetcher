@@ -502,10 +502,73 @@ fn localstack_spec() -> ServiceSpec {
     }
 }
 
-/// ClickHouse over HTTP, user `default` with no password.
+/// Where the ClickHouse container keeps its test certificate and the CA that signed it.
+const CLICKHOUSE_TLS_DIR: &str = "/etc/clickhouse-server/dfe-test-tls";
+
+/// An HTTPS listener on a P-384 chain made for `host`, which only the CA in
+/// [`CLICKHOUSE_TLS_DIR`] verifies.
+fn clickhouse_tls_files(host: &str) -> Vec<(String, Vec<u8>)> {
+    let chain = private_chain(host);
+    let config = format!(
+        "<clickhouse><https_port>8443</https_port><openSSL><server replace=\"replace\">\
+         <certificateFile>{CLICKHOUSE_TLS_DIR}/server.crt</certificateFile>\
+         <privateKeyFile>{CLICKHOUSE_TLS_DIR}/server.key</privateKeyFile>\
+         <verificationMode>none</verificationMode>\
+         <disableProtocols>sslv2,sslv3,tlsv1,tlsv1_1</disableProtocols>\
+         </server></openSSL></clickhouse>"
+    );
+    vec![
+        (format!("{CLICKHOUSE_TLS_DIR}/"), Vec::new()),
+        (format!("{CLICKHOUSE_TLS_DIR}/ca.pem"), chain.ca.into()),
+        (
+            format!("{CLICKHOUSE_TLS_DIR}/server.crt"),
+            chain.leaf.into(),
+        ),
+        (format!("{CLICKHOUSE_TLS_DIR}/server.key"), chain.key.into()),
+        (
+            "/etc/clickhouse-server/config.d/dfe-test-https.xml".to_owned(),
+            config.into(),
+        ),
+    ]
+}
+
+/// A CA and a server certificate it signed, in PEM.
+pub struct PrivateChain {
+    pub ca: String,
+    pub leaf: String,
+    pub key: String,
+}
+
+/// A fresh P-384 chain whose server certificate names `host`.
+#[must_use]
+pub fn private_chain(host: &str) -> PrivateChain {
+    let alg = &rcgen::PKCS_ECDSA_P384_SHA384;
+    let ca_key = rcgen::KeyPair::generate_for(alg).expect("CA key");
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("CA params");
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "dfe-fetcher test CA");
+    let ca = ca_params.self_signed(&ca_key).expect("CA").pem();
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let key = rcgen::KeyPair::generate_for(alg).expect("server key");
+    let leaf = rcgen::CertificateParams::new(vec![host.to_owned()])
+        .expect("server params")
+        .signed_by(&key, &issuer)
+        .expect("server certificate")
+        .pem();
+    PrivateChain {
+        ca,
+        leaf,
+        key: key.serialize_pem(),
+    }
+}
+
+/// ClickHouse over HTTP and HTTPS, user `default` with no password.
 fn clickhouse_spec() -> ServiceSpec {
     ServiceSpec {
-        ports: vec![8123],
+        ports: vec![8123, 8443],
+        files: clickhouse_tls_files,
         env: vec![("CLICKHOUSE_SKIP_USER_SETUP".into(), "1".into())],
         ready: Ready::Http {
             port: 8123,
@@ -997,11 +1060,31 @@ pub async fn acquire_mariadb(test: &str, init_sql: &str) -> Option<DatabaseTestC
     })
 }
 
+async fn clickhouse_container() -> Option<SharedContainer> {
+    static CLICKHOUSE: OnceLock<SharedContainer> = OnceLock::new();
+    shared(&CLICKHOUSE, clickhouse_spec).await
+}
+
+/// The shared ClickHouse's HTTPS listener and the CA that verifies it.
+pub struct ClickHouseTls {
+    pub url: String,
+    pub ca_pem: Vec<u8>,
+}
+
+/// [`acquire_clickhouse`]'s server over HTTPS. The CA is read back out of the
+/// container, because another test process may have started it.
+pub async fn acquire_clickhouse_tls() -> Option<ClickHouseTls> {
+    let container = clickhouse_container().await?;
+    Some(ClickHouseTls {
+        url: format!("https://{}", container.addr(8443)),
+        ca_pem: container.read_file(&format!("{CLICKHOUSE_TLS_DIR}/ca.pem")),
+    })
+}
+
 /// The run's shared ClickHouse; user `default` with no password, HTTP on
 /// the returned port. Tests keep apart by their own tables.
 pub async fn acquire_clickhouse(_test: &str) -> Option<DatabaseTestConfig> {
-    static CLICKHOUSE: OnceLock<SharedContainer> = OnceLock::new();
-    let container = shared(&CLICKHOUSE, clickhouse_spec).await?;
+    let container = clickhouse_container().await?;
     Some(DatabaseTestConfig {
         host: container.host.clone(),
         port: container.port(8123),

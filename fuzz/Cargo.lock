@@ -1204,6 +1204,8 @@ dependencies = [
  "dfe-clickhouse",
  "dfe-fetcher-core",
  "futures",
+ "hyper-rustls",
+ "hyper-util",
  "metrics",
  "percent-encoding",
  "scalo",

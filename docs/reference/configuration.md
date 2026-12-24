@@ -117,8 +117,52 @@ A private CA drops that default, because the client then reaches a private endpo
 ```yaml
 rest_client:
   tls:
-    ca_paths: [/etc/dfe/ca/private-ca.pem]
+    ca_paths: [/etc/dfe-ca/ca.crt]
     exception: public-rest
+```
+
+## ClickHouse store TLS
+
+A `sources.db` entry on the `clickhouse` engine takes the same section as `tls`, for an `https://` connection string. The other engines read TLS from the connection string and refuse the section: MongoDB `tlsCAFile`, HANA `tls_certificate_dir` or `tls_certificate_env`, ODBC the driver's own option.
+
+```yaml
+sources:
+  db:
+    audit:
+      engine: clickhouse
+      connection_string: "env:CLICKHOUSE_URL"
+      tls:
+        ca_paths: [/etc/dfe-ca/ca.crt]
+```
+
+The profile and the `public-rest` default are as for the REST client. The client offers TLS 1.3 only, and a server without it takes an exception with `versions: tls12`. A private chain on ECDSA P-384 needs the CA alone, and an RSA or P-256 one an exception with `signatures: public_pki`.
+
+Some public ClickHouse endpoints refuse the `public-rest` offer with `HandshakeFailure`. Such a server takes its own exception:
+
+```yaml
+tls:
+  exception:
+    name: public-clickhouse
+    reason: the endpoint refuses the handshake without P-256
+    signatures: public_pki
+    groups: [x25519, secp256r1]
+```
+
+A changed `tls` section rebuilds the source on reload. New contents in the same CA file are read at the next restart.
+
+## A private CA on Kubernetes
+
+The chart mounts the CA through its `extraVolumes` and `extraVolumeMounts` values. Mount it outside `/etc/dfe`, which holds the read-only config mount.
+
+```yaml
+extraVolumes:
+  - name: private-ca
+    configMap:
+      name: private-ca
+extraVolumeMounts:
+  - name: private-ca
+    mountPath: /etc/dfe-ca
+    readOnly: true
 ```
 
 ## Kafka in production

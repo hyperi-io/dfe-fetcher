@@ -19,6 +19,7 @@
 use std::collections::BTreeSet;
 
 use scalo::SensitiveString;
+use scalo::tls::ClientTlsConfig;
 use serde::{Deserialize, Serialize};
 
 use dfe_fetcher_core::UnitShape;
@@ -256,6 +257,12 @@ pub struct DbInstance {
     /// spelled `bao:` or `openbao:`, `env:VAR`, `file:<path>`, or a literal),
     /// resolved on first use and never logged.
     pub connection_string: SensitiveString,
+    /// `clickhouse` only: scalo's client TLS section, as `rest_client.tls`
+    /// takes it, for an `https://` connection string. With only the stock OS
+    /// roots trusted (no CA file, no `SSL_CERT_FILE` or `SSL_CERT_DIR`) and no
+    /// exception named, the client takes `public-rest`. `server_name` is
+    /// refused. The other engines take TLS from the connection string.
+    pub tls: Option<ClientTlsConfig>,
     /// Fetch interval; the scheduler default when unset.
     pub interval_secs: Option<u64>,
     /// Topic base; dump units land on `<topic>-<unit>`, tails on `<topic>`.
@@ -281,6 +288,7 @@ impl Default for DbInstance {
             engine: Engine::Odbc,
             dialect: None,
             connection_string: SensitiveString::default(),
+            tls: None,
             interval_secs: None,
             topic: String::new(),
             topic_per_dump_unit: true,
@@ -490,6 +498,13 @@ impl DbInstance {
         {
             issues.push(format!("connection_string: {issue}"));
         }
+        if let Some(tls) = &self.tls {
+            issues.extend(tls_issue(
+                self.engine,
+                tls,
+                self.literal_connection_string(),
+            ));
+        }
         if let (Some(dialect), Some(literal)) = (self.dialect(), self.literal_connection_string())
             && let Some(knob) = dialect.streaming_knob()
             && !literal
@@ -548,6 +563,31 @@ impl DbInstance {
         }
         issues
     }
+}
+
+/// What is wrong with a `tls` section, as `field: problem`: an engine that
+/// never reads it, or a ClickHouse setting that would be silently dropped.
+fn tls_issue(engine: Engine, tls: &ClientTlsConfig, literal: Option<&str>) -> Option<String> {
+    let own_way = match engine {
+        Engine::Clickhouse => {
+            if tls.server_name.is_some() {
+                return Some(
+                    "tls.server_name: is not taken: the URL's host is the name checked".to_owned(),
+                );
+            }
+            return literal
+                .is_some_and(|url| url.to_ascii_lowercase().starts_with("http://"))
+                .then(|| "tls: needs an `https://` connection_string".to_owned());
+        }
+        Engine::Odbc => "set TLS in the connection string with the ODBC driver's own option",
+        Engine::Mongodb => "name the CA with `tlsCAFile` in the connection string",
+        Engine::Hana => {
+            "name the CA with `tls_certificate_dir=<dir>` or `tls_certificate_env=<variable>` in the connection string"
+        }
+    };
+    Some(format!(
+        "tls: only the clickhouse engine reads it; {own_way}"
+    ))
 }
 
 /// What a store on a SQL engine gets wrong, as `(field, problem)`.
@@ -916,6 +956,47 @@ stores:
                 .iter()
                 .any(|i| i.starts_with("dialect: the clickhouse engine is always `clickhouse`"))
         );
+    }
+
+    #[test]
+    fn a_tls_section_is_taken_by_clickhouse_and_refused_where_it_would_be_dropped() {
+        let ca = "tls: { ca_paths: /etc/tls/ca.pem }";
+        for (engine, url, tls, want) in [
+            ("clickhouse", "https://ch:8443", ca, None),
+            ("clickhouse", "env:CH", ca, None),
+            (
+                "clickhouse",
+                "http://ch:8123",
+                ca,
+                Some("tls: needs an `https://` connection_string"),
+            ),
+            (
+                "clickhouse",
+                "https://ch:8443",
+                "tls: { server_name: other }",
+                Some("tls.server_name: is not taken"),
+            ),
+            ("odbc", "env:DSN", ca, Some("ODBC driver's own option")),
+            ("mongodb", "env:MONGO", ca, Some("`tlsCAFile`")),
+            ("mongodb", "env:MONGO", "tls: {}", Some("`tlsCAFile`")),
+            ("hana", "env:HANA", ca, Some("`tls_certificate_dir=<dir>`")),
+        ] {
+            let inst = instance(&format!(
+                "engine: {engine}\nconnection_string: \"{url}\"\n{tls}\ntopic: t\n"
+            ));
+            let issues: Vec<String> = inst
+                .validate()
+                .into_iter()
+                .filter(|i| i.starts_with("tls"))
+                .collect();
+            match want {
+                None => assert!(issues.is_empty(), "{engine} {url} {tls}: {issues:?}"),
+                Some(text) => assert!(
+                    issues.len() == 1 && issues[0].contains(text),
+                    "{engine} {url} {tls}: {issues:?}"
+                ),
+            }
+        }
     }
 
     #[test]

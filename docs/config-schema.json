@@ -6728,6 +6728,18 @@
           "writeOnly": true,
           "default": ""
         },
+        "tls": {
+          "description": "`clickhouse` only: scalo's client TLS section, as `rest_client.tls`\ntakes it, for an `https://` connection string. With only the stock OS\nroots trusted (no CA file, no `SSL_CERT_FILE` or `SSL_CERT_DIR`) and no\nexception named, the client takes `public-rest`. `server_name` is\nrefused. The other engines take TLS from the connection string.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientTlsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "interval_secs": {
           "description": "Fetch interval; the scheduler default when unset.",
           "type": [
@@ -6866,6 +6878,265 @@
           "description": "SAP HANA, read by the `hana` engine. Not an ODBC dialect.",
           "type": "string",
           "const": "hana"
+        }
+      ]
+    },
+    "ClientTlsConfig": {
+      "description": "The `tls:` section every TLS client reads: a profile, a trust choice, CA\nfiles, an optional client certificate, key pins, the name the server's\ncertificate is checked against, and the key share sent first.\n\nA transport that cannot honour a key says so at config load: Kafka takes no\npin, server name or key share, and `platform` trust only on Windows.",
+      "type": "object",
+      "properties": {
+        "profile": {
+          "description": "`cnsa2` (default), `cnsa2-strict`, or `public-web` for an HTTP client\nreaching public sites. A Kafka connection rejects `public-web`.",
+          "$ref": "#/$defs/CryptoProfile",
+          "default": "cnsa2"
+        },
+        "exception": {
+          "description": "What this connection adds to `cnsa2` for a peer that can't meet it,\nwith the reason, as in [`TlsException`]. Kafka takes groups, signatures\nand TLS 1.2 suites, never TLS 1.3 suites.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsException"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "trust": {
+          "description": "`native` (default), `platform` or `bundle`, as in [`TrustChoice`].",
+          "$ref": "#/$defs/TrustChoice",
+          "default": "native"
+        },
+        "ca_paths": {
+          "description": "CA PEM files, trusted beside the OS store under `native` and\n`platform`, and alone under `bundle`. One path or a list.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "default": []
+        },
+        "client_cert_path": {
+          "description": "Client certificate PEM for mutual TLS, with `client_key_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "client_key_path": {
+          "description": "Client private key PEM for mutual TLS, with `client_cert_path`. May\nname the same file when it holds both.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "pin_sha256": {
+          "description": "SHA-256 pins on the server's public key, as in [`SpkiPin`]. Once the\nchain verifies, the key must match one. Empty checks no key.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SpkiPin"
+          },
+          "default": []
+        },
+        "server_name": {
+          "description": "The name checked against the server's certificate and sent as SNI.\nDefault the endpoint's host.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_share": {
+          "description": "`profile` (default) sends the profile's first group, a post-quantum\none. `classical` sends a classical share first.",
+          "$ref": "#/$defs/KeyShare",
+          "default": "profile"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CryptoProfile": {
+      "description": "The TLS profile.",
+      "oneOf": [
+        {
+          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then SecP384r1MLKEM1024 then\nP-384, ECDSA P-384 and ML-DSA-87 signatures. CNSA 2.0 post-quantum key\nexchange with a classical fallback.",
+          "type": "string",
+          "const": "cnsa2"
+        },
+        {
+          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 alone: the IETF\nCNSA 2.0 TLS profile, draft-becker-cnsa2-tls-profile. Takes no\nexception.",
+          "type": "string",
+          "const": "cnsa2-strict"
+        },
+        {
+          "description": "Clients only: `cnsa2`, then TLS 1.2, AES-128-GCM, the ECDHE AES-GCM\nTLS 1.2 suites, X25519MLKEM768, X25519 and P-256, and the RSA and\nECDSA schemes public CAs sign with.",
+          "type": "string",
+          "const": "public-web"
+        }
+      ]
+    },
+    "TlsException": {
+      "description": "A built-in exception's name, or an exception spelt out with a name, a reason and the axes it widens.",
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "public-rest"
+          ]
+        },
+        {
+          "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+              "type": "string",
+              "default": ""
+            },
+            "reason": {
+              "description": "Why this peer can't do the profile, logged once at startup.",
+              "type": "string",
+              "default": ""
+            },
+            "extends": {
+              "description": "Published configurations to add: `mozilla-modern`,\n`mozilla-intermediate` or `iana-recommended`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "versions": {
+              "description": "Versions to add, such as `tls12`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "ciphers": {
+              "description": "Cipher suites to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "groups": {
+              "description": "Key-exchange groups to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "signatures": {
+              "description": "Signature schemes to add, such as `public_pki`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "TrustChoice": {
+      "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
+      "oneOf": [
+        {
+          "description": "The OS root store, read through `rustls-native-certs` and checked by\nrustls.",
+          "type": "string",
+          "const": "native"
+        },
+        {
+          "description": "The OS verifier, through `rustls-platform-verifier`, so Windows and\nmacOS apply their own policy and revocation checks.",
+          "type": "string",
+          "const": "platform"
+        },
+        {
+          "description": "Only the CA files given: an exclusive pin, with no OS root trusted.",
+          "type": "string",
+          "const": "bundle"
+        }
+      ]
+    },
+    "SpkiPin": {
+      "description": "SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex digits.",
+      "type": "string",
+      "pattern": "^([0-9A-Fa-f]{64}|[A-Za-z0-9+/]{43}=)$"
+    },
+    "KeyShare": {
+      "description": "Which key share a client sends first.",
+      "oneOf": [
+        {
+          "description": "The profile's order: a post-quantum group first.",
+          "type": "string",
+          "const": "profile"
+        },
+        {
+          "description": "A classical group first, with the post-quantum groups listed but not\nshared, for a receiver behind a middlebox that drops the larger\nClientHello. A server that prefers a post-quantum group asks for it in\na second round trip.",
+          "type": "string",
+          "const": "classical"
         }
       ]
     },
@@ -7985,184 +8256,6 @@
         }
       }
     },
-    "CryptoProfile": {
-      "description": "The TLS profile.",
-      "oneOf": [
-        {
-          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then SecP384r1MLKEM1024 then\nP-384, ECDSA P-384 and ML-DSA-87 signatures. CNSA 2.0 post-quantum key\nexchange with a classical fallback.",
-          "type": "string",
-          "const": "cnsa2"
-        },
-        {
-          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 alone: the IETF\nCNSA 2.0 TLS profile, draft-becker-cnsa2-tls-profile. Takes no\nexception.",
-          "type": "string",
-          "const": "cnsa2-strict"
-        },
-        {
-          "description": "Clients only: `cnsa2`, then TLS 1.2, AES-128-GCM, the ECDHE AES-GCM\nTLS 1.2 suites, X25519MLKEM768, X25519 and P-256, and the RSA and\nECDSA schemes public CAs sign with.",
-          "type": "string",
-          "const": "public-web"
-        }
-      ]
-    },
-    "TlsException": {
-      "description": "A built-in exception's name, or an exception spelt out with a name, a reason and the axes it widens.",
-      "anyOf": [
-        {
-          "type": "string",
-          "enum": [
-            "public-rest"
-          ]
-        },
-        {
-          "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
-          "type": "object",
-          "properties": {
-            "name": {
-              "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
-              "type": "string",
-              "default": ""
-            },
-            "reason": {
-              "description": "Why this peer can't do the profile, logged once at startup.",
-              "type": "string",
-              "default": ""
-            },
-            "extends": {
-              "description": "Published configurations to add: `mozilla-modern`,\n`mozilla-intermediate` or `iana-recommended`.",
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "array",
-                  "items": {
-                    "type": [
-                      "string",
-                      "integer"
-                    ]
-                  }
-                }
-              ],
-              "default": []
-            },
-            "versions": {
-              "description": "Versions to add, such as `tls12`.",
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "array",
-                  "items": {
-                    "type": [
-                      "string",
-                      "integer"
-                    ]
-                  }
-                }
-              ],
-              "default": []
-            },
-            "ciphers": {
-              "description": "Cipher suites to add.",
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "array",
-                  "items": {
-                    "type": [
-                      "string",
-                      "integer"
-                    ]
-                  }
-                }
-              ],
-              "default": []
-            },
-            "groups": {
-              "description": "Key-exchange groups to add.",
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "array",
-                  "items": {
-                    "type": [
-                      "string",
-                      "integer"
-                    ]
-                  }
-                }
-              ],
-              "default": []
-            },
-            "signatures": {
-              "description": "Signature schemes to add, such as `public_pki`.",
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "array",
-                  "items": {
-                    "type": [
-                      "string",
-                      "integer"
-                    ]
-                  }
-                }
-              ],
-              "default": []
-            }
-          },
-          "additionalProperties": false
-        }
-      ]
-    },
-    "TrustChoice": {
-      "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
-      "oneOf": [
-        {
-          "description": "The OS root store, read through `rustls-native-certs` and checked by\nrustls.",
-          "type": "string",
-          "const": "native"
-        },
-        {
-          "description": "The OS verifier, through `rustls-platform-verifier`, so Windows and\nmacOS apply their own policy and revocation checks.",
-          "type": "string",
-          "const": "platform"
-        },
-        {
-          "description": "Only the CA files given: an exclusive pin, with no OS root trusted.",
-          "type": "string",
-          "const": "bundle"
-        }
-      ]
-    },
-    "SpkiPin": {
-      "description": "SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex digits.",
-      "type": "string",
-      "pattern": "^([0-9A-Fa-f]{64}|[A-Za-z0-9+/]{43}=)$"
-    },
-    "KeyShare": {
-      "description": "Which key share a client sends first.",
-      "oneOf": [
-        {
-          "description": "The profile's order: a post-quantum group first.",
-          "type": "string",
-          "const": "profile"
-        },
-        {
-          "description": "A classical group first, with the post-quantum groups listed but not\nshared, for a receiver behind a middlebox that drops the larger\nClientHello. A server that prefers a post-quantum group asks for it in\na second round trip.",
-          "type": "string",
-          "const": "classical"
-        }
-      ]
-    },
     "ProducerConfig": {
       "description": "Kafka producer settings.\n\nEvery field is unset by default and a field left unset is not sent, so the\nproducer runs on scalo's own settings (batch size, linger, codec at its\nlevel, acks, retries) and a change to those reaches the fetcher. Set a\nfield to override scalo for that one property.",
       "type": "object",
@@ -8972,87 +9065,6 @@
         "preferred_suffix",
         "suppressed_suffix"
       ]
-    },
-    "ClientTlsConfig": {
-      "description": "The `tls:` section every TLS client reads: a profile, a trust choice, CA\nfiles, an optional client certificate, key pins, the name the server's\ncertificate is checked against, and the key share sent first.\n\nA transport that cannot honour a key says so at config load: Kafka takes no\npin, server name or key share, and `platform` trust only on Windows.",
-      "type": "object",
-      "properties": {
-        "profile": {
-          "description": "`cnsa2` (default), `cnsa2-strict`, or `public-web` for an HTTP client\nreaching public sites. A Kafka connection rejects `public-web`.",
-          "$ref": "#/$defs/CryptoProfile",
-          "default": "cnsa2"
-        },
-        "exception": {
-          "description": "What this connection adds to `cnsa2` for a peer that can't meet it,\nwith the reason, as in [`TlsException`]. Kafka takes groups, signatures\nand TLS 1.2 suites, never TLS 1.3 suites.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TlsException"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "trust": {
-          "description": "`native` (default), `platform` or `bundle`, as in [`TrustChoice`].",
-          "$ref": "#/$defs/TrustChoice",
-          "default": "native"
-        },
-        "ca_paths": {
-          "description": "CA PEM files, trusted beside the OS store under `native` and\n`platform`, and alone under `bundle`. One path or a list.",
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          ],
-          "default": []
-        },
-        "client_cert_path": {
-          "description": "Client certificate PEM for mutual TLS, with `client_key_path`.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "client_key_path": {
-          "description": "Client private key PEM for mutual TLS, with `client_cert_path`. May\nname the same file when it holds both.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "pin_sha256": {
-          "description": "SHA-256 pins on the server's public key, as in [`SpkiPin`]. Once the\nchain verifies, the key must match one. Empty checks no key.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/SpkiPin"
-          },
-          "default": []
-        },
-        "server_name": {
-          "description": "The name checked against the server's certificate and sent as SNI.\nDefault the endpoint's host.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "key_share": {
-          "description": "`profile` (default) sends the profile's first group, a post-quantum\none. `classical` sends a classical share first.",
-          "$ref": "#/$defs/KeyShare",
-          "default": "profile"
-        }
-      },
-      "additionalProperties": false
     },
     "KafkaSizingConfig": {
       "description": "Kafka sizing surface: profile + named per-knob overrides + raw escape hatch.\n\nResolution precedence (lowest to highest), the same on every producer and\nconsumer path:\n1. `SelfRegulationProfile` defaults\n2. Named knobs in `consumer` / `producer` (explicit `Some(v)` wins)\n3. Raw librdkafka maps `consumer_librdkafka` / `producer_librdkafka`\n4. [`KafkaConfig::librdkafka_overrides`], which the transport applies after\n   this whole surface\n\nThe raw maps are logged (one line per key) when they override a property\nthat the sizing surface depends on (the fetch byte sizes and\n`enable.auto.commit`).",

@@ -31,9 +31,11 @@ use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::output::OutputManager;
 use dfe_fetcher::pipeline::PipelineState;
 use dfe_fetcher_core::CheckpointValue;
+use dfe_fetcher_core::RowSource;
 use dfe_fetcher_core::batch::Lease;
 use dfe_fetcher_core::checkpoint::CursorStore;
 use dfe_fetcher_db::{DbInstance, DbShape};
+use dfe_fetcher_rest::{RestInstance, RestProfile, RestShape};
 
 struct Counting(AtomicI64);
 
@@ -301,4 +303,154 @@ async fn a_clickhouse_tail_resumes_from_the_committed_keyset_through_typed_place
         ["a", "b", "c", "d", "e"],
         "every row once, in key order, across the restart"
     );
+}
+
+/// One tick of `shape`, returning its row count or the error's text.
+async fn tick_once(shape: Box<dyn RowSource>, config: Config) -> Result<u64, String> {
+    let transport = Arc::new(
+        MemoryTransport::new(&MemoryConfig {
+            buffer_size: 100,
+            ..MemoryConfig::default()
+        })
+        .expect("memory transport"),
+    );
+    let shared = SharedConfig::new(config.clone());
+    let metrics = Arc::new(Metrics::new());
+    let state = Arc::new(
+        PipelineState::new(
+            shared.clone(),
+            Arc::clone(&metrics),
+            Some(OutputManager::memory(transport)),
+            CancellationToken::new(),
+        )
+        .expect("pipeline state"),
+    );
+    Driver::new(DriverParts {
+        shape,
+        connection_id: "ca".into(),
+        instance_id: "inst".into(),
+        shared_config: shared,
+        emitter: Emitter::new(
+            Arc::clone(&state),
+            Arc::clone(&metrics),
+            config.accumulate.in_flight,
+        ),
+        pressure: None,
+        memory_guard: Arc::clone(state.memory_guard()),
+        checkpoints: None,
+        metrics,
+        shutdown: CancellationToken::new(),
+    })
+    .run_tick(None)
+    .await
+    .map(|report| report.rows)
+    .map_err(|e| e.to_string())
+}
+
+/// A CA file holding `pem`.
+fn ca_file(pem: &[u8]) -> tempfile::NamedTempFile {
+    let mut file = tempfile::NamedTempFile::new().expect("temp file");
+    std::io::Write::write_all(&mut file, pem).expect("write the CA");
+    file
+}
+
+/// A ClickHouse store and a REST instance, each against a server on a private
+/// CA: they read with the CA named and fail naming the certificate without it.
+#[tokio::test]
+async fn a_private_ca_is_trusted_only_when_the_tls_section_names_it() {
+    let Some(server) = common::acquire_clickhouse_tls().await else {
+        return;
+    };
+    let right = ca_file(&server.ca_pem);
+    let other = ca_file(common::private_chain("localhost").ca.as_bytes());
+    let ca = |file: &tempfile::NamedTempFile| format!("ca_paths: '{}'", file.path().display());
+    let untrusted = Err("invalid peer certificate: UnknownIssuer");
+    // The REST client is tried on the first three rows.
+    let cases = [
+        ("the CA named", Some(ca(&right)), Ok(1)),
+        ("no tls section", None, untrusted),
+        // The same issuer name, so rustls finds it and the signature fails.
+        (
+            "another CA",
+            Some(ca(&other)),
+            Err("invalid peer certificate: BadSignature"),
+        ),
+        (
+            "a CA file that is not there",
+            Some("ca_paths: /nonexistent/ca.pem".to_owned()),
+            Err("/nonexistent/ca.pem"),
+        ),
+        (
+            "cnsa2-strict on a P-384 chain",
+            Some(format!("profile: cnsa2-strict, {}", ca(&right))),
+            Err("HandshakeFailure"),
+        ),
+    ];
+    let check = |who: &str, case: &str, want: &Result<u64, &str>, got: &Result<u64, String>| match (
+        want, got,
+    ) {
+        (Ok(rows), Ok(seen)) => assert_eq!(seen, rows, "{who}, {case}"),
+        (Err(text), Err(seen)) => assert!(seen.contains(text), "{who}, {case}: {seen}"),
+        _ => panic!("{who}, {case}: wanted {want:?}, got {got:?}"),
+    };
+
+    for (case, tls, want) in &cases {
+        let section = tls
+            .as_ref()
+            .map_or_else(String::new, |tls| format!("tls: {{ {tls} }}\n"));
+        let instance: DbInstance = scalo::yaml::from_str(
+            &format!(
+                "engine: clickhouse\nconnection_string: '{}/default'\n{section}topic: ch\nstores:\n  - {{ unit: one, shape: tail, query: 'SELECT toUInt64(1) AS n', key: [n] }}\n",
+                server.url
+            ),
+            "config.yaml",
+            scalo::yaml::Profile::Config,
+        )
+        .expect("instance parses");
+        let lease: Arc<dyn Lease> = Arc::new(Counting(AtomicI64::new(0)));
+        let store = DbShape::from_instance(&instance, "ca", &lease).expect("shape");
+        let mut config = Config::default();
+        config.dlq.enabled = false;
+        let got = Box::pin(tick_once(Box::new(store), config)).await;
+        check("clickhouse", case, want, &got);
+    }
+
+    let profile: RestProfile = scalo::yaml::from_str(
+        "profile: ch_rest\nbase_url: \"{{ vars.base_url }}\"\nauth: { accepts: [none] }\nendpoints:\n  - unit: one\n    path: /\n    query: { query: 'SELECT 1 AS n FORMAT JSONEachRow' }\n    rows: { decoder: ndjson }\n",
+        "profile.yaml",
+        scalo::yaml::Profile::Config,
+    )
+    .expect("profile parses");
+    let mut instance: RestInstance = scalo::yaml::from_str(
+        "profile: ch_rest\ntopic: ch\nauth: { mode: none }\n",
+        "instance.yaml",
+        scalo::yaml::Profile::Config,
+    )
+    .expect("instance parses");
+    instance
+        .vars
+        .insert("base_url".into(), Value::String(server.url.clone()));
+    for (case, tls, want) in &cases[..3] {
+        let section = tls
+            .as_ref()
+            .map_or_else(String::new, |tls| format!("tls: {{ {tls} }}"));
+        let mut config = Config::default();
+        config.rest_client = scalo::yaml::from_str(
+            &format!("{{ {section} }}"),
+            "rest_client.yaml",
+            scalo::yaml::Profile::Config,
+        )
+        .expect("rest_client parses");
+        config.dlq.enabled = false;
+        let shape = RestShape::from_instance(
+            &profile,
+            &instance,
+            "ca",
+            dfe_fetcher_rest::http_client(&config.rest_client.tls).expect("client"),
+            &dfe_fetcher_rest::exchange_clients(&config.rest_client.tls).expect("exchange"),
+        )
+        .expect("bind");
+        let got = Box::pin(tick_once(Box::new(shape), config)).await;
+        check("rest", case, want, &got);
+    }
 }
