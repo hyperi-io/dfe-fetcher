@@ -25,7 +25,7 @@ use crate::config::{Communication, ContainerExtractorConfig, ContainerMode, Pull
 use crate::error::{Error, Result};
 use crate::extractor::ExtractorSink;
 use crate::extractor::lines::{BoundedLines, Line};
-use crate::extractor::runtime;
+use crate::extractor::runtime::{self, Restarts};
 use crate::metrics::{ExtractorFailure, Metrics};
 use crate::pipeline::PipelineState;
 
@@ -36,10 +36,6 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 /// The pause before a held stdout line is sent again: 1 s doubling to 30 s,
 /// spread by scalo's jitter.
 const HOLD_BACKOFF: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
-/// First wait before a stopped container is restarted; it doubles from here.
-const RESTART_BACKOFF_BASE: Duration = Duration::from_secs(2);
-/// Longest restart wait whatever `max_restart_backoff_secs` says.
-const RESTART_BACKOFF_CEILING_SECS: u64 = 64;
 /// Least time between two warnings that a line is still held.
 const HOLD_WARN_EVERY_MS: u64 = 60_000;
 
@@ -315,11 +311,13 @@ impl ContainerExtractor {
     /// The runtime's `run` command: its arguments, and each container
     /// variable resolved through the config's spec resolver and set in the
     /// runtime process's own environment. `--env` names the variable only, so
-    /// a resolved secret never appears in the host's process table.
+    /// a resolved secret never appears in the host's process table. The
+    /// container's name is freed for the run.
     ///
     /// # Errors
     ///
-    /// [`Error::Credential`] naming the variable whose spec does not resolve.
+    /// [`Error::Credential`] naming the variable whose spec does not resolve,
+    /// and [`Error::Source`] when someone else's container holds the name.
     async fn run_command(&self) -> Result<Command> {
         let mut command = Command::new(self.runtime_cmd());
         command.args(self.build_run_args());
@@ -332,6 +330,7 @@ impl ContainerExtractor {
             })?;
             command.env(key, value);
         }
+        runtime::remove_leftover(self.runtime_cmd(), &self.container_name()).await?;
         Ok(command)
     }
 
@@ -589,6 +588,10 @@ impl ContainerExtractor {
                     }
                 }
             } else {
+                let mut restarts = Restarts::new(
+                    self.config.max_restart_backoff_secs,
+                    self.config.stable_after_secs,
+                );
                 let mut attempt = 0u32;
                 loop {
                     let start = std::time::Instant::now();
@@ -607,12 +610,8 @@ impl ContainerExtractor {
                         break;
                     }
 
-                    // Reset backoff if container ran long enough to be considered stable
-                    if start.elapsed().as_secs() >= self.config.stable_after_secs {
-                        attempt = 0;
-                    }
-
-                    attempt += 1;
+                    let backoff;
+                    (attempt, backoff) = restarts.next(start.elapsed());
 
                     // Check restart limit (0 = unlimited)
                     if self.config.max_restart_attempts > 0
@@ -626,8 +625,6 @@ impl ContainerExtractor {
                         self.metrics.inc_extractor_restart_exhausted();
                         break;
                     }
-
-                    let backoff = restart_backoff(self.config.max_restart_backoff_secs).delay(attempt);
 
                     info!(
                         name = %name,
@@ -649,44 +646,11 @@ impl ContainerExtractor {
     }
 }
 
-/// The restart schedule: 2 s doubling to 64 s, or to `max_restart_backoff_secs`
-/// when that is lower, spread by scalo's jitter.
-fn restart_backoff(max_restart_backoff_secs: u64) -> Backoff {
-    Backoff::new(
-        RESTART_BACKOFF_BASE,
-        Duration::from_secs(max_restart_backoff_secs.min(RESTART_BACKOFF_CEILING_SECS)),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
     use super::*;
-
-    /// Each wait sits inside scalo's +/-20% band around the doubled base, and
-    /// no wait passes the lower of 64 s and the configured ceiling.
-    #[test]
-    fn the_restart_wait_doubles_and_stops_at_the_ceiling() {
-        let within = |wait: Duration, centre_ms: u64| {
-            let low = centre_ms * 80 / 100;
-            let high = centre_ms * 120 / 100;
-            (low..=high).contains(&u64::try_from(wait.as_millis()).unwrap_or(u64::MAX))
-        };
-        let schedule = restart_backoff(60);
-        for (attempt, centre_ms) in [(1, 2_000), (2, 4_000), (3, 8_000), (4, 16_000), (5, 32_000)] {
-            let wait = schedule.delay(attempt);
-            assert!(within(wait, centre_ms), "attempt {attempt}: {wait:?}");
-        }
-        for attempt in [6, 7, 100] {
-            assert!(
-                schedule.delay(attempt) <= Duration::from_secs(60),
-                "attempt {attempt}"
-            );
-        }
-        assert!(restart_backoff(600).delay(100) <= Duration::from_secs(64));
-        assert!(restart_backoff(3).delay(2) <= Duration::from_secs(3));
-    }
 
     #[test]
     fn test_container_name() {

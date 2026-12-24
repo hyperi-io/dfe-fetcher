@@ -233,3 +233,91 @@ async fn test_container_nonexistent_image_fails() {
         "Nonexistent image should cause at least one extractor error (got {error_count})"
     );
 }
+
+/// Removes the container it names, whatever the test's outcome.
+struct RemoveOnDrop(String);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "--force", &self.0])
+            .output();
+    }
+}
+
+/// What `docker <args>` prints, or `None` when it fails.
+fn docker(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("docker")
+        .args(args)
+        .output()
+        .expect("docker runs");
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// A container left under the extractor's name is replaced when it has the
+/// fetcher's label, and left alone when it does not.
+#[tokio::test]
+#[ignore = "requires Docker runtime"]
+async fn test_leftover_container_is_replaced_only_with_our_label() {
+    let image = alpine_image();
+    for (case, label, replaced) in [
+        ("ours", "managed-by=dfe-fetcher", true),
+        ("theirs", "managed-by=someone", false),
+        ("unlabelled", "other=label", false),
+    ] {
+        let name = format!("e2e-leftover-{case}-{}", std::process::id());
+        let container = format!("dfe-fetcher-{name}");
+        let _cleanup = RemoveOnDrop(container.clone());
+        let left = docker(&[
+            "run", "--detach", "--name", &container, "--label", label, &image, "sleep", "300",
+        ])
+        .expect("the leftover starts");
+        let mut config = test_container_config(
+            &name,
+            &image,
+            Some(vec!["sleep".to_string(), "300".to_string()]),
+            None,
+            PullPolicy::IfNotPresent,
+        );
+        config.mode = ContainerMode::Continuous;
+        config.communication = Communication::Http;
+        let shutdown = CancellationToken::new();
+        let task = Arc::new(ContainerExtractor::new(
+            config,
+            test_pipeline_state(),
+            Arc::new(Metrics::new()),
+            shutdown.clone(),
+        ))
+        .spawn();
+
+        let holder = || docker(&["container", "inspect", "--format", "{{.Id}}", &container]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut now = holder();
+        while replaced
+            && now.as_ref().is_none_or(|id| *id == left)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            now = holder();
+        }
+        if !replaced {
+            // Long enough for the refused start and one restart after its backoff.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            now = holder();
+        }
+        shutdown.cancel();
+        task.await.expect("joined");
+
+        let now = now.expect("a container holds the name");
+        assert_eq!(now != left, replaced, "{case}");
+        if !replaced {
+            assert_eq!(
+                holder().as_ref(),
+                Some(&left),
+                "{case}: stopped at shutdown"
+            );
+        }
+    }
+}

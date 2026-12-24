@@ -173,9 +173,19 @@ pub(crate) mod fake_runtime {
     /// `ETXTBSY`: a file still open for writing cannot be executed.
     const TEXT_FILE_BUSY: i32 = 26;
 
+    /// Answers for a leftover container: the file `left.<name>` beside the
+    /// script holds its label, and with no such file the name is free.
+    const LEFTOVERS: &str = r#"for name; do :; done
+left="$(dirname "$0")/left.$name"
+case "$1" in
+  container) cat "$left" 2>/dev/null; exit ;;
+  rm) rm "$left"; exit ;;
+esac
+"#;
+
     /// Write the shell script `body` to `dir/runtime`, make it executable,
     /// and return its path. The script must do nothing for the command
-    /// `probe`.
+    /// `probe`, and never sees `container` or `rm`.
     ///
     /// A child another test thread forks while the script is being written
     /// keeps it open for writing until that child execs, and executing it
@@ -185,7 +195,7 @@ pub(crate) mod fake_runtime {
         use std::os::unix::fs::PermissionsExt;
 
         let path = dir.join("runtime");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write the runtime");
+        std::fs::write(&path, format!("#!/bin/sh\n{LEFTOVERS}{body}")).expect("write the runtime");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("make it executable");
         for _ in 0..200 {

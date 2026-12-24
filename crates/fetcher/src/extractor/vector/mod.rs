@@ -44,7 +44,9 @@
 //!    and picks each one's format from its extension. An instance runs its own
 //!    `image`, else `extractors.vector.image`, and is refused when neither is
 //!    set. Either is pinned by digest. The container's stderr is forwarded to
-//!    the fetcher's log at the level Vector gave each line.
+//!    the fetcher's log at the level Vector gave each line. A container that
+//!    cannot be spawned fails the start, and one that exits is run again on
+//!    the container extractor's backoff.
 //!
 //! 2. **Sidecar mode** -- Vector runs alongside the fetcher (e.g., in same pod),
 //!    connecting to the fetcher's gRPC endpoint.
@@ -88,15 +90,19 @@ use scalo::transport::{
     DeliveryStatus, GrpcConfig, GrpcToken, GrpcTransport, SourceAck, TransportBase, TransportError,
     TransportReceiver, WorkBatch,
 };
+use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{Level, debug, error, info, warn};
 
-use crate::config::{VectorExtractorConfig, VectorInstance, VectorMode};
+use crate::config::{
+    VectorExtractorConfig, VectorInstance, VectorMode, default_restart_backoff_max,
+    default_stable_after,
+};
 use crate::emit::EmitReport;
 use crate::error::{Error, Result};
 use crate::extractor::ExtractorSink;
-use crate::extractor::runtime;
+use crate::extractor::runtime::{self, Restarts};
 use crate::metrics::{ExtractorFailure, Metrics};
 use crate::pipeline::PipelineState;
 
@@ -126,25 +132,123 @@ fn inline_config_file(dir: &Path, index: usize, config: &str) -> PathBuf {
     dir.join(format!("instance-{index}.{extension}"))
 }
 
-/// How long [`VectorManager::join`] waits for each task.
+/// How long [`VectorManager::stop`] and [`VectorManager::join`] wait for each
+/// task.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Pause before a container that is still up is asked to stop again: the
+/// runtime finds nothing to stop until it has created the container.
+const STOP_AGAIN: Duration = Duration::from_secs(1);
+
 /// Forward a managed instance's stderr to the fetcher's log until it closes,
-/// then log how the runtime client exited.
+/// then log how the runtime client exited, and return whether it succeeded.
 ///
 /// Vector rate-limits its own logs, so each line is forwarded as it comes.
-async fn forward_output(name: String, mut child: tokio::process::Child) {
+async fn forward_output(name: &str, mut child: Child) -> bool {
     if let Some(stderr) = child.stderr.take()
-        && let Err(e) = runtime::stderr_lines(stderr, |line| log_vector_line(&name, line)).await
+        && let Err(e) = runtime::stderr_lines(stderr, |line| log_vector_line(name, line)).await
     {
         warn!(name = %name, error = %e, "Reading the Vector container's output failed");
     }
     match child.wait().await {
-        Ok(status) if status.success() => info!(name = %name, "Vector container exited"),
+        Ok(status) if status.success() => {
+            info!(name = %name, "Vector container exited");
+            true
+        }
         Ok(status) => {
             warn!(name = %name, status = %status, "Vector container exited with a failure");
+            false
         }
-        Err(e) => warn!(name = %name, error = %e, "Waiting on the Vector container failed"),
+        Err(e) => {
+            warn!(name = %name, error = %e, "Waiting on the Vector container failed");
+            false
+        }
+    }
+}
+
+/// One managed instance's container, and what keeps it running.
+struct ManagedContainer {
+    /// The instance's name.
+    name: String,
+    /// The container's name.
+    container: String,
+    runtime: String,
+    /// The runtime's whole `run` command line.
+    args: Vec<String>,
+    metrics: Arc<Metrics>,
+    stopping: CancellationToken,
+}
+
+impl ManagedContainer {
+    /// Run the container, once its name is free.
+    async fn spawn(&self) -> Result<Child> {
+        runtime::remove_leftover(&self.runtime, &self.container).await?;
+        let child = Command::new(&self.runtime)
+            .args(&self.args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                Error::Source(format!(
+                    "failed to spawn the Vector container '{}': {e}",
+                    self.container
+                ))
+            })?;
+        info!(name = %self.name, "Vector container started");
+        Ok(child)
+    }
+
+    /// Keep the container running from its first `child` until told to stop:
+    /// one that exits is run again on the container extractor's schedule.
+    async fn supervise(self, child: Child) {
+        let mut restarts = Restarts::new(default_restart_backoff_max(), default_stable_after());
+        let mut run = Ok(child);
+        loop {
+            let started = std::time::Instant::now();
+            let succeeded = match run {
+                Ok(child) => self.until_exit(child).await,
+                Err(e) => {
+                    error!(name = %self.name, error = %e, "Failed to start the Vector container");
+                    false
+                }
+            };
+            if self.stopping.is_cancelled() {
+                return;
+            }
+            let status = if succeeded { "success" } else { "error" };
+            self.metrics.inc_extractor_run_for(&self.name, status);
+            let (attempt, backoff) = restarts.next(started.elapsed());
+            info!(
+                name = %self.name,
+                backoff_secs = backoff.as_secs(),
+                attempt,
+                "Restarting the Vector container after backoff"
+            );
+            tokio::select! {
+                biased;
+                () = self.stopping.cancelled() => return,
+                () = tokio::time::sleep(backoff) => {}
+            }
+            run = self.spawn().await;
+        }
+    }
+
+    /// Forward the container's output until it exits, stopping it when told
+    /// to, and return whether it succeeded.
+    async fn until_exit(&self, child: Child) -> bool {
+        let stop = async {
+            self.stopping.cancelled().await;
+            loop {
+                if let Err(e) = runtime::stop(&self.runtime, &self.container).await {
+                    warn!(container = %self.container, error = %e, "Could not run the container runtime to stop Vector");
+                }
+                tokio::time::sleep(STOP_AGAIN).await;
+            }
+        };
+        tokio::select! {
+            succeeded = forward_output(&self.name, child) => succeeded,
+            never = stop => never,
+        }
     }
 }
 
@@ -350,8 +454,12 @@ pub struct VectorManager {
     /// The private directory holding the managed instances' inline configs,
     /// removed at stop.
     config_dir: Mutex<Option<tempfile::TempDir>>,
-    /// The receive loops and container clients, for [`VectorManager::join`].
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// The receive loops, for [`VectorManager::join`].
+    receivers: Mutex<Vec<JoinHandle<()>>>,
+    /// The managed instances' supervisors, for [`VectorManager::stop`].
+    supervisors: Mutex<Vec<JoinHandle<()>>>,
+    /// Tells every supervisor to stop its container for good.
+    stopping: CancellationToken,
 }
 
 impl VectorManager {
@@ -366,11 +474,13 @@ impl VectorManager {
             config,
             sink: ExtractorSink::new(pipeline, Arc::clone(&metrics)),
             metrics,
+            stopping: shutdown.child_token(),
             shutdown,
             pressure: None,
             runtime: "docker".to_owned(),
             config_dir: Mutex::new(None),
-            tasks: Mutex::new(Vec::new()),
+            receivers: Mutex::new(Vec::new()),
+            supervisors: Mutex::new(Vec::new()),
         }
     }
 
@@ -396,8 +506,10 @@ impl VectorManager {
     /// # Errors
     ///
     /// Returns [`Error::Config`] when more than one instance shares the
-    /// shared listener or a container instance has no image, and [`Error::Source`] when an inline config cannot be
-    /// written or a listener cannot bind.
+    /// shared listener or a container instance has no image, and
+    /// [`Error::Source`] when an inline config cannot be written, a listener
+    /// cannot bind, a container cannot be spawned, or its name is held by a
+    /// container that is not the fetcher's. No container is left running.
     pub async fn start(&self) -> Result<Vec<SocketAddr>> {
         if !self.config.enabled {
             return Ok(Vec::new());
@@ -437,7 +549,13 @@ impl VectorManager {
                         .as_deref()
                         .map(|config| inline_config_file(dir.path(), index, config))
                 });
-                self.start_vector_container(instance, image, inline.as_deref());
+                if let Err(e) = self
+                    .start_vector_container(instance, image, inline.as_deref())
+                    .await
+                {
+                    self.stop().await?;
+                    return Err(e);
+                }
             }
         }
         *self.config_dir.lock() = config_dir;
@@ -466,7 +584,7 @@ impl VectorManager {
                 .state()
                 .intake()
                 .spawn(receiver.run(transport, self.shutdown.clone()));
-            self.tasks.lock().push(task);
+            self.receivers.lock().push(task);
         }
         Ok(addresses)
     }
@@ -560,12 +678,12 @@ impl VectorManager {
 
     /// Start a managed Vector container instance, reading its inline config
     /// from `inline` and its `vector_config_path`, each mounted read-only.
-    fn start_vector_container(
+    async fn start_vector_container(
         &self,
         instance: &VectorInstance,
         image: &str,
         inline: Option<&Path>,
-    ) {
+    ) -> Result<()> {
         info!(
             name = %instance.name,
             image = %image,
@@ -607,26 +725,19 @@ impl VectorManager {
             args.push(file);
         }
 
-        let spawn_result = tokio::process::Command::new(&self.runtime)
-            .args(&args)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn();
-
-        match spawn_result {
-            Ok(child) => {
-                info!(name = %instance.name, "Vector container started");
-                let task = tokio::spawn(forward_output(instance.name.clone(), child));
-                self.tasks.lock().push(task);
-            }
-            Err(e) => {
-                error!(
-                    name = %instance.name,
-                    error = %e,
-                    "Failed to start Vector container"
-                );
-            }
-        }
+        let managed = ManagedContainer {
+            name: instance.name.clone(),
+            container: container_name,
+            runtime: self.runtime.clone(),
+            args,
+            metrics: Arc::clone(&self.metrics),
+            stopping: self.stopping.clone(),
+        };
+        let child = managed.spawn().await?;
+        self.supervisors
+            .lock()
+            .push(tokio::spawn(managed.supervise(child)));
+        Ok(())
     }
 
     /// Stop all managed Vector instances, then remove their inline configs.
@@ -642,14 +753,8 @@ impl VectorManager {
 
         info!("Stopping Vector extractor manager");
 
-        for instance in &self.config.instances {
-            if instance.mode == VectorMode::Container {
-                let container_name = format!("dfe-fetcher-vector-{}", instance.name);
-                if let Err(e) = runtime::stop(&self.runtime, &container_name).await {
-                    warn!(container = %container_name, error = %e, "Could not run the container runtime to stop Vector");
-                }
-            }
-        }
+        self.stopping.cancel();
+        Self::ended(&self.supervisors).await;
 
         let config_dir = self.config_dir.lock().take();
         if let Some(dir) = config_dir {
@@ -662,10 +767,14 @@ impl VectorManager {
         Ok(())
     }
 
-    /// Wait, after its token is cancelled and [`VectorManager::stop`] ran,
-    /// for the listeners to close and the container clients to exit.
+    /// Wait, after its token is cancelled, for the listeners to close.
     pub async fn join(&self) {
-        let tasks = std::mem::take(&mut *self.tasks.lock());
+        Self::ended(&self.receivers).await;
+    }
+
+    /// Wait up to [`JOIN_TIMEOUT`] for each of `tasks` to end.
+    async fn ended(tasks: &Mutex<Vec<JoinHandle<()>>>) {
+        let tasks = std::mem::take(&mut *tasks.lock());
         for task in tasks {
             if tokio::time::timeout(JOIN_TIMEOUT, task).await.is_err() {
                 warn!("A Vector task did not end in time");
@@ -1037,6 +1146,154 @@ mv '{args}.part' '{args}'
         );
         manager.stop().await.expect("stop");
         shutdown.cancel();
+    }
+
+    /// A managed instance `name` on its own free listener.
+    fn managed(name: &str) -> crate::config::VectorInstance {
+        crate::config::VectorInstance {
+            mode: VectorMode::Container,
+            ..instance(name, name, Some("127.0.0.1:0"))
+        }
+    }
+
+    /// A manager of `instances` over a runtime that logs each `run` and `stop`
+    /// with its container. The first `run` of `flaky` exits 1, and any other
+    /// holds on until its `stop`.
+    fn supervised(
+        dir: &Path,
+        instances: Vec<crate::config::VectorInstance>,
+    ) -> (VectorManager, CancellationToken) {
+        let runtime = crate::extractor::fake_runtime::write(
+            dir,
+            r#"cd "$(dirname "$0")"
+case "$1" in
+  run)
+    echo "run $4" >> log
+    if [ "$4" = dfe-fetcher-vector-flaky ] && [ ! -f failed ]; then touch failed; exit 1; fi
+    echo $$ > "pid.$4"
+    exec sleep 60 ;;
+  stop) if [ -f "pid.$4" ]; then echo "stop $4" >> log; kill "$(cat "pid.$4")"; rm "pid.$4"; fi ;;
+esac
+"#,
+        );
+        let output = memory_output();
+        let (state, metrics) = pipeline_over(&output);
+        let mut config = receiver_config(true);
+        config.instances = instances;
+        let shutdown = CancellationToken::new();
+        let manager =
+            VectorManager::new(config, state, metrics, shutdown.clone()).with_runtime(runtime);
+        (manager, shutdown)
+    }
+
+    /// What the runtime was asked for, once it was asked `calls` times.
+    async fn calls(dir: &Path, calls: usize) -> Vec<String> {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+                if log.lines().count() >= calls {
+                    return log.lines().map(str::to_owned).collect();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the runtime was not called enough times")
+    }
+
+    /// A container that exits is started again after the backoff's first wait,
+    /// and stopping the manager stops it and starts it no more.
+    #[tokio::test]
+    async fn an_exited_container_is_started_again_until_the_manager_stops() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (manager, shutdown) = supervised(dir.path(), vec![managed("flaky")]);
+
+        manager.start().await.expect("start");
+        calls(dir.path(), 1).await;
+        let exited = std::time::Instant::now();
+        calls(dir.path(), 2).await;
+        assert!(
+            exited.elapsed() >= Duration::from_secs(1),
+            "restarted after {:?}, before the backoff's first wait",
+            exited.elapsed()
+        );
+
+        shutdown.cancel();
+        manager.stop().await.expect("stop");
+        manager.join().await;
+        assert_eq!(
+            calls(dir.path(), 3).await,
+            [
+                "run dfe-fetcher-vector-flaky",
+                "run dfe-fetcher-vector-flaky",
+                "stop dfe-fetcher-vector-flaky"
+            ]
+        );
+    }
+
+    /// A runtime that cannot be run fails the start, as a listener that
+    /// cannot bind does.
+    #[tokio::test]
+    async fn a_container_that_cannot_be_spawned_fails_the_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (manager, _shutdown) = supervised(dir.path(), vec![managed("syslog")]);
+        let manager = manager.with_runtime(dir.path().join("absent").display().to_string());
+
+        let err = manager.start().await.expect_err("the start fails");
+
+        assert!(matches!(err, Error::Source(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("dfe-fetcher-vector-syslog"),
+            "{err}"
+        );
+    }
+
+    /// A container left under an instance's name is removed only when it has
+    /// the fetcher's label. Any other one fails the start, which names it,
+    /// leaves it alone and stops the instance already started.
+    #[tokio::test]
+    async fn a_leftover_container_is_removed_only_with_our_label() {
+        for (label, ours) in [
+            ("dfe-fetcher", true),
+            ("", false),
+            ("<no value>", false),
+            ("compose", false),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let leftover = dir.path().join("left.dfe-fetcher-vector-syslog");
+            std::fs::write(&leftover, format!("{label}\n")).expect("write the label");
+            let (manager, shutdown) =
+                supervised(dir.path(), vec![managed("first"), managed("syslog")]);
+
+            let started = manager.start().await;
+
+            assert_eq!(leftover.exists(), !ours, "label {label:?}");
+            let mut seen = calls(dir.path(), 2).await;
+            seen.sort();
+            if ours {
+                started.expect("start");
+                assert_eq!(
+                    seen,
+                    [
+                        "run dfe-fetcher-vector-first",
+                        "run dfe-fetcher-vector-syslog"
+                    ]
+                );
+            } else {
+                let err = started.expect_err("someone else's container").to_string();
+                assert!(err.contains("dfe-fetcher-vector-syslog"), "{err}");
+                assert_eq!(
+                    seen,
+                    [
+                        "run dfe-fetcher-vector-first",
+                        "stop dfe-fetcher-vector-first"
+                    ]
+                );
+            }
+            shutdown.cancel();
+            manager.stop().await.expect("stop");
+            manager.join().await;
+        }
     }
 
     /// A Vector line is logged at the level Vector gave it, and a line with
