@@ -182,7 +182,7 @@ stateDiagram-v2
 
 The backoff doubles up to 64 s, or up to `max_restart_backoff_secs` when that is lower. It resets once a run stays up for `stable_after_secs`. A container that exits more than `max_restart_attempts` times with no stable run between stops for good (0, the default, restarts it forever). A managed Vector container that exits restarts on the same backoff with those settings at their defaults. No health check runs during a run: an extractor is judged by its container's exit.
 
-Each container is named `dfe-fetcher-<name>`, or `dfe-fetcher-vector-<name>` for Vector, and labelled `managed-by=dfe-fetcher`. A container a dead fetcher left under that name is removed before the start. One without the label is never removed: a container extractor logs the clash and tries again on its schedule, and a Vector instance fails the start.
+Each container is named `dfe-fetcher-<name>`, or `dfe-fetcher-vector-<name>` for Vector, and labelled `managed-by=dfe-fetcher`. A container a dead fetcher left under that name is removed before the start. Two fetchers on one container host therefore need different extractor names, or each removes the other's running container. One without the label is never removed: a container extractor logs the clash and tries again on its schedule, and a Vector instance fails the start.
 
 The stdout reader and the ingest server hand each line or body to the sink as it came. The Vector receiver converts a push's events to JSON first. The sink stamps them as the [Emitter](delivery.md) page sets out.
 
