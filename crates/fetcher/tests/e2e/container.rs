@@ -16,7 +16,9 @@ use std::sync::Arc;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use tokio_util::sync::CancellationToken;
 
-use dfe_fetcher::config::{Config, ContainerExtractorConfig, SharedConfig};
+use dfe_fetcher::config::{
+    Communication, Config, ContainerExtractorConfig, ContainerMode, PullPolicy, SharedConfig,
+};
 use dfe_fetcher::extractor::container::ContainerExtractor;
 use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::pipeline::PipelineState;
@@ -40,14 +42,14 @@ fn test_container_config(
     image: &str,
     command: Option<Vec<String>>,
     timeout_secs: Option<u64>,
-    pull_policy: &str,
+    pull_policy: PullPolicy,
 ) -> ContainerExtractorConfig {
     ContainerExtractorConfig {
         name: name.to_string(),
         image: image.to_string(),
         runtime: None,
-        mode: "scheduled".to_string(),
-        communication: "stdout".to_string(),
+        mode: ContainerMode::Scheduled,
+        communication: Communication::Stdout,
         topic: "test.container".to_string(),
         interval_secs: None,
         env: HashMap::new(),
@@ -57,7 +59,7 @@ fn test_container_config(
         cpu_limit: None,
         command,
         timeout_secs,
-        pull_policy: pull_policy.to_string(),
+        pull_policy,
         max_restart_attempts: 0,
         max_restart_backoff_secs: 60,
         stable_after_secs: 300,
@@ -95,7 +97,7 @@ async fn test_scheduled_container_outputs_json_lines() {
             r#"echo '{"key":"value1"}'; echo '{"key":"value2"}'"#.to_string(),
         ]),
         Some(10),
-        "if-not-present",
+        PullPolicy::IfNotPresent,
     );
 
     let pipeline = test_pipeline_state();
@@ -136,7 +138,7 @@ async fn test_container_timeout_kills_process() {
             "sleep 30".to_string(),
         ]),
         Some(2), // 2 second timeout -- should kill well before 30s
-        "if-not-present",
+        PullPolicy::IfNotPresent,
     );
 
     let pipeline = test_pipeline_state();
@@ -183,7 +185,7 @@ async fn test_container_nonexistent_image_fails() {
         "nonexistent-image-12345:latest",
         None,
         Some(10),
-        "always", // force pull attempt -- will fail
+        PullPolicy::Always, // force pull attempt -- will fail
     );
     // A scheduled extractor's first run comes one interval after it starts.
     config.interval_secs = Some(1);

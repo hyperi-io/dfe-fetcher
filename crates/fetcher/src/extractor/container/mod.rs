@@ -21,15 +21,13 @@ use tokio::process::{Child, ChildStdout, Command};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::config::ContainerExtractorConfig;
+use crate::config::{Communication, ContainerExtractorConfig, ContainerMode, PullPolicy};
 use crate::error::{Error, Result};
 use crate::extractor::ExtractorSink;
+use crate::extractor::lines::{BoundedLines, Line};
+use crate::extractor::runtime;
 use crate::metrics::{ExtractorFailure, Metrics};
 use crate::pipeline::PipelineState;
-
-mod lines;
-
-use lines::{BoundedLines, Line};
 
 /// How long a stopped or killed container's stdout is read before it is given
 /// up on: the grace `docker stop --time 10` gives the container.
@@ -44,8 +42,6 @@ const RESTART_BACKOFF_BASE: Duration = Duration::from_secs(2);
 const RESTART_BACKOFF_CEILING_SECS: u64 = 64;
 /// Least time between two warnings that a line is still held.
 const HOLD_WARN_EVERY_MS: u64 = 60_000;
-/// Longest stderr line logged; a longer one is discarded to its newline.
-const STDERR_LINE_MAX: usize = 16 * 1024;
 
 /// What ended one read of the container's stdout.
 enum Next {
@@ -288,11 +284,7 @@ impl ContainerExtractor {
     /// Stop the container, giving it 10 s to exit.
     async fn stop_container(&self) {
         let container_name = self.container_name();
-        if let Err(e) = Command::new(self.runtime_cmd())
-            .args(["stop", "--time", "10", &container_name])
-            .output()
-            .await
-        {
+        if let Err(e) = runtime::stop(self.runtime_cmd(), &container_name).await {
             warn!(name = %self.config.name, error = %e, "Could not run the container runtime to stop the container");
         }
     }
@@ -309,7 +301,7 @@ impl ContainerExtractor {
     /// Stdout is piped only when the extractor reads it: a pipe nobody drains
     /// fills, and the container then blocks on its own writes.
     fn stdout_pipe(&self) -> std::process::Stdio {
-        if self.config.communication == "stdout" {
+        if self.config.communication == Communication::Stdout {
             std::process::Stdio::piped()
         } else {
             std::process::Stdio::null()
@@ -344,12 +336,7 @@ impl ContainerExtractor {
     }
 
     fn build_run_args(&self) -> Vec<String> {
-        let mut args = vec![
-            "run".to_string(),
-            "--rm".to_string(),
-            "--name".to_string(),
-            self.container_name(),
-        ];
+        let mut args = runtime::run_args(&self.container_name());
 
         for key in self.config.env.keys() {
             args.push("--env".to_string());
@@ -373,8 +360,6 @@ impl ContainerExtractor {
         }
 
         args.push("--label".to_string());
-        args.push("managed-by=dfe-fetcher".to_string());
-        args.push("--label".to_string());
         args.push(format!("dfe-fetcher.source={}", self.config.name));
 
         args.push(self.config.image.clone());
@@ -390,9 +375,9 @@ impl ContainerExtractor {
 
     /// Pull the container image per the configured pull policy.
     async fn pull_image(&self) -> Result<()> {
-        match self.config.pull_policy.as_str() {
-            "never" => return Ok(()),
-            "if-not-present" => {
+        match self.config.pull_policy {
+            PullPolicy::Never => return Ok(()),
+            PullPolicy::IfNotPresent => {
                 let status = Command::new(self.runtime_cmd())
                     .args(["image", "inspect", &self.config.image])
                     .stdout(std::process::Stdio::null())
@@ -406,7 +391,7 @@ impl ContainerExtractor {
                     return Ok(());
                 }
             }
-            _ => {} // "always" or unknown -> pull
+            PullPolicy::Always => {}
         }
 
         info!(image = %self.config.image, "Pulling container image");
@@ -432,25 +417,19 @@ impl ContainerExtractor {
     fn spawn_stderr_logger(child: &mut tokio::process::Child, name: String) {
         if let Some(stderr) = child.stderr.take() {
             tokio::spawn(async move {
-                use std::sync::atomic::AtomicU64;
                 static STDERR_SAMPLES: AtomicU64 = AtomicU64::new(0);
 
-                let mut lines = BoundedLines::new(stderr, STDERR_LINE_MAX);
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let text = match &line {
-                        Line::Whole(bytes) if bytes.trim_ascii().is_empty() => continue,
-                        Line::Whole(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-                        Line::TooLong => format!("<line over {STDERR_LINE_MAX} bytes discarded>"),
-                    };
+                let _ = runtime::stderr_lines(stderr, |text| {
                     if scalo::logger::log_sampled(&STDERR_SAMPLES, 100) {
                         warn!(
                             container = %name,
                             stderr = %text,
-                            total = STDERR_SAMPLES.load(std::sync::atomic::Ordering::Relaxed),
+                            total = STDERR_SAMPLES.load(Ordering::Relaxed),
                             "Container stderr (sampled 1/100)"
                         );
                     }
-                }
+                })
+                .await;
             });
         }
     }
@@ -483,7 +462,7 @@ impl ContainerExtractor {
             .map(|t| tokio::time::Instant::now() + Duration::from_secs(t));
 
         let mut timed_out = false;
-        if self.config.communication == "stdout"
+        if self.config.communication == Communication::Stdout
             && let Some(stdout) = child.stdout.take()
         {
             let pumped = self.pump_stdout(stdout, &mut child, deadline).await;
@@ -550,7 +529,7 @@ impl ContainerExtractor {
 
         Self::spawn_stderr_logger(&mut child, self.config.name.clone());
 
-        if self.config.communication == "stdout" {
+        if self.config.communication == Communication::Stdout {
             if let Some(stdout) = child.stdout.take() {
                 self.pump_stdout(stdout, &mut child, None).await;
             }
@@ -577,13 +556,13 @@ impl ContainerExtractor {
     /// Run the extractor on the pipeline's intake tracker, so shutdown keeps
     /// the outputs open while it delivers what its container still writes.
     pub fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let is_scheduled = self.config.mode == "scheduled";
+        let is_scheduled = self.config.mode == ContainerMode::Scheduled;
         let interval_secs = self.config.interval_secs.unwrap_or(300);
         let name = self.config.name.clone();
         let intake = self.sink.state().intake().clone();
         // A pipe holds no acknowledgement. A container posting to the ingest
         // listener gets that intake's guarantee instead.
-        if self.config.communication == "stdout" {
+        if self.config.communication == Communication::Stdout {
             self.sink.state().publish_guarantee("container", None);
         }
 
@@ -846,7 +825,7 @@ mod tests {
             name: "envy".to_string(),
             image: "unused".to_string(),
             runtime: Some(runtime),
-            pull_policy: "never".to_string(),
+            pull_policy: PullPolicy::Never,
             timeout_secs: Some(10),
             env: HashMap::from([(
                 "API_TOKEN".to_string(),
@@ -901,7 +880,7 @@ mod tests {
             name: "unresolved".to_string(),
             image: "unused".to_string(),
             runtime: Some(runtime),
-            pull_policy: "never".to_string(),
+            pull_policy: PullPolicy::Never,
             env: HashMap::from([(
                 "API_TOKEN".to_string(),
                 "env:DFE_FETCHER_TEST_CONTAINER_TOKEN_NEVER_SET".to_string(),
@@ -943,8 +922,8 @@ mod tests {
             name: "long".to_string(),
             image: "unused".to_string(),
             runtime: Some(runtime),
-            pull_policy: "never".to_string(),
-            communication: "http".to_string(),
+            pull_policy: PullPolicy::Never,
+            communication: Communication::Http,
             ..default_container_config()
         };
         let ext = Arc::new(ContainerExtractor::new(
@@ -1214,8 +1193,8 @@ mod tests {
             name: "chatty".to_string(),
             image: "unused".to_string(),
             runtime: Some(runtime),
-            pull_policy: "never".to_string(),
-            communication: "http".to_string(),
+            pull_policy: PullPolicy::Never,
+            communication: Communication::Http,
             timeout_secs: Some(3),
             ..default_container_config()
         };
@@ -1259,7 +1238,7 @@ mod tests {
             name: "stuck".to_string(),
             image: "unused".to_string(),
             runtime: Some(fake_runtime(dir.path(), &killed)),
-            pull_policy: "never".to_string(),
+            pull_policy: PullPolicy::Never,
             timeout_secs: Some(1),
             ..default_container_config()
         };
@@ -1290,8 +1269,8 @@ mod tests {
             name: String::new(),
             image: String::new(),
             runtime: None,
-            mode: "scheduled".to_string(),
-            communication: "stdout".to_string(),
+            mode: ContainerMode::Scheduled,
+            communication: Communication::Stdout,
             topic: "test".to_string(),
             interval_secs: None,
             env: HashMap::new(),
@@ -1301,7 +1280,7 @@ mod tests {
             cpu_limit: None,
             command: None,
             timeout_secs: None,
-            pull_policy: "if-not-present".to_string(),
+            pull_policy: PullPolicy::IfNotPresent,
             max_restart_attempts: 0,
             max_restart_backoff_secs: 60,
             stable_after_secs: 300,
