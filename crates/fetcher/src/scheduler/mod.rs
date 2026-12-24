@@ -165,8 +165,8 @@ impl RunningSources {
         {
             warn!("a fetch task did not end in time for shutdown");
         }
-        let drivers = self.drivers();
-        let stops = futures::stream::iter(drivers.iter().map(|d| d.stop()))
+        let drivers = self.drivers().into_iter();
+        let stops = futures::stream::iter(drivers.map(|d| async move { d.stop().await }))
             .buffer_unordered(STOPS_AT_ONCE)
             .collect::<Vec<_>>();
         if tokio::time::timeout_at(deadline, stops).await.is_err() {
