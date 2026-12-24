@@ -79,6 +79,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use scalo::governor::UnifiedPressure;
@@ -88,6 +89,7 @@ use scalo::transport::{
     TransportReceiver, WorkBatch,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{Level, debug, error, info, warn};
 
@@ -123,6 +125,9 @@ fn inline_config_file(dir: &Path, index: usize, config: &str) -> PathBuf {
     };
     dir.join(format!("instance-{index}.{extension}"))
 }
+
+/// How long [`VectorManager::join`] waits for each task.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Forward a managed instance's stderr to the fetcher's log until it closes,
 /// then log how the runtime client exited.
@@ -355,6 +360,8 @@ pub struct VectorManager {
     /// The private directory holding the managed instances' inline configs,
     /// removed at stop.
     config_dir: Mutex<Option<tempfile::TempDir>>,
+    /// The receive loops and container clients, for [`VectorManager::join`].
+    tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl VectorManager {
@@ -373,6 +380,7 @@ impl VectorManager {
             pressure: None,
             runtime: "docker".to_owned(),
             config_dir: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
         }
     }
 
@@ -463,10 +471,12 @@ impl VectorManager {
             };
             // On the intake tracker, so shutdown keeps the outputs open while
             // the receiver delivers what it has queued.
-            self.sink
+            let task = self
+                .sink
                 .state()
                 .intake()
                 .spawn(receiver.run(transport, self.shutdown.clone()));
+            self.tasks.lock().push(task);
         }
         Ok(addresses)
     }
@@ -623,7 +633,8 @@ impl VectorManager {
         match spawn_result {
             Ok(child) => {
                 info!(name = %instance.name, "Vector container started");
-                tokio::spawn(forward_output(instance.name.clone(), child));
+                let task = tokio::spawn(forward_output(instance.name.clone(), child));
+                self.tasks.lock().push(task);
             }
             Err(e) => {
                 error!(
@@ -670,6 +681,17 @@ impl VectorManager {
         }
 
         Ok(())
+    }
+
+    /// Wait, after its token is cancelled and [`VectorManager::stop`] ran,
+    /// for the listeners to close and the container clients to exit.
+    pub async fn join(&self) {
+        let tasks = std::mem::take(&mut *self.tasks.lock());
+        for task in tasks {
+            if tokio::time::timeout(JOIN_TIMEOUT, task).await.is_err() {
+                warn!("A Vector task did not end in time");
+            }
+        }
     }
 
     /// Check if Vector manager is enabled.
