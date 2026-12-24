@@ -60,14 +60,22 @@ fn document(name: &str, version: &str) -> Value {
     })
 }
 
-fn stamped(name: &str, version: &str) -> Value {
-    let mut doc = document(name, version);
-    doc["_dfe_fetcher_crate"] = Value::String(name.to_owned());
-    doc
+/// The rows one crate lands: its document without the versions list, then each
+/// of its versions.
+fn stamped(mut document: Value, name: &str) -> Vec<(&'static str, Value)> {
+    let versions = document["versions"].take();
+    let mut rows = vec![("crates_io.metadata", document)];
+    for version in versions.as_array().expect("versions") {
+        rows.push(("crates_io.versions", version.clone()));
+    }
+    for (_, row) in &mut rows {
+        row["_dfe_fetcher_crate"] = Value::String(name.to_owned());
+    }
+    rows
 }
 
 #[tokio::test]
-async fn each_crate_is_one_request_with_a_contact_user_agent_and_one_stamped_document() {
+async fn each_crate_lands_its_document_and_a_row_a_version_with_a_contact_user_agent() {
     let provider = crate::saas_provider::start().await;
     provider.document("serde", document("serde", "1.0.219"));
     provider.document("dfe-fetcher", document("dfe-fetcher", "1.4.21"));
@@ -83,8 +91,13 @@ async fn each_crate_is_one_request_with_a_contact_user_agent_and_one_stamped_doc
     let paths: Vec<&str> = seen.iter().map(|s| s.path.as_str()).collect();
     assert_eq!(
         paths,
-        ["/api/v1/crates/serde", "/api/v1/crates/dfe-fetcher"],
-        "one request per crate, in the configured order"
+        [
+            "/api/v1/crates/serde",
+            "/api/v1/crates/dfe-fetcher",
+            "/api/v1/crates/serde/versions",
+            "/api/v1/crates/dfe-fetcher/versions",
+        ],
+        "each unit asks for the crates in the configured order"
     );
     for request in &seen {
         assert_eq!(request.header("accept"), Some("application/json"));
@@ -96,20 +109,55 @@ async fn each_crate_is_one_request_with_a_contact_user_agent_and_one_stamped_doc
         assert!(request.header("authorization").is_none(), "no credential");
     }
 
-    assert_eq!(rows.len(), 2);
-    for (row, expected) in rows.iter().zip([
-        stamped("serde", "1.0.219"),
-        stamped("dfe-fetcher", "1.4.21"),
-    ]) {
-        assert_eq!(row.topic, "crates_io_land");
-        let e = enriched(row);
-        assert_eq!(
-            e.row, expected,
-            "the document with `_dfe_fetcher_crate` stamped on it"
-        );
-        assert_eq!(e.source, "crates_io");
-        assert_eq!(e.source_fetcher, "crates_io.metadata");
-    }
+    let landed: Vec<(String, Value)> = rows
+        .iter()
+        .map(|row| {
+            assert_eq!(row.topic, "crates_io_land");
+            let e = enriched(row);
+            assert_eq!(e.source, "crates_io");
+            (e.source_fetcher, e.row)
+        })
+        .collect();
+    let serde = stamped(document("serde", "1.0.219"), "serde");
+    let fetcher = stamped(document("dfe-fetcher", "1.4.21"), "dfe-fetcher");
+    let expected: Vec<(String, Value)> = [&serde[0], &fetcher[0], &serde[1], &fetcher[1]]
+        .into_iter()
+        .map(|(unit, row)| ((*unit).to_owned(), row.clone()))
+        .collect();
+    assert_eq!(landed, expected);
+}
+
+/// A crate whose versions list alone is past the record size limit: every
+/// version lands, over as many pages as the registry serves.
+#[tokio::test]
+async fn a_crate_with_more_versions_than_one_record_holds_lands_every_one() {
+    let provider = crate::saas_provider::start().await;
+    let mut doc = document("big", "0.0.0");
+    doc["versions"] = (0..130)
+        .map(
+            |n| json!({ "num": format!("0.0.{n}"), "crate": "big", "features": "x".repeat(8_000) }),
+        )
+        .collect();
+    provider.document("big", doc);
+    let config = config(crates_config(&provider, &["big"]));
+    let limit = config.oversize.max_record_bytes;
+
+    let (outcome, rows) = run(config, None).await;
+    outcome.expect("fetch");
+
+    assert_eq!(rows.len(), 131, "the crate's document and 130 versions");
+    assert!(rows.iter().all(|row| row.record.to_string().len() <= limit));
+    let numbers: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| row.record["num"].as_str())
+        .collect();
+    assert_eq!(numbers.len(), 130);
+    assert_eq!(
+        (numbers[0], numbers[129]),
+        ("0.0.0", "0.0.129"),
+        "both pages, in the registry's order"
+    );
+    assert_eq!(provider.requests_to("/api/v1/crates/big/versions").len(), 2);
 }
 
 /// A crate the registry does not know (404): skipped, the others still
@@ -120,9 +168,12 @@ async fn a_missing_crate_is_skipped_and_the_others_land() {
     provider.document("serde", document("serde", "1.0.219"));
     let (outcome, rows) = run(config(crates_config(&provider, &["gone", "serde"])), None).await;
     outcome.expect("a 404 is not a failure");
-    assert_eq!(provider.requests().len(), 2);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].record["_dfe_fetcher_crate"], "serde");
+    assert_eq!(provider.requests().len(), 4);
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|row| row.record["_dfe_fetcher_crate"] == "serde")
+    );
 }
 
 #[tokio::test]
@@ -135,8 +186,9 @@ async fn the_filter_sees_the_stamped_crate_name() {
 
     let (outcome, rows) = run(config(cfg), None).await;
     outcome.expect("fetch");
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].record["crate"]["name"], "tokio");
+    assert_eq!(rows[1].record["num"], "1.53.1");
 }
 
 #[tokio::test]

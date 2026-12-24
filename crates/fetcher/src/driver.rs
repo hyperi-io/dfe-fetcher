@@ -788,6 +788,12 @@ impl Driver {
         loop {
             self.admit(unit, &mut run, settings.gate.as_deref(), settings.max_hold)
                 .await?;
+            // A held flush gave the tick's permit up, and asking the provider for more needs one.
+            tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => return Err(Error::Shutdown),
+                () = crate::permit::take_back() => {}
+            }
             let next = match run.batch.window_deadline() {
                 Some(deadline) => tokio::select! {
                     biased;

@@ -61,10 +61,10 @@ entry.
 | | `cursor` (a token from the body or a header, injected into `query:`, `body:`, `body_replace:` or the path, and a list cursor is comma-joined) | aws, bitwarden, datadog, duo, gcp, google_workspace, onepassword, slack |
 | | `page_number` (bounded by `total_pages_at`) | cloudflare |
 | | `offset` (advanced by rows received, bounded by `total_at` or a short page) | crowdstrike |
-| | `request_path` (the next URL from the body or a header, relative resolved against the page) | azure, m365, salesforce, s4hana |
+| | `request_path` (the next URL from the body or a header, relative resolved against the page) | azure, crates_io, m365, salesforce, s4hana |
 | Decoder (`rows.decoder`) | `json_array` (streamed) | github, okta, m365 |
 | | `ndjson` (streamed) | runzero, object_store |
-| | `json_at` (a wrapped page, rows at a JSON pointer) | aws, azure, bitwarden, cloudflare, crowdstrike, datadog, duo, gcp, gcp_pubsub, google_workspace, m365 `alerts`, onepassword, s4hana, salesforce, slack |
+| | `json_at` (a wrapped page, rows at a JSON pointer) | aws, azure, bitwarden, cloudflare, crates_io `versions`, crowdstrike, datadog, duo, gcp, gcp_pubsub, google_workspace, m365 `alerts`, onepassword, s4hana, salesforce, slack |
 | | `document` (the whole body is one row) | pypi, crates_io, go_modules, aws `cloudwatch_metrics` |
 | | `json` (an array is its elements, anything else one row) | object_store |
 | | `lines` (plain text, one row per line) | go_modules, object_store |

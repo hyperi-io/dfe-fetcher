@@ -82,7 +82,8 @@ fn an_unknown_decoder_fails_the_load_at_its_line_and_column() {
     let err = Config::load_from_file(&write(&dir, &body))
         .expect_err("refused")
         .to_string();
-    assert!(err.contains("parquet"), "{err}");
+    assert!(err.contains("ndjson"), "lists the decoders: {err}");
+    assert!(!err.contains("parquet"), "leaves the value out: {err}");
     assert!(err.contains("line"), "carries the line: {err}");
     assert!(err.contains("column"), "points at the value: {err}");
 }
@@ -94,7 +95,8 @@ fn an_unknown_pager_and_shape_fail_the_load() {
     let err = Config::load_from_file(&write(&dir, &body))
         .expect_err("refused")
         .to_string();
-    assert!(err.contains("snapshot") && err.contains("line"), "{err}");
+    assert!(err.contains("dump") && err.contains("line"), "{err}");
+    assert!(!err.contains("snapshot"), "{err}");
     let body = INLINE.replace(
         "defaults: { rows: { decoder: ndjson } }",
         "defaults: { rows: { decoder: ndjson }, paginate: { strategy: teleport } }",
@@ -102,7 +104,8 @@ fn an_unknown_pager_and_shape_fail_the_load() {
     let err = Config::load_from_file(&write(&dir, &body))
         .expect_err("refused")
         .to_string();
-    assert!(err.contains("teleport") && err.contains("line"), "{err}");
+    assert!(err.contains("link_header") && err.contains("line"), "{err}");
+    assert!(!err.contains("teleport"), "{err}");
 }
 
 #[test]
