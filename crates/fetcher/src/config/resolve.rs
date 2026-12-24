@@ -162,7 +162,6 @@ async fn resolve_opt(field: &mut Option<String>) -> Result<(), CredentialError> 
     Ok(())
 }
 
-/// Resolve an optional secret-bearing spec field in place; `None` stays `None`.
 /// Resolve the ingest listener's specs, when it is enabled.
 ///
 /// # Errors
@@ -175,6 +174,7 @@ pub async fn resolve_ingest_specs(ingest: &mut IngestConfig) -> Result<(), Crede
     Ok(())
 }
 
+/// Resolve an optional secret-bearing spec field in place; `None` stays `None`.
 async fn resolve_opt_sensitive(field: &mut Option<SensitiveString>) -> Result<(), CredentialError> {
     if let Some(spec) = field.as_ref().map(SensitiveString::expose) {
         let resolved = resolve(spec).await?;

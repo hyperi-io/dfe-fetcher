@@ -318,8 +318,11 @@ async fn ingest_ended(ingest: &mut Option<Running<Option<IngestServer>>>) -> any
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
     use std::path::Path;
+
+    use scalo::config::sensitive::SensitiveString;
 
     use super::*;
     use crate::extractor::fake_runtime;
@@ -483,6 +486,67 @@ exit 0
 
         shutdown.cancel();
         intakes.close().await.unwrap();
+    }
+
+    /// The status line answering a POST to `address` bearing `token`.
+    fn post_status(address: &str, token: &str) -> String {
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST /ingest/probe HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {token}\r\n\
+             content-length: 2\r\nconnection: close\r\n\r\n{{}}"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        BufReader::new(stream).read_line(&mut answer).unwrap();
+        answer
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_changed_auth_token_restarts_the_listener_and_the_old_one_is_refused() {
+        let address = free_address();
+        let mut config = Config::default();
+        config.ingest.enabled = true;
+        config.ingest.bind_address.clone_from(&address);
+        config.ingest.auth_token = Some(SensitiveString::from("first"));
+        let (mut intakes, shutdown) = intakes(&config);
+        intakes.apply(&config).await.unwrap();
+        assert!(!post_status(&address, "first").contains("401"));
+
+        config.ingest.auth_token = Some(SensitiveString::from("second"));
+        intakes.apply(&config).await.unwrap();
+        assert!(post_status(&address, "first").contains("401"));
+        assert!(!post_status(&address, "second").contains("401"));
+
+        shutdown.cancel();
+        intakes.close().await.unwrap();
+    }
+
+    /// A reload that lands after the startup apply and before the watch starts
+    /// is still applied.
+    #[tokio::test]
+    async fn a_reload_before_the_watch_starts_is_applied() {
+        let address = free_address();
+        let mut config = Config::default();
+        config.ingest.allow_unauthenticated = true;
+        let shared = SharedConfig::new(config.clone());
+        let (mut intakes, shutdown) = intakes(&config);
+        intakes.apply(&config).await.unwrap();
+
+        config.ingest.enabled = true;
+        config.ingest.bind_address.clone_from(&address);
+        shared.update(config);
+        let watch = tokio::spawn(intakes.watch(shared));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !listening(&address) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the earlier reload started the listener");
+        shutdown.cancel();
+        watch.await.unwrap().unwrap();
     }
 
     /// The reload reaches the running set through the watch, and a listener
