@@ -454,3 +454,49 @@ async fn a_private_ca_is_trusted_only_when_the_tls_section_names_it() {
         check("rest", case, want, &got);
     }
 }
+
+/// The store sends `date_time_output_format=iso` and `session_timezone=UTC`,
+/// which a `readonly = 1` user may not change.
+#[tokio::test]
+async fn a_readonly_user_reads_when_it_may_take_the_stores_settings() {
+    let Some(db) = common::acquire_clickhouse("db-clickhouse-readonly").await else {
+        return;
+    };
+    let url = format!("http://{}:{}", db.host, db.port);
+    let cases = [
+        ("readonly_one", "readonly = 1", Err("164 READONLY")),
+        ("readonly_two", "readonly = 2", Ok(1)),
+        (
+            "readonly_one_preset",
+            "date_time_output_format = 'iso', session_timezone = 'UTC', readonly = 1",
+            Ok(1),
+        ),
+    ];
+    for (user, settings, want) in cases {
+        seed(
+            &url,
+            &format!(
+                "CREATE USER OR REPLACE {user} IDENTIFIED BY 'readonly-pw' SETTINGS {settings}"
+            ),
+        )
+        .await;
+        let instance: DbInstance = scalo::yaml::from_str(
+            &format!(
+                "engine: clickhouse\nconnection_string: 'http://{user}:readonly-pw@{}:{}/default'\ntopic: ch\nstores:\n  - {{ unit: one, shape: tail, query: 'SELECT toUInt64(1) AS n', key: [n] }}\n",
+                db.host, db.port
+            ),
+            "config.yaml",
+            scalo::yaml::Profile::Config,
+        )
+        .expect("instance parses");
+        let lease: Arc<dyn Lease> = Arc::new(Counting(AtomicI64::new(0)));
+        let store = DbShape::from_instance(&instance, "readonly", &lease).expect("shape");
+        let mut config = Config::default();
+        config.dlq.enabled = false;
+        match (want, Box::pin(tick_once(Box::new(store), config)).await) {
+            (Ok(rows), Ok(seen)) => assert_eq!(seen, rows, "{user}"),
+            (Err(text), Err(seen)) => assert!(seen.contains(text), "{user}: {seen}"),
+            (want, got) => panic!("{user}: wanted {want:?}, got {got:?}"),
+        }
+    }
+}
