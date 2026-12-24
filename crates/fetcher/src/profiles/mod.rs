@@ -1008,10 +1008,11 @@ mod tests {
         );
         let elf = &profile.endpoints[2];
         assert!(
-            elf.query["q"]
-                .contains("AND LogDate < {{ window.end }} AND Interval = '{{ vars.interval }}'")
+            elf.query["q"].contains(
+                "AND CreatedDate < {{ window.end }} AND Interval = '{{ vars.interval }}'"
+            )
         );
-        assert!(elf.query["q"].ends_with("ORDER BY LogDate ASC, Id ASC"));
+        assert!(elf.query["q"].ends_with("ORDER BY CreatedDate ASC, Id ASC"));
         let manifest = profile.manifest_of(elf).expect("a manifest per log file");
         assert!(
             manifest
@@ -1031,7 +1032,7 @@ mod tests {
             "{{ item.LogDate }}"
         );
         assert_eq!(manifest.key.as_deref(), Some("{{ item.Id }}"));
-        assert_eq!(manifest.position.as_deref(), Some("{{ item.LogDate }}"));
+        assert_eq!(manifest.position.as_deref(), Some("{{ item.CreatedDate }}"));
         assert!(
             manifest.resume,
             "the cap ends a tick rather than failing it"

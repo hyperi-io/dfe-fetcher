@@ -504,7 +504,7 @@ async fn a_pinned_instance_url_on_another_host_is_permitted() {
 async fn event_log_file_lists_the_windows_files_and_lands_each_csv_row() {
     let server = MockServer::start().await;
     let app = connected_app(&server, &server.uri()).await;
-    let file = |id: &str, event_type: &str| json!({"attributes": {"type": "EventLogFile"}, "Id": id, "EventType": event_type, "LogDate": "2026-05-21T00:00:00.000+0000", "LogFileLength": 512.0, "Interval": "Daily"});
+    let file = |id: &str, event_type: &str| json!({"attributes": {"type": "EventLogFile"}, "Id": id, "EventType": event_type, "LogDate": "2026-05-21T00:00:00.000+0000", "CreatedDate": "2026-05-21T14:00:00.000+0000", "Sequence": 0, "LogFileLength": 512.0, "Interval": "Daily"});
     mount_query(
         &server,
         "",
@@ -534,7 +534,7 @@ async fn event_log_file_lists_the_windows_files_and_lands_each_csv_row() {
     assert_eq!(
         soqls(&server).await,
         [
-            "SELECT Id, EventType, LogDate, LogFileLength, Interval FROM EventLogFile WHERE LogDate >= 2026-05-21T13:30:00Z AND LogDate < 2026-05-21T14:30:00Z AND Interval = 'Daily' ORDER BY LogDate ASC, Id ASC"
+            "SELECT Id, EventType, LogDate, CreatedDate, Sequence, LogFileLength, Interval FROM EventLogFile WHERE CreatedDate >= 2026-05-21T13:30:00Z AND CreatedDate < 2026-05-21T14:30:00Z AND Interval = 'Daily' ORDER BY CreatedDate ASC, Id ASC"
         ]
     );
     assert_eq!(
@@ -600,25 +600,25 @@ async fn event_log_file_knobs_narrow_the_listing() {
     assert_eq!(
         soqls(&server).await,
         [
-            "SELECT Id, EventType, LogDate, LogFileLength, Interval FROM EventLogFile WHERE LogDate >= 2026-05-21T13:30:00Z AND LogDate < 2026-05-21T14:30:00Z AND Interval = 'Hourly' AND EventType IN ('Login','O\\'Reilly') ORDER BY LogDate ASC, Id ASC"
+            "SELECT Id, EventType, LogDate, CreatedDate, Sequence, LogFileLength, Interval FROM EventLogFile WHERE CreatedDate >= 2026-05-21T13:30:00Z AND CreatedDate < 2026-05-21T14:30:00Z AND Interval = 'Hourly' AND EventType IN ('Login','O\\'Reilly') ORDER BY CreatedDate ASC, Id ASC"
         ]
     );
 }
 
 /// The log file `n` of one day, as SOQL lists it.
 fn daily_file(n: u32) -> Value {
-    json!({"Id": format!("0AT{n:04}"), "EventType": "Login", "LogDate": "2026-05-21T00:00:00.000+0000", "LogFileLength": 1.0, "Interval": "Daily"})
+    json!({"Id": format!("0AT{n:04}"), "EventType": "Login", "LogDate": "2026-05-21T00:00:00.000+0000", "CreatedDate": "2026-05-21T14:00:00.000+0000", "Sequence": 0, "LogFileLength": 1.0, "Interval": "Daily"})
 }
 
-/// 201 files share one `LogDate`: the first tick reads 200 and succeeds, the
+/// 201 files share one `CreatedDate`: the first tick reads 200 and succeeds, the
 /// next asks for what follows the last of them and reads the 201st, though its
 /// window has moved past the day.
 #[tokio::test]
-async fn more_than_200_log_files_on_one_log_date_are_read_over_two_ticks() {
+async fn more_than_200_log_files_on_one_created_date_are_read_over_two_ticks() {
     let server = MockServer::start().await;
     let app = connected_app(&server, &server.uri()).await;
-    let after =
-        "(LogDate > 2026-05-21T00:00:00Z OR (LogDate = 2026-05-21T00:00:00Z AND Id > '0AT0200'))";
+    let after = "(CreatedDate > 2026-05-21T14:00:00Z OR (CreatedDate = 2026-05-21T14:00:00Z \
+                 AND Id > '0AT0200'))";
     Mock::given(method("GET"))
         .and(path("/services/data/v60.0/query"))
         .and(move |request: &Request| query_value(request, "q").is_some_and(|q| q.contains(after)))
@@ -666,13 +666,89 @@ async fn more_than_200_log_files_on_one_log_date_are_read_over_two_ticks() {
     assert!(downloads[200].contains("0AT0201"), "{:?}", downloads.last());
 }
 
+/// An hourly file for an earlier hour, published after the one for a later
+/// hour was read, is still read: the listing resumes on `CreatedDate`.
+#[tokio::test]
+async fn an_older_log_date_published_later_is_still_read() {
+    let server = MockServer::start().await;
+    let app = connected_app(&server, &server.uri()).await;
+    let file = |id: &str, log_date: &str, created: &str| json!({"Id": id, "EventType": "Login", "LogDate": log_date, "CreatedDate": created, "Sequence": 1, "LogFileLength": 1.0, "Interval": "Hourly"});
+    let first = file(
+        "0AT9",
+        "2026-05-21T12:00:00.000+0000",
+        "2026-05-21T14:00:00.000+0000",
+    );
+    let late = file(
+        "0AT1",
+        "2026-05-21T09:00:00.000+0000",
+        "2026-05-21T14:45:00.000+0000",
+    );
+    // What SOQL would return for the clause asked: the late file only where the
+    // resume is on `CreatedDate`.
+    Mock::given(method("GET"))
+        .and(path("/services/data/v60.0/query"))
+        .and(|request: &Request| {
+            query_value(request, "q")
+                .is_some_and(|q| q.contains("CreatedDate > 2026-05-21T14:00:00Z"))
+        })
+        .respond_with(soql_page(&[late], None))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/services/data/v60.0/query"))
+        .and(|request: &Request| {
+            query_value(request, "q").is_some_and(|q| q.contains("LogDate > 2026-05-21T12:00:00Z"))
+        })
+        .respond_with(soql_page(&[], None))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    mount_query(&server, "", "EventLogFile", soql_page(&[first], None)).await;
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/services/data/v60\.0/sobjects/EventLogFile/[^/]+/LogFile$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string("EVENT_TYPE\nLogin\n"))
+        .mount(&server)
+        .await;
+    let config = config(jwt_config(&server, &app, &["event_log_file"]));
+    let built = crate::builtin_run::built_instance(&config, "salesforce").expect("instance");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn CursorStore> =
+        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")).expect("store"));
+    let next = FetchWindow {
+        start: at("2026-05-21T14:30:00Z"),
+        end: at("2026-05-21T15:00:00Z"),
+    };
+
+    for (tick, window) in [(1, window()), (2, next)] {
+        let (outcome, rows) = Box::pin(crate::builtin_run::run_checkpointed(
+            config.clone(),
+            &built,
+            Some(&window),
+            Arc::clone(&store),
+        ))
+        .await;
+        outcome.unwrap_or_else(|e| panic!("tick {tick}: {e}"));
+        assert_eq!(rows.len(), 1, "tick {tick}");
+    }
+    assert!(
+        paths(&server)
+            .await
+            .iter()
+            .any(|p| p.ends_with("/EventLogFile/0AT1/LogFile")),
+        "the late file was downloaded"
+    );
+}
+
 /// A `LogFile` the org keeps failing to serve is retried per the policy
 /// and then fails the unit's tick, so the window is not advanced past it.
 #[tokio::test]
 async fn a_failing_log_file_is_retried_and_then_fails_the_tick() {
     let server = MockServer::start().await;
     let app = connected_app(&server, &server.uri()).await;
-    let file = |id: &str| json!({"Id": id, "EventType": "Login", "LogDate": "2026-05-21T00:00:00.000+0000", "LogFileLength": 1.0, "Interval": "Daily"});
+    let file = |id: &str| json!({"Id": id, "EventType": "Login", "LogDate": "2026-05-21T00:00:00.000+0000", "CreatedDate": "2026-05-21T14:00:00.000+0000", "LogFileLength": 1.0, "Interval": "Daily"});
     mount_query(
         &server,
         "",
