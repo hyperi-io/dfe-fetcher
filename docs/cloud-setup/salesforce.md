@@ -37,8 +37,11 @@ Services (each emits source tag `salesforce.<service>`):
 - `event_log_file` - two-stage: SOQL lists `EventLogFile` rows in the window,
   then each row's `LogFile` body is downloaded and parsed from CSV to one
   record per line, with `_dfe_fetcher_event_type` / `_dfe_fetcher_log_date`
-  provenance fields added. A window listing more than 200 files is read
-  again in halves until each half fits, so no file is skipped.
+  provenance fields added. Files are listed by `CreatedDate`, 200 a tick, and
+  the next tick resumes after the last one read. A daily file that Salesforce
+  delivers again covers the whole day with a new `CreatedDate`, so its records
+  arrive twice. Every unit reads up to five minutes behind now, so a row or
+  file that becomes visible late is not passed over.
 
 The source is the shipped `salesforce` profile (`crates/fetcher/profiles/salesforce.yaml`), and the `sources.salesforce` block below maps onto an instance of it at load. The SOQL units follow `nextRecordsUrl` until the API says `done`. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a refused exchange or a 401 or 403 ends the tick, a log file that keeps failing fails the unit's tick, and a tick that fails does not advance the fetch window. An unknown service name or a missing credential is refused at load, naming `sources.salesforce`.
 

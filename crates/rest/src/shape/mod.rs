@@ -1012,6 +1012,19 @@ struct LookupBatch<'a> {
     bytes: metrics::Counter,
 }
 
+/// What a resumed listing reads as `checkpoint`: the last item committed, both
+/// members empty before there is one.
+fn checkpoint_json(checkpoint: Option<&CheckpointValue>) -> Value {
+    let (position, key) = match checkpoint {
+        Some(CheckpointValue::Item { position, key }) => (
+            position.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            key.clone(),
+        ),
+        _ => (String::new(), String::new()),
+    };
+    serde_json::json!({ "position": position, "key": key })
+}
+
 impl<'a> LookupBatch<'a> {
     /// A batch of `ids` under `ctx`; on a manifest the one id is the item
     /// the templates read, and its checkpoint mark and added fields are
@@ -1036,6 +1049,10 @@ impl<'a> LookupBatch<'a> {
                 let key = templates.key.render(&ctx)?;
                 let position = templates.position.render(&ctx)?;
                 let position = chrono::DateTime::parse_from_rfc3339(&position)
+                    // ISO 8601 with a `+0000` offset, as Salesforce writes it.
+                    .or_else(|_| {
+                        chrono::DateTime::parse_from_str(&position, "%Y-%m-%dT%H:%M:%S%.f%z")
+                    })
                     .map_err(|e| {
                         Error::Decode(format!(
                             "unit `{}`: manifest position `{position}` is not RFC 3339: {e}",
@@ -1227,6 +1244,19 @@ impl<'a> Tick<'a> {
             if lookup.item_mark.is_some() && self.endpoint.lister.is_some() {
                 self.current = None;
                 self.pending = None;
+                return Ok(false);
+            }
+            if lookup.resume {
+                tracing::info!(
+                    source = %self.shape.bound.connection_id,
+                    unit = %self.endpoint.unit.name,
+                    max_items = max,
+                    "manifest item cap reached; the rest follow on the next tick"
+                );
+                self.current = None;
+                self.pending = None;
+                // A later window step would commit a position past the items left.
+                self.steps = Vec::new().into_iter();
                 return Ok(false);
             }
             if self.must_read_every_page() {
@@ -1438,6 +1468,10 @@ impl<'a> Tick<'a> {
                     Ok(ctx) => self.ctx = ctx,
                     Err(e) => return Some(self.fail(e)),
                 }
+                if self.endpoint.lookup.as_ref().is_some_and(|l| l.resume) {
+                    self.ctx
+                        .set("checkpoint", checkpoint_json(self.checkpoint.as_ref()));
+                }
                 self.ctx_ready = true;
             }
             if !self.prelude_sent {
@@ -1484,7 +1518,18 @@ impl<'a> Tick<'a> {
                                 Ok(page) => self.lookup_page = Some(page),
                                 Err(e) => return Some(self.fail(e)),
                             },
-                            Ok(None) => self.batch = None,
+                            Ok(None) => {
+                                // An item with no rows still moves the
+                                // checkpoint, or a resumed listing would
+                                // return it for ever.
+                                let done = self.batch.take();
+                                if let Some(mark) = done
+                                    .filter(|batch| batch.lookup.resume)
+                                    .and_then(|batch| batch.mark)
+                                {
+                                    return Some(Ok(Row::mark_only(mark)));
+                                }
+                            }
                             Err(e) => return Some(self.fail(e)),
                         }
                         continue;

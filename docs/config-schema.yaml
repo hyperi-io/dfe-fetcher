@@ -5217,6 +5217,15 @@ $defs:
         - string
         - "null"
         default: null
+      resume:
+        description: |-
+          The listing request reads `checkpoint` (`checkpoint.position`, RFC 3339,
+          and `checkpoint.key`, both empty before the first commit) and lists only
+          the items after it, in `(position, key)` order. The cap then ends the
+          tick and the next one lists the rest. Needs `key` and `position`, and no
+          `keyset`.
+        type: boolean
+        default: false
       max_items:
         description: |-
           Items fetched per key per tick. A lister with `key` and `position`

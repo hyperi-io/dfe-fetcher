@@ -21,12 +21,13 @@
 # literals are bare RFC 3339 to the second) ascending by time, and follow
 # `nextRecordsUrl` -- a path on the instance host -- until the API says
 # `done`. `event_log_file` is a manifest: SOQL lists the log files of the
-# window at the configured interval (and event types, when narrowed),
-# ascending by `LogDate`, and each file's `LogFile` is a CSV with a header
-# row whose rows land as objects stamped with the file's event type and
-# log date. A window listing more than two hundred files fails and is read
-# again in halves, so no file is skipped. The health check is the token
-# exchange.
+# configured interval (and event types, when narrowed) that were created in
+# the window, ascending by `CreatedDate, Id`, and each file's `LogFile` is a
+# CSV with a header row whose rows land as objects stamped with the file's
+# event type and log date. A tick reads two hundred files and the next one
+# resumes after the last, from the unit's item checkpoint. `LogDate` is the
+# hour or day a file covers, and a file can be published long after it.
+# The health check is the token exchange.
 profile: salesforce
 maturity: stable
 base_url: "{{ vars.login_url }}"
@@ -52,6 +53,9 @@ headers:
 window:
   format: rfc3339_secs
   lookback: 1h
+  # A window ends this long before now, so a row or log file that becomes
+  # visible just after its `CreatedDate` is read before the listing passes it.
+  delay: 5m
 retry:
   never_retry: [401, 403]
 # A refusal is `[{"message": ..., "errorCode": ...}]`.
@@ -79,13 +83,16 @@ endpoints:
       q: "SELECT Id, UserId, LoginTime, LoginType, SourceIp, Status, Application, Browser, Platform, CountryIso, ApiType, TlsProtocol FROM LoginHistory WHERE LoginTime >= {{ window.start }} AND LoginTime < {{ window.end }} ORDER BY LoginTime ASC"
   - unit: event_log_file
     query:
-      q: "SELECT Id, EventType, LogDate, LogFileLength, Interval FROM EventLogFile WHERE LogDate >= {{ window.start }} AND LogDate < {{ window.end }} AND Interval = '{{ vars.interval }}'{{ vars.event_types_soql != '' ? ' AND EventType IN (' + vars.event_types_soql + ')' : '' }} ORDER BY LogDate ASC"
+      q: "SELECT Id, EventType, LogDate, CreatedDate, Sequence, LogFileLength, Interval FROM EventLogFile WHERE {{ checkpoint.key == '' ? 'CreatedDate >= ' + window.start : '(CreatedDate > ' + checkpoint.position + ' OR (CreatedDate = ' + checkpoint.position + ' AND Id > \\'' + checkpoint.key + '\\'))' }} AND CreatedDate < {{ window.end }} AND Interval = '{{ vars.interval }}'{{ vars.event_types_soql != '' ? ' AND EventType IN (' + vars.event_types_soql + ')' : '' }} ORDER BY CreatedDate ASC, Id ASC"
     construct:
       manifest:
         item_request:
           path: "{{ vars.instance_url != '' ? vars.instance_url : auth.instance_url }}/services/data/{{ vars.api_version }}/sobjects/EventLogFile/{{ item.Id }}/LogFile"
           headers: { Accept: "*/*" }
         rows: { decoder: csv, header: true }
+        key: "{{ item.Id }}"
+        position: "{{ item.CreatedDate }}"
+        resume: true
         max_items: 200
         add_fields:
           _dfe_fetcher_event_type: "{{ item.EventType }}"
