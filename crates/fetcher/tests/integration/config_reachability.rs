@@ -632,15 +632,16 @@ fn without_an_override_the_producer_keeps_its_defaults() {
 // Metrics
 // ============================================================================
 
-/// `metrics.address` must reach the listener on the `--config` path.
+/// `metrics.address` and its flat override must reach the listener, whether
+/// `--config` or `DFE_FETCHER_CONFIG` names the file.
 ///
-/// The runtime resolves it from scalo's cascade, so a `--config` file that does
+/// The runtime resolves it from scalo's cascade, so a named file that does
 /// not reach the cascade leaves the value in the contract's default config and
 /// in config.example.yaml read by nothing, and the listener binds the
 /// hard-coded default. `config-check` reports the address the runtime would
 /// use, so it is the honest place to assert.
 #[test]
-fn metrics_address_from_the_config_file_reaches_the_listener() {
+fn metrics_address_from_a_named_config_file_reaches_the_listener() {
     // The child process inherits this process's env at spawn.
     let _guard = ENV_LOCK
         .lock()
@@ -651,23 +652,44 @@ fn metrics_address_from_the_config_file_reaches_the_listener() {
         "kafka:\n  brokers: [broker:9092]\nmetrics:\n  address: 127.0.0.1:9391\n",
     );
 
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-fetcher"))
-        .args(["--config", &path, "config-check"])
-        .output()
-        .expect("run config-check");
-    let report = String::from_utf8_lossy(&out.stderr);
+    let cases = [
+        ("--config", None, "127.0.0.1:9391"),
+        ("--config", Some("127.0.0.1:9392"), "127.0.0.1:9392"),
+        ("DFE_FETCHER_CONFIG", None, "127.0.0.1:9391"),
+        (
+            "DFE_FETCHER_CONFIG",
+            Some("127.0.0.1:9392"),
+            "127.0.0.1:9392",
+        ),
+    ];
+    for (named_by, flat, expected) in cases {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-fetcher"));
+        if named_by == "--config" {
+            command.args([named_by, &path]);
+        } else {
+            command.env(named_by, &path);
+        }
+        if let Some(address) = flat {
+            command.env("DFE_FETCHER_METRICS_ADDRESS", address);
+        }
+        let out = command
+            .arg("config-check")
+            .output()
+            .expect("run config-check");
+        let report = String::from_utf8_lossy(&out.stderr);
 
-    // The `metrics_addr` LINE, not the whole report: the report also dumps the
-    // parsed config, which contains the address whether or not it is honoured.
-    let line = report
-        .lines()
-        .find(|l| l.trim_start().starts_with("metrics_addr"))
-        .unwrap_or_else(|| panic!("config-check did not report metrics_addr:\n{report}"));
+        // The `metrics_addr` LINE, not the whole report: the report also dumps the
+        // parsed config, which contains the address whether or not it is honoured.
+        let line = report
+            .lines()
+            .find(|l| l.trim_start().starts_with("metrics_addr"))
+            .unwrap_or_else(|| panic!("config-check did not report metrics_addr:\n{report}"));
 
-    assert!(
-        line.contains("127.0.0.1:9391"),
-        "the runtime would bind a metrics address the config did not set: {line:?}"
-    );
+        assert!(
+            line.contains(expected),
+            "file named by {named_by}, flat override {flat:?}: the runtime would bind {line:?}"
+        );
+    }
 }
 
 /// `config-check` resolves the `env:` specs `run` resolves.

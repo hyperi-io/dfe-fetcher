@@ -196,8 +196,8 @@ impl ServiceApp for App {
     }
 }
 
-/// Carry `metrics.address` from an explicit `--config` file onto the runtime's
-/// metrics bind address.
+/// Carry `metrics.address` from a file `--config` or `DFE_FETCHER_CONFIG` names
+/// onto the runtime's metrics bind address.
 ///
 /// scalo resolves that address from its cascade, which takes the file but not
 /// the flat `DFE_FETCHER_METRICS_ADDRESS` override `apply_flat_env` maps, so
@@ -208,8 +208,8 @@ fn apply_config_metrics_addr(app: &mut App) {
     if app.common.metrics_addr.is_some() {
         return;
     }
-    let Some(path) = app.common.config.clone() else {
-        // No --config: scalo's cascade is populated and resolves it already.
+    let Some(path) = app.common.config_path(app.env_prefix()) else {
+        // No file named: scalo's cascade is populated and resolves it already.
         return;
     };
     // A load failure is not reported here -- the lifecycle loads the same file
