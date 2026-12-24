@@ -77,15 +77,16 @@ pub type SharedConfig = scalo::config::shared::SharedConfig<Config>;
 /// - adding, removing or changing a source, `enabled` and credentials
 ///   included -- its fetch task is started, stopped or rebuilt, its `env:` and
 ///   `vault:` specs resolved first
+/// - `ingest.*` -- the listener is closed and started again, `auth_token`
+///   resolved first
+/// - `extractors.*` -- a container extractor added, removed or changed is
+///   started, stopped or replaced, and the Vector extractor is rebuilt, as it
+///   is when the topic suffix changes
 ///
 /// **Requires pod restart:**
 /// - `output.*` other than the two above -- transports and destinations are
 ///   built at startup
 /// - `kafka.*` -- transport config bound at startup
-/// - the topic suffix, for the Vector extractor -- its topics are built once at
-///   start
-/// - `ingest.*` -- HTTP server binds at startup, auth token resolved once
-/// - `extractors.*` -- containers and Vector instances spawned at startup
 /// - `metrics.*` -- metrics server binds at startup
 /// - `instance_id` -- cursor key prefix set at startup
 /// - `cursor.directory` -- cursor store created at startup
