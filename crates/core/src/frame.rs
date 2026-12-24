@@ -159,8 +159,11 @@ struct Split {
     plan: FramingPlan,
     state: FrameState,
     max: usize,
-    /// Whether a byte other than whitespace has been fed.
-    started: bool,
+    lines: bool,
+    /// Bytes of the blocks fed since one last ended a record.
+    since_record: usize,
+    /// The last byte fed that isn't whitespace, `0` before the first.
+    last: u8,
 }
 
 impl Split {
@@ -179,23 +182,52 @@ impl Split {
                 .expect("a UTF-8 stream split with a bound above zero builds"),
             state: FrameState::default(),
             max,
-            started: false,
+            lines: split == StreamSplit::Lf,
+            since_record: 0,
+            last: 0,
         }
     }
 
     /// Frame `chunk`, handing each record to `row`.
+    ///
+    /// The plan reports an oversize record only where it ends, so the blocks
+    /// that end none are counted and one that never ends fails within a block
+    /// of the bound.
     fn feed(&mut self, chunk: &Bytes, mut row: impl FnMut(Bytes)) -> Result<()> {
-        if !self.started {
-            self.started = chunk.iter().any(|b| !b.is_ascii_whitespace());
-        }
+        let mut ended = false;
         self.plan
             .frame_each(chunk, &mut self.state, Instant::now(), |frame| {
+                ended = true;
                 row(match frame.bytes {
                     Cow::Borrowed(record) => chunk.slice_ref(record),
                     Cow::Owned(record) => Bytes::from(record),
                 });
             })
-            .map_err(|e| self.error(e))
+            .map_err(|e| self.error(e))?;
+        self.count(chunk, ended)
+    }
+
+    fn count(&mut self, chunk: &[u8], ended: bool) -> Result<()> {
+        // Punctuation and space between two array elements are part of neither.
+        let between = !self.lines
+            && self.since_record == 0
+            && matches!(self.last, 0 | b',' | b'[' | b']' | b'}')
+            && chunk
+                .iter()
+                .all(|&b| b.is_ascii_whitespace() || matches!(b, b',' | b'[' | b']'));
+        if let Some(&byte) = chunk.iter().rev().find(|b| !b.is_ascii_whitespace()) {
+            self.last = byte;
+        }
+        // A blank line is no record to the plan, and ends one all the same.
+        if ended || (self.lines && next_newline(chunk).is_some()) {
+            self.since_record = 0;
+        } else if !between {
+            self.since_record = self.since_record.saturating_add(chunk.len());
+        }
+        if self.since_record > self.max {
+            return Err(Error::OversizePage { max: self.max });
+        }
+        Ok(())
     }
 
     /// The records still held at the end of the blocks.
@@ -254,9 +286,10 @@ pub fn split_lines(page: &Bytes, wrap: bool, autoparse: &Autoparsers) -> Vec<Byt
 /// Streams `\n`-terminated lines: those wholly inside a block are slices of
 /// it, a line completed from a carried prefix is one allocation. With `wrap`
 /// each line lands as `{"line": ...}`; without it the trimmed line is the row.
-/// A line longer than [`LineFramer::bounded`] allows is never held and fails
-/// where it ends: a body with no newline (an HTML error page under a 200, a
-/// `.json` export declared `ndjson`) fails at the end of the body.
+/// A line longer than [`LineFramer::bounded`] allows is never held and fails:
+/// where it ends, or within a block of the bound when it doesn't, so a body
+/// with no newline (an HTML error page under a 200, a `.json` export declared
+/// `ndjson`) isn't read to its end.
 #[derive(Debug)]
 pub struct LineFramer {
     split: Split,
@@ -312,7 +345,7 @@ impl Framer for LineFramer {
 
 /// Streams the elements of a top-level array, holding at most one open
 /// element: one longer than [`ArrayFramer::bounded`] allows is never held and
-/// fails where it ends.
+/// fails where it ends, or within a block of the bound when it doesn't.
 #[derive(Debug)]
 pub struct ArrayFramer {
     split: Split,
@@ -342,7 +375,7 @@ impl Framer for ArrayFramer {
     }
 
     fn finish(&mut self, out: &mut Vec<Bytes>) -> Result<()> {
-        if !self.split.started {
+        if self.split.last == 0 {
             return Err(Error::Decode("json_array: the body is not an array".into()));
         }
         self.split.finish(|element| out.push(element))
@@ -714,16 +747,18 @@ mod tests {
     /// Blocks, then the rows out and where it failed.
     type Bounded<'a> = (&'a [&'a [u8]], (usize, Option<usize>));
 
-    /// A line past the bound fails where it ends, after the rows before it,
-    /// and one the body never ends fails at the end of the body.
+    /// A line past the bound fails after the rows before it: where it ends,
+    /// and one that never ends on the block that takes the count past.
     #[test]
-    fn a_line_longer_than_the_bound_fails_where_it_ends() {
+    fn a_line_longer_than_the_bound_fails_within_a_block_of_it() {
         let long = [b'x'; 200];
         let ended = [&long[..], b"\n"].concat();
+        let thirty = &long[..30];
+        let row = &b"{\"a\":1}\n"[..];
         let cases: [Bounded<'_>; 4] = [
-            (&[b"{\"a\":1}\n", &ended[..]], (1, Some(1))),
-            (&[b"{\"a\":1}\n", &long[..]], (1, Some(2))),
-            (&[&long[..40], &long[..40], b"\n"], (0, Some(2))),
+            (&[row, &ended[..]], (1, Some(1))),
+            (&[row, &long[..]], (1, Some(1))),
+            (&[row, thirty, thirty, thirty, thirty], (1, Some(3))),
             (&[&long[..40], b"\n"], (1, None)),
         ];
         for (blocks, want) in cases {
@@ -732,20 +767,42 @@ mod tests {
         }
     }
 
-    /// An array element past the bound fails where it ends, and one the body
-    /// never ends fails at the end of the body.
     #[test]
-    fn an_array_element_longer_than_the_bound_fails_where_it_ends() {
+    fn an_array_element_longer_than_the_bound_fails_within_a_block_of_it() {
         let head = &b"[{\"a\":1},{\"blob\":\""[..];
         let blob = [b'x'; 200];
+        let thirty = &blob[..30];
         let cases: [Bounded<'_>; 3] = [
-            (&[head, &blob[..], b"\"}]"], (1, Some(2))),
-            (&[head, &blob[..]], (1, Some(2))),
+            (&[head, &blob[..], b"\"}]"], (1, Some(1))),
+            (&[head, thirty, thirty, thirty, thirty], (1, Some(3))),
             (&[b"[1,2,3]"], (3, None)),
         ];
         for (blocks, want) in cases {
             let framer = ArrayFramer::default().bounded(64);
             assert_eq!(bounded_run(framer, blocks), want, "{blocks:?}");
+        }
+    }
+
+    /// Blank lines and the whitespace between elements are no part of a
+    /// record, however many blocks of them arrive.
+    #[test]
+    fn blank_runs_past_the_bound_do_not_fail() {
+        let newlines = &[b'\n'; 40][..];
+        let spaced = &b"                    \r\n\n"[..];
+        let lines = [
+            b"a\n", newlines, newlines, newlines, spaced, spaced, spaced, b"b\n",
+        ];
+        let framer = LineFramer::new(false).bounded(64);
+        assert_eq!(bounded_run(framer, &lines), (2, None));
+
+        let blank = &[b' '; 40][..];
+        for blocks in [
+            [b"[1,", blank, blank, blank, b"2]"],
+            [b"[", blank, blank, blank, b"1,2]"],
+            [b"[1,2]", blank, blank, blank, b"\n"],
+        ] {
+            let framer = ArrayFramer::default().bounded(64);
+            assert_eq!(bounded_run(framer, &blocks), (2, None), "{blocks:?}");
         }
     }
 
