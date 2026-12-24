@@ -40,7 +40,8 @@ Services (each emits source tag `salesforce.<service>`):
   provenance fields added. Files are listed by `CreatedDate`, 200 a tick, and
   the next tick resumes after the last one read. A daily file that Salesforce
   delivers again covers the whole day with a new `CreatedDate`, so its records
-  arrive twice.
+  arrive twice. Every unit reads up to five minutes behind now, so a row or
+  file that becomes visible late is not passed over.
 
 The source is the shipped `salesforce` profile (`crates/fetcher/profiles/salesforce.yaml`), and the `sources.salesforce` block below maps onto an instance of it at load. The SOQL units follow `nextRecordsUrl` until the API says `done`. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a refused exchange or a 401 or 403 ends the tick, a log file that keeps failing fails the unit's tick, and a tick that fails does not advance the fetch window. An unknown service name or a missing credential is refused at load, naming `sources.salesforce`.
 

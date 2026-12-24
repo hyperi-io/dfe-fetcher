@@ -1527,10 +1527,7 @@ impl<'a> Tick<'a> {
                                     .filter(|batch| batch.lookup.resume)
                                     .and_then(|batch| batch.mark)
                                 {
-                                    return Some(Ok(Row {
-                                        payload: Bytes::new(),
-                                        mark: Some(mark),
-                                    }));
+                                    return Some(Ok(Row::mark_only(mark)));
                                 }
                             }
                             Err(e) => return Some(self.fail(e)),

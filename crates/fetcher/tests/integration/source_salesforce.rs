@@ -22,6 +22,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -740,6 +741,85 @@ async fn an_older_log_date_published_later_is_still_read() {
             .any(|p| p.ends_with("/EventLogFile/0AT1/LogFile")),
         "the late file was downloaded"
     );
+}
+
+/// The time after `clause` in a SOQL query, when the query has one.
+fn soql_time(q: &str, clause: &str) -> Option<DateTime<Utc>> {
+    let rest = &q[q.find(clause)? + clause.len()..];
+    DateTime::parse_from_rfc3339(rest.split([' ', ')']).next()?)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// A file that becomes visible after a newer one is still read: the listing
+/// ends five minutes before now, so the newer one isn't passed until then.
+#[tokio::test]
+async fn a_file_visible_after_a_newer_one_is_still_read() {
+    let server = MockServer::start().await;
+    let app = connected_app(&server, &server.uri()).await;
+    // The newer file turns five minutes old ten seconds into the test.
+    let newer = Utc::now() - chrono::Duration::seconds(290);
+    let older = newer - chrono::Duration::seconds(1);
+    let file = |id: &str, created: DateTime<Utc>| {
+        let created = created.format("%Y-%m-%dT%H:%M:%S.000+0000").to_string();
+        json!({"Id": id, "EventType": "Login", "LogDate": "2026-05-21T00:00:00.000+0000", "CreatedDate": created, "Sequence": 1, "LogFileLength": 1.0, "Interval": "Hourly"})
+    };
+    let visible = Arc::new(Mutex::new(vec![(newer, file("0ATnew", newer))]));
+    let listed = Arc::clone(&visible);
+    Mock::given(method("GET"))
+        .and(path("/services/data/v60.0/query"))
+        .respond_with(move |request: &Request| {
+            let q = query_value(request, "q").unwrap_or_default();
+            let end = soql_time(&q, "AND CreatedDate < ").expect("an upper bound");
+            let after = soql_time(&q, "(CreatedDate > ");
+            let files: Vec<Value> = listed
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|(created, _)| *created < end && after.is_none_or(|a| *created > a))
+                .map(|(_, file)| file.clone())
+                .collect();
+            soql_page(&files, None)
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/services/data/v60\.0/sobjects/EventLogFile/[^/]+/LogFile$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string("EVENT_TYPE\nLogin\n"))
+        .mount(&server)
+        .await;
+    let config = config(jwt_config(&server, &app, &["event_log_file"]));
+    let built = crate::builtin_run::built_instance(&config, "salesforce").expect("instance");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn CursorStore> =
+        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")).expect("store"));
+
+    let mut landed = 0;
+    for tick in 1..=2 {
+        if tick == 2 {
+            visible
+                .lock()
+                .expect("lock")
+                .insert(0, (older, file("0ATold", older)));
+            tokio::time::sleep(Duration::from_secs(12)).await;
+        }
+        let window = FetchWindow {
+            start: Utc::now() - chrono::Duration::hours(1),
+            end: Utc::now(),
+        };
+        let (outcome, rows) = Box::pin(crate::builtin_run::run_checkpointed(
+            config.clone(),
+            &built,
+            Some(&window),
+            Arc::clone(&store),
+        ))
+        .await;
+        outcome.unwrap_or_else(|e| panic!("tick {tick}: {e}"));
+        landed += rows.len();
+    }
+    assert_eq!(landed, 2, "both files are read");
 }
 
 /// A `LogFile` the org keeps failing to serve is retried per the policy

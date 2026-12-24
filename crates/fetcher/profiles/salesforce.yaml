@@ -53,6 +53,9 @@ headers:
 window:
   format: rfc3339_secs
   lookback: 1h
+  # A window ends this long before now, so a row or log file that becomes
+  # visible just after its `CreatedDate` is read before the listing passes it.
+  delay: 5m
 retry:
   never_retry: [401, 403]
 # A refusal is `[{"message": ..., "errorCode": ...}]`.
