@@ -41,6 +41,8 @@
 //! and held under backpressure exactly as a fetched row is.
 
 pub mod container;
+mod lines;
+mod runtime;
 pub mod vector;
 
 use std::sync::Arc;

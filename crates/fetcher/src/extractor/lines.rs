@@ -1,5 +1,5 @@
 // Project:   dfe-fetcher
-// File:      crates/fetcher/src/extractor/container/lines.rs
+// File:      crates/fetcher/src/extractor/lines.rs
 // Purpose:   Newline-delimited reads of a container's output with a bound on one line
 // Language:  Rust
 //

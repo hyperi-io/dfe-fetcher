@@ -88,15 +88,15 @@ use scalo::transport::{
     DeliveryStatus, GrpcConfig, GrpcToken, GrpcTransport, SourceAck, TransportBase, TransportError,
     TransportReceiver, WorkBatch,
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{Level, debug, error, info, warn};
 
-use crate::config::{VectorExtractorConfig, VectorInstance};
+use crate::config::{VectorExtractorConfig, VectorInstance, VectorMode};
 use crate::emit::EmitReport;
 use crate::error::{Error, Result};
 use crate::extractor::ExtractorSink;
+use crate::extractor::runtime;
 use crate::metrics::{ExtractorFailure, Metrics};
 use crate::pipeline::PipelineState;
 
@@ -132,22 +132,12 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Forward a managed instance's stderr to the fetcher's log until it closes,
 /// then log how the runtime client exited.
 ///
-/// The pipe is read for the client's whole life: a full pipe blocks it, and a
-/// closed one kills it with `SIGPIPE`. Vector rate-limits its own logs, so
-/// each line is forwarded as it comes.
+/// Vector rate-limits its own logs, so each line is forwarded as it comes.
 async fn forward_output(name: String, mut child: tokio::process::Child) {
-    if let Some(stderr) = child.stderr.take() {
-        let mut lines = BufReader::new(stderr).split(b'\n');
-        loop {
-            match lines.next_segment().await {
-                Ok(Some(line)) => log_vector_line(&name, &String::from_utf8_lossy(&line)),
-                Ok(None) => break,
-                Err(e) => {
-                    warn!(name = %name, error = %e, "Reading the Vector container's output failed");
-                    break;
-                }
-            }
-        }
+    if let Some(stderr) = child.stderr.take()
+        && let Err(e) = runtime::stderr_lines(stderr, |line| log_vector_line(&name, line)).await
+    {
+        warn!(name = %name, error = %e, "Reading the Vector container's output failed");
     }
     match child.wait().await {
         Ok(status) if status.success() => info!(name = %name, "Vector container exited"),
@@ -440,7 +430,7 @@ impl VectorManager {
         }
 
         for (index, (instance, image)) in self.config.instances.iter().zip(images).enumerate() {
-            if instance.mode == "container" {
+            if instance.mode == VectorMode::Container {
                 let inline = config_dir.as_ref().and_then(|dir| {
                     instance
                         .vector_config
@@ -520,7 +510,7 @@ impl VectorManager {
             .instances
             .iter()
             .enumerate()
-            .filter(|(_, instance)| instance.mode == "container")
+            .filter(|(_, instance)| instance.mode == VectorMode::Container)
             .filter_map(|(index, instance)| {
                 instance
                     .vector_config
@@ -559,7 +549,7 @@ impl VectorManager {
             .instances
             .iter()
             .map(|instance| {
-                if instance.mode == "container" {
+                if instance.mode == VectorMode::Container {
                     self.config.image_for(instance)
                 } else {
                     Ok("")
@@ -585,14 +575,7 @@ impl VectorManager {
 
         let container_name = format!("dfe-fetcher-vector-{}", instance.name);
 
-        let mut args = vec![
-            "run".to_string(),
-            "--rm".to_string(),
-            "--name".to_string(),
-            container_name,
-            "--label".to_string(),
-            "managed-by=dfe-fetcher".to_string(),
-        ];
+        let mut args = runtime::run_args(&container_name);
 
         let mut config_files = Vec::new();
         if let Some(host) = inline {
@@ -660,13 +643,9 @@ impl VectorManager {
         info!("Stopping Vector extractor manager");
 
         for instance in &self.config.instances {
-            if instance.mode == "container" {
+            if instance.mode == VectorMode::Container {
                 let container_name = format!("dfe-fetcher-vector-{}", instance.name);
-                if let Err(e) = tokio::process::Command::new(&self.runtime)
-                    .args(["stop", "--time", "10", &container_name])
-                    .output()
-                    .await
-                {
+                if let Err(e) = runtime::stop(&self.runtime, &container_name).await {
                     warn!(container = %container_name, error = %e, "Could not run the container runtime to stop Vector");
                 }
             }
@@ -745,7 +724,7 @@ mod tests {
     fn instance(name: &str, topic: &str, address: Option<&str>) -> crate::config::VectorInstance {
         crate::config::VectorInstance {
             name: name.into(),
-            mode: "sidecar".into(),
+            mode: VectorMode::Sidecar,
             image: None,
             vector_config: None,
             vector_config_path: None,
@@ -1043,7 +1022,7 @@ mv '{args}.part' '{args}'
         );
         let mut config = receiver_config(true);
         config.instances = vec![crate::config::VectorInstance {
-            mode: "container".into(),
+            mode: VectorMode::Container,
             ..instance("chatty", "chatty", None)
         }];
         let shutdown = CancellationToken::new();
@@ -1102,7 +1081,7 @@ mv '{args}.part' '{args}'
         std::fs::write(&mounted, "data_dir: /var/lib/vector\n").expect("write the mounted file");
         let mut config = receiver_config(true);
         config.instances = vec![crate::config::VectorInstance {
-            mode: "container".into(),
+            mode: VectorMode::Container,
             vector_config: Some(inline.into()),
             vector_config_path: Some(mounted.display().to_string()),
             ..instance("syslog-collector", "syslog", None)
