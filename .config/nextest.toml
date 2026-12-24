@@ -9,6 +9,10 @@
 # Setup scripts are still experimental in nextest, and pull-test-images is one.
 experimental = ["setup-scripts"]
 
+# Fails a hung test by name, rather than holding the run until the runner is lost.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # Pulls every image the tests start, retrying a failed pull, before any test runs.
 [scripts.setup.pull-test-images]
 command = { command-line = "scripts/pull-test-images.sh", relative-to = "workspace-root" }
