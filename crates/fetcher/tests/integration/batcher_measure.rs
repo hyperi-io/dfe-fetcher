@@ -28,7 +28,7 @@ use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
 use dfe_fetcher::config::{Config, OutputConfig, OutputType, SharedConfig};
-use dfe_fetcher::driver::{Driver, DriverParts, Shape};
+use dfe_fetcher::driver::{Driver, DriverParts};
 use dfe_fetcher::emit::Emitter;
 use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::output::OutputManager;
@@ -136,7 +136,7 @@ async fn the_batcher_and_concurrent_emit_measured_against_real_kafka() {
         live.accumulate.in_flight = in_flight;
         shared.update(live);
         Driver::new(DriverParts {
-            shape: Shape::Custom(Box::new(fake)),
+            shape: Box::new(fake),
             connection_id: "measure".into(),
             instance_id: "inst".into(),
             shared_config: shared.clone(),

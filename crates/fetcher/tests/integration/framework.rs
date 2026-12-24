@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 use dfe_fetcher::config::{
     Config, DestinationRef, DestinationSpec, OutputRoute, OutputType, SharedConfig,
 };
-use dfe_fetcher::driver::{Driver, DriverParts, Shape};
+use dfe_fetcher::driver::{Driver, DriverParts};
 use dfe_fetcher::emit::Emitter;
 use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::output::OutputManager;
@@ -173,7 +173,7 @@ fn driver(
 ) -> Driver {
     set_bounds(h, accumulate, oversize);
     Driver::new(DriverParts {
-        shape: Shape::Custom(Box::new(shape)),
+        shape: Box::new(shape),
         connection_id: "conn".into(),
         instance_id: "inst".into(),
         shared_config: h.shared.clone(),
@@ -694,7 +694,7 @@ async fn a_binary_unit_lands_byte_for_byte_and_a_json_unit_is_still_enriched() {
         ],
     };
     let d = Driver::new(DriverParts {
-        shape: Shape::Custom(Box::new(shape)),
+        shape: Box::new(shape),
         connection_id: "conn".into(),
         instance_id: "inst".into(),
         shared_config: h.shared.clone(),
@@ -857,7 +857,7 @@ async fn a_held_batch_is_flushed_so_memory_drains_while_the_source_waits() {
     acc.window_ms = 60_000;
     set_bounds(&h, acc, OversizePolicy::default());
     let d = Arc::new(Driver::new(DriverParts {
-        shape: Shape::Custom(Box::new(shape)),
+        shape: Box::new(shape),
         connection_id: "conn".into(),
         instance_id: "inst".into(),
         shared_config: h.shared.clone(),
@@ -1409,7 +1409,7 @@ async fn a_filtered_queue_message_is_still_acknowledged_after_the_tick() {
         acked: Arc::clone(&acked),
     };
     let d = Driver::new(DriverParts {
-        shape: Shape::Custom(Box::new(shape)),
+        shape: Box::new(shape),
         connection_id: "conn".into(),
         instance_id: "inst".into(),
         shared_config: h.shared.clone(),
@@ -1670,7 +1670,7 @@ async fn the_window_deadline_flushes_a_partial_batch_before_the_next_row_arrives
     acc.window_ms = 200;
     set_bounds(&h, acc, OversizePolicy::default());
     let d = Arc::new(Driver::new(DriverParts {
-        shape: Shape::Custom(Box::new(shape)),
+        shape: Box::new(shape),
         connection_id: "conn".into(),
         instance_id: "inst".into(),
         shared_config: h.shared.clone(),
@@ -1891,7 +1891,7 @@ async fn the_window_is_passed_to_incremental_units_and_withheld_from_dumps() {
         seen: Arc::clone(&seen),
     };
     let d = Driver::new(DriverParts {
-        shape: Shape::Custom(Box::new(spy)),
+        shape: Box::new(spy),
         connection_id: "conn".into(),
         instance_id: "inst".into(),
         shared_config: h.shared.clone(),

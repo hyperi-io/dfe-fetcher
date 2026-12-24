@@ -36,7 +36,6 @@ description: |-
   - `cursor.directory` -- cursor store created at startup
   - `scheduler.max_concurrent_fetches` -- semaphore created at startup
   - `dlq.*` -- DLQ created at startup
-  - `buffer.*` -- memory guard created at startup
   - `rest_client.*` -- the REST client and credential exchange client are
     built at startup
 type: object
@@ -224,12 +223,6 @@ properties:
         acks: null
         retries: null
       librdkafka_overrides: {}
-  buffer:
-    description: Buffer and memory configuration.
-    $ref: "#/$defs/BufferConfig"
-    default:
-      memory_limit: 0
-      pressure_threshold: 0.8
   metrics:
     description: Metrics configuration.
     $ref: "#/$defs/MetricsConfig"
@@ -7132,23 +7125,6 @@ $defs:
         format: uint32
         minimum: 0
         default: null
-  BufferConfig:
-    description: Buffer and memory configuration.
-    type: object
-    properties:
-      memory_limit:
-        description: |-
-          Memory guard limit in bytes. 0 auto-detects 85% of the cgroup limit (of
-          system memory outside a cgroup), or cgroup v2 `memory.high` when that is lower.
-        type: integer
-        format: uint
-        minimum: 0
-        default: 0
-      pressure_threshold:
-        description: Memory pressure threshold (0.0-1.0).
-        type: number
-        format: double
-        default: 0.8
   MetricsConfig:
     description: Metrics configuration.
     type: object

@@ -23,7 +23,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use dfe_fetcher::config::{Config, SharedConfig};
-use dfe_fetcher::driver::{Driver, DriverParts, Shape};
+use dfe_fetcher::driver::{Driver, DriverParts};
 use dfe_fetcher::emit::Emitter;
 use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::output::OutputManager;
@@ -79,7 +79,7 @@ fn harness(instance_yaml: &str) -> Harness {
 
 fn driver(h: &Harness, shape: FileShape, checkpoints: Arc<dyn CursorStore>) -> Driver {
     Driver::new(DriverParts {
-        shape: Shape::File(Box::new(shape)),
+        shape: Box::new(shape),
         connection_id: "app".into(),
         instance_id: "inst".into(),
         shared_config: h.shared.clone(),
@@ -192,9 +192,7 @@ async fn tailed_lines_land_incrementally_and_offsets_are_committed_after_the_ack
         .collect();
     assert_eq!(ns, [1, 2, 3, 4]);
     assert_eq!(frames[0].1["_source_fetcher"], "app.logs");
-    if let Shape::File(shape) = &d.shape() {
-        shape.stop().await;
-    }
+    d.shape().stop().await;
 }
 
 /// A cursor store whose next write fails once, so a tick fails AFTER its
@@ -304,9 +302,7 @@ async fn a_failed_tick_loses_no_lines_on_the_next_tick_of_the_same_driver() {
         panic!("line offsets");
     };
     assert_eq!(files[0].1, 32, "offset just past the fourth line");
-    if let Shape::File(shape) = &d.shape() {
-        shape.stop().await;
-    }
+    d.shape().stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -325,9 +321,7 @@ async fn a_restart_resumes_from_the_committed_offsets_and_a_rotation_loses_nothi
     let first_shape = FileShape::from_instance(&instance, "app", &lease).unwrap();
     let first = driver(&h, first_shape, Arc::clone(&store));
     assert_eq!(first.run_tick(None).await.expect("tick 1").rows, 2);
-    if let Shape::File(shape) = &first.shape() {
-        shape.stop().await;
-    }
+    first.shape().stop().await;
     drop(first);
 
     // Rotate while nothing is running, then restart over the same store and
@@ -344,9 +338,7 @@ async fn a_restart_resumes_from_the_committed_offsets_and_a_rotation_loses_nothi
         "the rotated file's tail and the new file's start"
     );
     assert_eq!(second.run_tick(None).await.expect("tick 3").rows, 0);
-    if let Shape::File(shape) = &second.shape() {
-        shape.stop().await;
-    }
+    second.shape().stop().await;
 
     let frames = landed(&h.transport).await;
     let mut texts: Vec<String> = frames.iter().map(|(_, v)| v.to_string()).collect();
@@ -433,9 +425,7 @@ async fn an_autoparsed_tail_lands_the_lines_a_format_takes_as_their_fields() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        if let Shape::File(shape) = &d.shape() {
-            shape.stop().await;
-        }
+        d.shape().stop().await;
         let frames = landed(&h.transport).await;
         assert_eq!(frames.len(), 2, "{decoder} {block}: {frames:?}");
         for ((_, row), (field, value)) in frames.iter().zip(want) {
@@ -470,9 +460,7 @@ async fn a_tail_with_no_data_dir_checkpoints_under_the_cursor_directory() {
     let d = driver(&h, shape, Arc::clone(&store));
 
     assert_eq!(d.run_tick(None).await.expect("tick 1").rows, 2);
-    if let Shape::File(shape) = &d.shape() {
-        shape.stop().await;
-    }
+    d.shape().stop().await;
     assert!(
         cursors
             .join("inst.app.logs.tail")

@@ -39,6 +39,9 @@ async fn test_startup_orchestrator_boots_with_default_config() {
     let result = Box::pin(dfe_fetcher::pipeline::Orchestrator::new(
         config,
         metrics,
+        std::sync::Arc::new(scalo::memory::MemoryGuard::new(
+            scalo::memory::MemoryGuardConfig::default(),
+        )),
         shutdown.clone(),
     ))
     .await;

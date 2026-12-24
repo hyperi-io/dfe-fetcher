@@ -47,7 +47,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use dfe_fetcher::config::{Config, OutputConfig, OutputType, SharedConfig};
-use dfe_fetcher::driver::{Driver, DriverParts, Shape};
+use dfe_fetcher::driver::{Driver, DriverParts};
 use dfe_fetcher::emit::Emitter;
 use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::output::OutputManager;
@@ -257,11 +257,11 @@ async fn self_hosted_assets_dump_reaches_kafka_and_rebuilds_to_the_export_count(
     );
     let connection_id = "runzero_self_hosted";
     let driver = Driver::new(DriverParts {
-        shape: Shape::Rest(Box::new(shape(
+        shape: Box::new(shape(
             &shipped_profile(),
             &self_hosted_export_token(&["assets"]),
             connection_id,
-        ))),
+        )),
         connection_id: connection_id.into(),
         instance_id: "e2e".into(),
         shared_config: shared.clone(),

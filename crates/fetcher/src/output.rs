@@ -1868,17 +1868,21 @@ mod tests {
         // to the host the test runs on.
         let destinations =
             "  destinations:\n    loader:\n      grpc:\n        endpoint: http://127.0.0.1:1\n";
-        let parse = |yaml: String, memory_limit: usize| {
+        let parse = |yaml: String| {
             let (mut config, _) = Config::parse_yaml(&yaml, "fetcher.yaml").expect("config");
             config.dlq.enabled = false;
-            config.buffer.memory_limit = memory_limit;
             config.output.validate_routes().expect("accepted");
             config
         };
-        for (memory_limit, pressured) in [(usize::MAX, false), (1, true)] {
+        for (limit_bytes, pressured) in [(u64::MAX, false), (1, true)] {
+            let guard = scalo::memory::MemoryGuard::new(scalo::memory::MemoryGuardConfig {
+                limit_bytes,
+                ..Default::default()
+            });
             let orchestrator = Box::pin(crate::pipeline::Orchestrator::new(
-                parse(format!("output:\n{destinations}"), memory_limit),
+                parse(format!("output:\n{destinations}")),
                 Arc::new(crate::metrics::Metrics::new()),
+                Arc::new(guard),
                 tokio_util::sync::CancellationToken::new(),
             ))
             .await

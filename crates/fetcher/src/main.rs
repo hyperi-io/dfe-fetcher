@@ -33,7 +33,7 @@ use tracing::{debug, error, info, warn};
 
 use dfe_fetcher::config::{Config, derive_instance_id, reload_config, unset_instance_id_warning};
 use dfe_fetcher::cursor;
-use dfe_fetcher::driver::{Driver, DriverParts, Shape};
+use dfe_fetcher::driver::{Driver, DriverParts, rest_source};
 use dfe_fetcher::emit::Emitter;
 use dfe_fetcher::intakes::Intakes;
 use dfe_fetcher::metrics::Metrics;
@@ -159,6 +159,10 @@ impl ServiceApp for App {
         Box::pin(run_fetcher_service(&self.common, config, runtime))
             .await
             .map_err(|e| CliError::Service(e.to_string()))
+    }
+
+    fn scaling_components(&self, _config: &Config) -> Vec<ScalingComponent> {
+        scaling_components()
     }
 
     fn register_metrics(&self, manager: &scalo::metrics::MetricsManager) {
@@ -333,7 +337,7 @@ impl SourceFactory for DriverFactory {
                     &instance,
                     dfe_fetcher::profiles::shipped(),
                 )?;
-                Shape::for_rest_instance(
+                rest_source(
                     &profile,
                     &instance,
                     id,
@@ -341,10 +345,10 @@ impl SourceFactory for DriverFactory {
                     &self.exchange_clients,
                 )?
             }
-            SourceKind::Db(instance) => Shape::Db(Box::new(
+            SourceKind::Db(instance) => Box::new(
                 DbShape::from_instance(&instance, id, &lease)
                     .map_err(|e| anyhow::anyhow!("sources.db.{id}: {e}"))?,
-            )),
+            ),
             SourceKind::File(instance) => {
                 let instance = cursor::with_default_tail_data_dirs(
                     &instance,
@@ -352,10 +356,10 @@ impl SourceFactory for DriverFactory {
                     &self.instance_id,
                     id,
                 );
-                Shape::File(Box::new(
+                Box::new(
                     FileShape::from_instance(&instance, id, &lease)
                         .map_err(|e| anyhow::anyhow!("sources.file.{id}: {e}"))?,
-                ))
+                )
             }
         };
         // A scheduled source's cursor advances only once its records are delivered.
@@ -440,18 +444,11 @@ async fn run_fetcher_service(
     let orchestrator = Box::pin(Orchestrator::new(
         config.clone(),
         metrics.clone(),
+        Arc::clone(&runtime.memory_guard),
         shutdown_token.clone(),
     ))
     .await?;
     let pipeline_state = orchestrator.state();
-
-    // Build scaling pressure calculator for KEDA autoscaling with fetcher-specific components.
-    // The ServiceRuntime's scaling field (if any) uses generic components; we create one
-    // with fetcher-specific weights for buffer depth, transport errors, and memory.
-    let scaling_pressure = Arc::new(scalo::scaling::ScalingPressure::new(
-        config.scaling.clone(),
-        scaling_components(),
-    ));
 
     // Start config hot-reload
     // Keep handle alive for entire application lifetime (dropping stops the reloader)
@@ -496,15 +493,9 @@ async fn run_fetcher_service(
         handle
     };
 
-    // Spawn periodic scaling pressure update into the `ScalingPressure` engine
-    // served at `/scaling/pressure`.
-    // We feed that single engine its weighted components (buffer depth + memory)
-    // and the outbound-circuit gate. The fetcher's domain signals
-    // (fetch_pressure / throttle_ratio) remain emitted as gauges by the metrics
-    // module for direct Prometheus/KEDA scraping; they are no longer pushed to a
-    // separate engine cell (that cell no longer exists). See update_rate_gauge.
-    {
-        let scaling = Arc::clone(&scaling_pressure);
+    // Feed the runtime's `/scaling/pressure` once a second with the buffered
+    // bytes, the memory guard and the outbound circuit.
+    if let Some(scaling) = runtime.scaling.clone() {
         let state = Arc::clone(&pipeline_state);
         let engine_metrics = Arc::clone(&metrics);
         let shutdown = shutdown_token.clone();
@@ -531,9 +522,8 @@ async fn run_fetcher_service(
         });
     }
 
-    // Wire readiness and scaling into ServiceRuntime's MetricsManager.
-    // The server is already started by run_app() -- we only add the readiness
-    // check and scaling pressure callbacks here.
+    // The server is already started by run_app(), so only the readiness check
+    // is added here.
     {
         let ready_state = Arc::clone(&pipeline_state);
         // probe_ready, not is_ready: the probe must not fail this pod for an
@@ -541,10 +531,7 @@ async fn run_fetcher_service(
         runtime
             .metrics
             .set_readiness_check(move || ready_state.probe_ready());
-        runtime
-            .metrics
-            .set_scaling_pressure(Arc::clone(&scaling_pressure));
-        debug!("Metrics readiness and scaling pressure wired");
+        debug!("Metrics readiness wired");
     }
 
     // Derive instance identity for cursor isolation
@@ -771,7 +758,7 @@ mod tests {
     }
 
     /// An idle fetcher reads near 0 and a buffer that fills the guard's limit
-    /// reads the component's full 40, whatever `buffer.memory_limit` is.
+    /// reads the component's full 40, whatever `memory.limit_bytes` is.
     #[test]
     fn buffer_depth_pressure_follows_the_guard_limit() {
         let cases: [(&str, u64, u64, f64); 5] = [
@@ -795,6 +782,35 @@ mod tests {
             let got = pressure.calculate();
             assert!((got - expected).abs() < 1e-9, "{name}: {got} != {expected}");
         }
+    }
+
+    /// The runtime builds the pipeline's guard from `memory`, so the file's
+    /// limit has to reach it through the cascade. Nextest gives each test its
+    /// own process, and the cascade is set once a process.
+    #[test]
+    fn the_memory_limit_in_the_file_reaches_the_pipelines_guard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fetcher.yaml");
+        std::fs::write(&path, "memory:\n  limit_bytes: 123456789\n").expect("write config");
+        let path = path.to_str().expect("utf-8 path");
+        let app = App::parse_from(["dfe-fetcher", "--config", path]);
+        scalo::config::setup(app.common_args().to_config_options(app.env_prefix()))
+            .expect("cascade sets up");
+        let config = app.load_config(Some(path)).expect("config loads");
+        assert_eq!(config.unknown_keys, [] as [String; 0]);
+        // What `ServiceRuntime::build` does for `runtime.memory_guard`.
+        let guard = Arc::new(scalo::memory::MemoryGuard::new(
+            scalo::memory::MemoryGuardConfig::from_cascade().expect("memory section"),
+        ));
+        let state = dfe_fetcher::pipeline::PipelineState::new(
+            dfe_fetcher::config::SharedConfig::new(config),
+            Arc::new(Metrics::new()),
+            None,
+            CancellationToken::new(),
+        )
+        .expect("pipeline state")
+        .with_memory_guard(guard);
+        assert_eq!(state.memory_guard().limit_bytes(), 123_456_789);
     }
 
     /// `metrics-manifest` builds a bare manager and calls `register_metrics`,

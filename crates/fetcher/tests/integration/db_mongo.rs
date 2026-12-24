@@ -27,7 +27,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use dfe_fetcher::config::{Config, SharedConfig};
-use dfe_fetcher::driver::{Driver, DriverParts, Shape};
+use dfe_fetcher::driver::{Driver, DriverParts};
 use dfe_fetcher::emit::Emitter;
 use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::output::OutputManager;
@@ -117,7 +117,7 @@ fn harness(instance_yaml: &str) -> Harness {
 
 fn driver(h: &Harness, shape: DbShape, checkpoints: Option<Arc<dyn CursorStore>>) -> Driver {
     Driver::new(DriverParts {
-        shape: Shape::Db(Box::new(shape)),
+        shape: Box::new(shape),
         connection_id: "inv".into(),
         instance_id: "inst".into(),
         shared_config: h.shared.clone(),

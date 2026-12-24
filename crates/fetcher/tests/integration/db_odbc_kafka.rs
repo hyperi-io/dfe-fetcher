@@ -23,7 +23,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use dfe_fetcher::config::{Config, OutputConfig, OutputType, SharedConfig};
-use dfe_fetcher::driver::{Driver, DriverParts, Shape};
+use dfe_fetcher::driver::{Driver, DriverParts};
 use dfe_fetcher::emit::Emitter;
 use dfe_fetcher::metrics::Metrics;
 use dfe_fetcher::output::OutputManager;
@@ -96,7 +96,7 @@ async fn a_postgres_dump_reaches_kafka_and_a_consumer_rebuilds_it_by_snapshot_id
     let lease: Arc<dyn Lease> = Arc::new(NoLease);
     let shape = DbShape::from_instance(&instance, "pg", &lease).expect("shape");
     let driver = Driver::new(DriverParts {
-        shape: Shape::Db(Box::new(shape)),
+        shape: Box::new(shape),
         connection_id: "pg".into(),
         instance_id: "inst".into(),
         shared_config: shared.clone(),

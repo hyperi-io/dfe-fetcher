@@ -924,8 +924,10 @@ kafka:
 # =============================================================================
 # Buffer / Memory -- REQUIRES RESTART
 # =============================================================================
-buffer:
-  memory_limit: 0             # 0 = auto-detect: https://github.com/hyperi-io/scalo-rs/blob/main/docs/runtime/memory.md
+# The memory guard, sized by the runtime. Env:
+# DFE_FETCHER_MEMORY_LIMIT_BYTES and DFE_FETCHER_MEMORY_PRESSURE_THRESHOLD.
+memory:
+  limit_bytes: 0              # 0 = auto-detect: https://github.com/hyperi-io/scalo-rs/blob/main/docs/runtime/memory.md
   pressure_threshold: 0.8
 
 # =============================================================================

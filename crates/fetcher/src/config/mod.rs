@@ -93,7 +93,6 @@ pub type SharedConfig = scalo::config::shared::SharedConfig<Config>;
 /// - `cursor.directory` -- cursor store created at startup
 /// - `scheduler.max_concurrent_fetches` -- semaphore created at startup
 /// - `dlq.*` -- DLQ created at startup
-/// - `buffer.*` -- memory guard created at startup
 /// - `rest_client.*` -- the REST client and credential exchange client are
 ///   built at startup
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -113,9 +112,6 @@ pub struct Config {
 
     /// Kafka producer configuration (output).
     pub kafka: KafkaConfig,
-
-    /// Buffer and memory configuration.
-    pub buffer: BufferConfig,
 
     /// Metrics configuration.
     pub metrics: MetricsConfig,
@@ -330,7 +326,6 @@ impl Default for Config {
             extractors: ExtractorsConfig::default(),
             ingest: IngestConfig::default(),
             kafka: KafkaConfig::default(),
-            buffer: BufferConfig::default(),
             metrics: MetricsConfig::default(),
             dlq: default_dlq(),
             config_reload_secs: 0,
@@ -504,7 +499,6 @@ impl Config {
         registry::register("extractors", &self.extractors);
         registry::register("ingest", &self.ingest);
         registry::register("kafka", &self.kafka);
-        registry::register("buffer", &self.buffer);
         registry::register("metrics", &self.metrics);
         registry::register("dlq", &self.dlq);
         registry::register("output", &self.output);
@@ -589,13 +583,6 @@ impl Config {
                  off the network (the chart's Service and the Prometheus scrape annotations \
                  are what expose it)."
                     .into(),
-            ));
-        }
-
-        // Validate buffer config
-        if self.buffer.pressure_threshold < 0.0 || self.buffer.pressure_threshold > 1.0 {
-            return Err(Error::Config(
-                "buffer.pressure_threshold must be between 0.0 and 1.0".into(),
             ));
         }
 
@@ -1324,14 +1311,6 @@ impl ApplyFlatEnv for Config {
         // Topic suffix
         if let Some(v) = flat_env::flat_env_string(prefix, "TOPIC_SUFFIX") {
             self.kafka.topic_suffix = v;
-        }
-
-        // Buffer / memory
-        if let Some(v) = flat_env::flat_env_parsed::<usize>(prefix, "MEMORY_LIMIT") {
-            self.buffer.memory_limit = v;
-        }
-        if let Some(v) = flat_env::flat_env_parsed::<f64>(prefix, "PRESSURE_THRESHOLD") {
-            self.buffer.pressure_threshold = v;
         }
 
         // Metrics
@@ -5005,31 +4984,6 @@ pub struct ProducerConfig {
 }
 
 // =============================================================================
-// Buffer configuration
-// =============================================================================
-
-/// Buffer and memory configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default)]
-pub struct BufferConfig {
-    /// Memory guard limit in bytes. 0 auto-detects 85% of the cgroup limit (of
-    /// system memory outside a cgroup), or cgroup v2 `memory.high` when that is lower.
-    pub memory_limit: usize,
-
-    /// Memory pressure threshold (0.0-1.0).
-    pub pressure_threshold: f64,
-}
-
-impl Default for BufferConfig {
-    fn default() -> Self {
-        Self {
-            memory_limit: 0,
-            pressure_threshold: 0.8,
-        }
-    }
-}
-
-// =============================================================================
 // Metrics configuration
 // =============================================================================
 
@@ -5415,14 +5369,6 @@ mod tests {
         assert!(config.validate().is_ok());
     }
 
-    #[test]
-    fn test_invalid_pressure_threshold() {
-        let mut config = Config::default();
-        config.kafka.brokers = vec!["localhost:9092".to_string()];
-        config.buffer.pressure_threshold = 1.5;
-        assert!(config.validate().is_err());
-    }
-
     /// A zero interval or concurrency is refused at load, naming its key: a
     /// zero interval re-fetches without pause, a zero-period container timer
     /// panics the process, and no permit means no source ever fetches.
@@ -5680,15 +5626,6 @@ mod tests {
             Config::parse_yaml("default_org_id: ''\n", "fetcher.yaml").expect("config");
         let err = config.validate().expect_err("an empty default is refused");
         assert!(err.to_string().contains("default_org_id"), "{err}");
-    }
-
-    #[test]
-    fn test_env_override_memory_limit() {
-        with_env(&[("DFE_FETCHER_MEMORY_LIMIT", "1073741824")], || {
-            let mut config = Config::default();
-            config.apply_flat_env("DFE_FETCHER");
-            assert_eq!(config.buffer.memory_limit, 1_073_741_824);
-        });
     }
 
     #[test]
@@ -6123,17 +6060,6 @@ mod tests {
         assert!(
             err.contains("kafka brokers required"),
             "Expected kafka brokers error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_validate_negative_pressure_threshold() {
-        let mut cfg = valid_config();
-        cfg.buffer.pressure_threshold = -0.1;
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("pressure_threshold"),
-            "Expected pressure_threshold error, got: {err}"
         );
     }
 
@@ -7223,19 +7149,6 @@ sources:
     }
 
     #[test]
-    fn test_env_override_pressure_threshold() {
-        with_env(&[("DFE_FETCHER_PRESSURE_THRESHOLD", "0.65")], || {
-            let mut cfg = Config::default();
-            cfg.apply_flat_env("DFE_FETCHER");
-            assert!(
-                (cfg.buffer.pressure_threshold - 0.65).abs() < f64::EPSILON,
-                "Expected 0.65, got: {}",
-                cfg.buffer.pressure_threshold
-            );
-        });
-    }
-
-    #[test]
     fn test_env_override_multiple_vars_simultaneously() {
         with_env(
             &[
@@ -7317,7 +7230,6 @@ sources:
         cfg.scheduler.max_concurrent_fetches = 8;
         cfg.kafka.client_id = "roundtrip-test".to_string();
         cfg.kafka.topic_suffix = "_test".to_string();
-        cfg.buffer.pressure_threshold = 0.75;
         cfg.sources.aws.enabled = true;
         cfg.sources.aws.region = "ap-southeast-2".to_string();
         cfg.cursor.default_window_hours = 4;
@@ -7343,10 +7255,6 @@ sources:
         assert_eq!(restored.kafka.client_id, cfg.kafka.client_id);
         assert_eq!(restored.kafka.topic_suffix, cfg.kafka.topic_suffix);
         assert_eq!(restored.kafka.brokers, cfg.kafka.brokers);
-        assert!(
-            (restored.buffer.pressure_threshold - cfg.buffer.pressure_threshold).abs()
-                < f64::EPSILON
-        );
         assert_eq!(restored.sources.aws.enabled, cfg.sources.aws.enabled);
         assert_eq!(restored.sources.aws.region, cfg.sources.aws.region);
         assert_eq!(

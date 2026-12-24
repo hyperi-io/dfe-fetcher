@@ -8,7 +8,7 @@
 
 //! The driver.
 //!
-//! One [`Driver`] per connection wraps a [`Shape`] and is what the scheduler
+//! One [`Driver`] per connection wraps a [`RowSource`] and is what the scheduler
 //! ticks. A tick runs every unit of the shape through one loop: admission
 //! gate, lazily pulled rows, the deployment's nested-JSON unwrap, the
 //! snapshot envelope for a dump, oversize stubs, the compiled rules (filter,
@@ -50,10 +50,8 @@ use dfe_fetcher_core::envelope::{OversizePolicy, Snapshot};
 use dfe_fetcher_core::metric_names;
 use dfe_fetcher_core::rules::{Routed, RowRules, Verdict};
 use dfe_fetcher_core::{
-    FetchWindow, Mark, Row, RowSource, RowStream, SourceMaturity, TickCtx, TickReport, UnitSpec,
+    FetchWindow, Mark, Row, RowSource, SourceMaturity, TickCtx, TickReport, UnitSpec,
 };
-use dfe_fetcher_db::DbShape;
-use dfe_fetcher_file::FileShape;
 use dfe_fetcher_rest::{ExchangeClients, HttpClient, RestShape};
 
 use crate::config::{Config, SharedConfig};
@@ -94,118 +92,26 @@ fn halve(window: &FetchWindow) -> Option<(FetchWindow, FetchWindow)> {
     ))
 }
 
-/// The runtime-selected shape of a connection.
-pub enum Shape {
-    /// A declarative REST profile bound to an instance.
-    Rest(Box<RestShape>),
-    /// A database instance: its stores dumped or tailed on one engine.
-    Db(Box<DbShape>),
-    /// A file instance: its units dumped by glob or tailed.
-    File(Box<FileShape>),
-    /// A Rust shape on the framework's primitives.
-    Custom(Box<dyn RowSource>),
-}
-
-impl Shape {
-    /// The shape a REST instance runs on: the queue shape when its profile
-    /// declares a queue unit, the REST shape otherwise.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`dfe_fetcher_core::Error::Config`] with the field for
-    /// anything the profile or the instance gets wrong.
-    pub fn for_rest_instance(
-        profile: &dfe_fetcher_rest::profile::RestProfile,
-        instance: &dfe_fetcher_rest::profile::RestInstance,
-        connection_id: &str,
-        client: HttpClient,
-        exchange: &Arc<ExchangeClients>,
-    ) -> dfe_fetcher_core::Result<Self> {
-        let rest = RestShape::from_instance(profile, instance, connection_id, client, exchange)?;
-        if profile.is_queue() {
-            let queue = dfe_fetcher_rest::shape::queue::QueueShape::new(rest)?;
-            return Ok(Shape::Custom(Box::new(queue)));
-        }
-        Ok(Shape::Rest(Box::new(rest)))
+/// The shape a REST instance runs on: the queue shape when its profile
+/// declares a queue unit, the REST shape otherwise.
+///
+/// # Errors
+///
+/// Returns [`dfe_fetcher_core::Error::Config`] with the field for anything the
+/// profile or the instance gets wrong.
+pub fn rest_source(
+    profile: &dfe_fetcher_rest::profile::RestProfile,
+    instance: &dfe_fetcher_rest::profile::RestInstance,
+    connection_id: &str,
+    client: HttpClient,
+    exchange: &Arc<ExchangeClients>,
+) -> dfe_fetcher_core::Result<Box<dyn RowSource>> {
+    let rest = RestShape::from_instance(profile, instance, connection_id, client, exchange)?;
+    if profile.is_queue() {
+        let queue = dfe_fetcher_rest::shape::queue::QueueShape::new(rest)?;
+        return Ok(Box::new(queue));
     }
-}
-
-impl RowSource for Shape {
-    fn name(&self) -> &str {
-        match self {
-            Shape::Rest(s) => s.name(),
-            Shape::Db(s) => s.name(),
-            Shape::File(s) => s.name(),
-            Shape::Custom(s) => s.name(),
-        }
-    }
-
-    fn maturity(&self) -> SourceMaturity {
-        match self {
-            Shape::Rest(s) => s.maturity(),
-            Shape::Db(s) => s.maturity(),
-            Shape::File(s) => s.maturity(),
-            Shape::Custom(s) => s.maturity(),
-        }
-    }
-
-    fn units(&self) -> &[UnitSpec] {
-        match self {
-            Shape::Rest(s) => s.units(),
-            Shape::Db(s) => s.units(),
-            Shape::File(s) => s.units(),
-            Shape::Custom(s) => s.units(),
-        }
-    }
-
-    fn window_delay(&self) -> Duration {
-        match self {
-            Shape::Rest(s) => s.window_delay(),
-            Shape::Db(s) => s.window_delay(),
-            Shape::File(s) => s.window_delay(),
-            Shape::Custom(s) => s.window_delay(),
-        }
-    }
-
-    fn window_overlap(&self) -> Duration {
-        match self {
-            Shape::Rest(s) => s.window_overlap(),
-            Shape::Db(s) => s.window_overlap(),
-            Shape::File(s) => s.window_overlap(),
-            Shape::Custom(s) => s.window_overlap(),
-        }
-    }
-
-    fn rows<'a>(&'a self, tick: TickCtx<'a>) -> RowStream<'a> {
-        match self {
-            Shape::Rest(s) => s.rows(tick),
-            Shape::Db(s) => s.rows(tick),
-            Shape::File(s) => s.rows(tick),
-            Shape::Custom(s) => s.rows(tick),
-        }
-    }
-
-    fn ack<'a>(
-        &'a self,
-        unit: &'a UnitSpec,
-        ids: Vec<Box<str>>,
-    ) -> futures::future::BoxFuture<'a, dfe_fetcher_core::Result<()>> {
-        match self {
-            Shape::Rest(s) => s.ack(unit, ids),
-            Shape::Db(s) => s.ack(unit, ids),
-            Shape::File(s) => s.ack(unit, ids),
-            Shape::Custom(s) => s.ack(unit, ids),
-        }
-    }
-
-    fn probe(&self) -> futures::future::BoxFuture<'_, dfe_fetcher_core::Result<()>> {
-        match self {
-            Shape::Rest(s) => s.probe(),
-            Shape::Db(s) => s.probe(),
-            Shape::File(s) => s.probe(),
-            Shape::Custom(s) => s.probe(),
-        }
-    }
+    Ok(Box::new(rest))
 }
 
 /// The memory guard as the batcher's lease.
@@ -231,7 +137,7 @@ fn gate_over(source: &'static str, pressure: Arc<UnifiedPressure>) -> InboundGat
 /// Everything a driver is built from.
 pub struct DriverParts {
     /// The shape.
-    pub shape: Shape,
+    pub shape: Box<dyn RowSource>,
     /// Connection id: cursor key, metric label, `_source_fetcher` prefix.
     pub connection_id: String,
     /// The fetcher instance, the first half of every cursor key.
@@ -334,7 +240,7 @@ impl<'a> UnitStamps<'a> {
 
 /// One connection of one source, as the scheduler ticks it.
 pub struct Driver {
-    shape: Shape,
+    shape: Box<dyn RowSource>,
     connection_id: String,
     name: &'static str,
     instance_id: String,
@@ -414,29 +320,23 @@ impl Driver {
     /// The shape itself, for a caller that must stop what it runs (a file
     /// tailer's background task) before the driver is dropped.
     #[must_use]
-    pub fn shape(&self) -> &Shape {
-        &self.shape
+    pub fn shape(&self) -> &dyn RowSource {
+        self.shape.as_ref()
     }
 
     /// Stop what the shape runs in the background and wait for it to finish.
     ///
     /// A file tailer writes its final checkpoint, including the last
-    /// acknowledged tick, which only the driver's checkpoint store holds. A
-    /// custom shape runs its own [`RowSource::stop`], and a REST or database
-    /// shape runs nothing between ticks. Safe to call again.
+    /// acknowledged tick, which only the driver's checkpoint store holds. Safe
+    /// to call again.
     pub async fn stop(&self) {
-        let shape = match &self.shape {
-            Shape::File(shape) => shape,
-            Shape::Custom(source) => return source.stop().await,
-            Shape::Rest(_) | Shape::Db(_) => return,
-        };
         let mut committed = HashMap::new();
-        for unit in shape.units() {
+        for unit in self.shape.units() {
             if let Some(checkpoint) = self.load_checkpoint(unit).await {
                 committed.insert(unit.name.to_string(), checkpoint);
             }
         }
-        shape.stop_at(&committed).await;
+        self.shape.stop_at(&committed).await;
     }
 
     /// The connection id.
@@ -1108,6 +1008,7 @@ impl Driver {
 mod tests {
     use super::*;
 
+    use dfe_fetcher_core::RowStream;
     use futures::future::BoxFuture;
     use scalo::memory::{MemoryGuardConfig, UsageSource};
     use scalo::transport::{GrpcConfig, GrpcTransport, TransportReceiver};
@@ -1228,10 +1129,10 @@ mod tests {
         ));
         let accumulate = AccumulateConfig::default();
         Driver::new(DriverParts {
-            shape: Shape::Custom(Box::new(Fixed {
+            shape: Box::new(Fixed {
                 units: vec![unit],
                 rows,
-            })),
+            }),
             connection_id: "conn".into(),
             instance_id: "inst".into(),
             shared_config: shared,
@@ -1629,7 +1530,7 @@ mod tests {
         shared.update(live);
         let acked = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let d = Driver::new(DriverParts {
-            shape: Shape::Custom(Box::new(Acking {
+            shape: Box::new(Acking {
                 units: vec![unit],
                 rows: vec![
                     marked(r#"[{"id":"a"},{"id":"b"}]"#, "split"),
@@ -1637,7 +1538,7 @@ mod tests {
                     marked("{\"id\":\"c\"}\n{\"id\":\"d\"}", "ndjson"),
                 ],
                 acked: Arc::clone(&acked),
-            })),
+            }),
             connection_id: "conn".into(),
             instance_id: "inst".into(),
             shared_config: shared,
@@ -1799,14 +1700,14 @@ mod tests {
         ));
         let accumulate = AccumulateConfig::default();
         let d = Driver::new(DriverParts {
-            shape: Shape::Custom(Box::new(Fixed {
+            shape: Box::new(Fixed {
                 units: vec![UnitSpec::new(
                     "events",
                     UnitShape::Incremental,
                     "okta-audit",
                 )],
                 rows: Vec::new(),
-            })),
+            }),
             connection_id: "braked".into(),
             instance_id: "inst".into(),
             shared_config: shared,
@@ -1864,11 +1765,11 @@ mod tests {
             mark: Some(Mark::Ack(id.into())),
         };
         let d = Driver::new(DriverParts {
-            shape: Shape::Custom(Box::new(Acking {
+            shape: Box::new(Acking {
                 units: vec![unit],
                 rows: ["a", "b", "c", "d", "e"].map(mark_only).to_vec(),
                 acked: Arc::clone(&acked),
-            })),
+            }),
             connection_id: "conn".into(),
             instance_id: "inst".into(),
             shared_config: shared,

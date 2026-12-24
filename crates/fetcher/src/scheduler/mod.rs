@@ -1042,7 +1042,7 @@ mod tests {
     use futures::StreamExt;
     use futures::future::BoxFuture;
 
-    use crate::driver::{DriverParts, Shape};
+    use crate::driver::{DriverParts, rest_source};
     use crate::emit::Emitter;
     use crate::metrics::recorded::Recorder;
     use crate::pipeline::PipelineState;
@@ -1244,7 +1244,7 @@ mod tests {
             None,
         ));
         Driver::new(DriverParts {
-            shape: Shape::Custom(source),
+            shape: source,
             connection_id: connection_id.to_owned(),
             instance_id: "inst".into(),
             shared_config: shared.clone(),
@@ -2671,7 +2671,7 @@ mod tests {
             server.uri()
         ), "profile.yaml", scalo::yaml::Profile::Config)
         .expect("instance");
-        let shape = Shape::for_rest_instance(
+        let shape = rest_source(
             &profile,
             &instance,
             "counted",
@@ -2685,7 +2685,7 @@ mod tests {
         let manager = scalo::metrics::MetricsManager::new("dfe_fetcher_test_api_errors");
         let metrics = Arc::new(Metrics::with_dfe(&manager));
         let shared = SharedConfig::new(test_config_no_jitter());
-        let driver = driver_over(&shared, &metrics, "counted", Box::new(shape));
+        let driver = driver_over(&shared, &metrics, "counted", shape);
         let scheduler = Scheduler::new(
             &SchedulerConfig {
                 default_interval_secs: 1,
@@ -3610,13 +3610,13 @@ mod tests {
         ));
         let asked_again = Arc::new(AtomicU64::new(0));
         let held = Arc::new(Driver::new(DriverParts {
-            shape: Shape::Custom(Box::new(OneRowThenMore {
+            shape: Box::new(OneRowThenMore {
                 units: vec![
                     UnitSpec::new("first", UnitShape::Incremental, "t"),
                     UnitSpec::new("second", UnitShape::Incremental, "t"),
                 ],
                 asked_again: Arc::clone(&asked_again),
-            })),
+            }),
             connection_id: "held".into(),
             instance_id: "inst".into(),
             shared_config: shared.clone(),
