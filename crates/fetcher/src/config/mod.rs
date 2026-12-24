@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use dfe_fetcher_core::autoparse::explain_duplicate;
 use dfe_fetcher_core::batch::AccumulateConfig;
 use dfe_fetcher_core::envelope::OversizePolicy;
+use dfe_fetcher_core::tls::{PEM_IN_PATH, pem_in_a_path_field};
 use dfe_fetcher_db::DbInstance;
 use dfe_fetcher_file::FileInstance;
 use dfe_fetcher_rest::RestInstance;
@@ -517,6 +518,12 @@ impl Config {
     ///
     /// Returns an error naming the first contradictory or missing setting.
     pub fn validate(&self) -> Result<()> {
+        if let Some(field) = pem_in_a_path_field(&self.rest_client.tls) {
+            return Err(Error::Config(format!(
+                "rest_client.tls.{field}: {PEM_IN_PATH}"
+            )));
+        }
+
         // A missing broker or endpoint is a contradiction only once something
         // would send to it; with nothing to send, the config is valid but empty
         // of work and the idle gate holds it (main.rs `work_state`).
@@ -834,6 +841,12 @@ impl Config {
                 return Err(Error::Config(
                     "sources.db: every instance needs a non-empty id".into(),
                 ));
+            }
+            // A disabled section too: the loaded config is logged whole.
+            if let Some(field) = instance.tls.as_ref().and_then(pem_in_a_path_field) {
+                return Err(Error::Config(format!(
+                    "sources.db.{id}.tls.{field}: {PEM_IN_PATH}"
+                )));
             }
             if typed.contains(&id.as_str()) || self.sources.rest.contains_key(id) {
                 return Err(Error::Config(format!(
@@ -7697,6 +7710,33 @@ sources:
                     "{path}: Serialize"
                 );
             }
+        }
+    }
+
+    /// The same refusal for `rest_client.tls`, and for a disabled store's
+    /// section, which the loaded-config log line would otherwise print.
+    #[test]
+    fn pem_text_in_a_tls_path_field_fails_the_load_without_its_value() {
+        let pasted = std::path::PathBuf::from("-----BEGIN PRIVATE KEY-----\nMIIsecret\n");
+        let mut rest = Config::default();
+        rest.rest_client.tls.client_key_path = Some(pasted);
+        let mut disabled = Config::default();
+        disabled.sources.db.insert(
+            "ch".to_owned(),
+            scalo::yaml::from_str(
+                "enabled: false\nengine: clickhouse\nconnection_string: 'https://ch.example'\ntls: { ca_paths: \"-----BEGIN MIIsecret\" }\ntopic: t\n",
+                "config.yaml",
+                scalo::yaml::Profile::Config,
+            )
+            .expect("instance parses"),
+        );
+        for (config, want) in [
+            (rest, "rest_client.tls.client_key_path: "),
+            (disabled, "sources.db.ch.tls.ca_paths: "),
+        ] {
+            let err = config.validate().expect_err(want).to_string();
+            assert!(err.contains(want), "{err}");
+            assert!(!err.contains("MIIsecret"), "the value is printed: {err}");
         }
     }
 }

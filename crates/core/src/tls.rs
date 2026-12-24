@@ -9,6 +9,7 @@
 //! The TLS exception a client of a source reached over HTTPS takes by default.
 
 use std::ffi::OsString;
+use std::path::Path;
 use std::sync::Once;
 
 use scalo::crypto::{CryptoProfile, ExceptionAxis};
@@ -76,6 +77,28 @@ fn with_default(
         });
     }
     tls
+}
+
+/// What a path field holding PEM text is refused with.
+pub const PEM_IN_PATH: &str = "holds PEM text or a line break where a file path belongs";
+
+/// The path field of `tls` holding a PEM header or a line break, so the load
+/// can refuse it by name: an error naming the path would print a pasted key.
+#[must_use]
+pub fn pem_in_a_path_field(tls: &ClientTlsConfig) -> Option<&'static str> {
+    let pasted = |path: &Path| {
+        let text = path.to_string_lossy();
+        text.contains("-----BEGIN") || text.contains(['\n', '\r'])
+    };
+    if tls.ca_paths.iter().any(|path| pasted(path)) {
+        Some("ca_paths")
+    } else if tls.client_cert_path.as_deref().is_some_and(pasted) {
+        Some("client_cert_path")
+    } else if tls.client_key_path.as_deref().is_some_and(pasted) {
+        Some("client_key_path")
+    } else {
+        None
+    }
 }
 
 /// Which of `SSL_CERT_FILE` and `SSL_CERT_DIR` replace the OS roots, which is

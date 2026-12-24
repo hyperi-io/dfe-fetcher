@@ -6729,7 +6729,7 @@
           "default": ""
         },
         "tls": {
-          "description": "`clickhouse` only: scalo's client TLS section, as `rest_client.tls`\ntakes it, for an `https://` connection string. With only the stock OS\nroots trusted (no CA file, no `SSL_CERT_FILE` or `SSL_CERT_DIR`) and no\nexception named, the client takes `public-rest`. `server_name` is\nrefused. The other engines take TLS from the connection string.",
+          "description": "`clickhouse` only: scalo's client TLS section, as `rest_client.tls`\ntakes it, for an `https://` connection string. With only the stock OS\nroots trusted (no CA file, no `SSL_CERT_FILE` or `SSL_CERT_DIR`) and no\nexception named, the client takes `clickhouse-public`, which adds\n`secp256r1` to what `public-rest` adds. `server_name` is\nrefused. The other engines take TLS from the connection string.",
           "anyOf": [
             {
               "$ref": "#/$defs/ClientTlsConfig"

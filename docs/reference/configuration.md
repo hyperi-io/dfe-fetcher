@@ -137,14 +137,19 @@ sources:
 
 The profile is `cnsa2`. While the client trusts only the stock OS roots and names no exception, it takes one named `clickhouse-public`: `signatures: public_pki`, then `groups: x25519, secp256r1`. ClickHouse 24.8 and 25.3 exchange keys on `secp256r1` alone over HTTPS. The client offers TLS 1.3 only.
 
-A named CA drops that default, so an exception names what the server needs beyond `cnsa2`. A server matching two rows needs both:
+A named CA drops that default, so an exception names what the server needs beyond `cnsa2`. A server matching two rows needs what both name:
 
 | Server | Exception |
 |---|---|
 | ECDSA P-384 chain | none |
 | ClickHouse 24.8 or 25.3 | `groups: [secp256r1]` |
-| RSA or P-256 chain | `signatures: public_pki` |
-| TLS 1.2 only | `versions: tls12`, and `signatures: public_pki` for an RSA chain |
+| RSA chain | `signatures: public_pki` |
+| P-256 chain signed with SHA-256, or a P-256 leaf under a P-384 CA | `signatures: public_pki` |
+| TLS 1.2 only | `versions: tls12` |
+| TLS 1.2 only, RSA chain | `versions: tls12`, `signatures: public_pki` |
+| TLS 1.2 only, P-256 chain | `versions: tls12`, `signatures: public_pki`, `groups: [secp256r1]` |
+
+`public_pki` does not cover a P-256 CA signing with SHA-384, which still fails. Over TLS 1.2 a P-256 server also has to sign the handshake with SHA-256. An OpenSSL server on its default signature list fails, and one set to `ECDSA+SHA256` connects.
 
 ```yaml
 tls:
@@ -156,7 +161,7 @@ tls:
 
 A `tls` section no client can be built from fails the load. So does one beside an `http://` URL, written as a literal or read from `env:`. A `vault:` or `file:` URL is checked at the first tick.
 
-A changed `tls` section rebuilds the source on reload. New contents in the same CA file are read at the next restart.
+While a named CA file is missing, no reload is taken and the app keeps its last good settings. A changed `tls` section rebuilds the source on reload. New contents in the same CA file are read at the next restart.
 
 ## ClickHouse read-only users
 

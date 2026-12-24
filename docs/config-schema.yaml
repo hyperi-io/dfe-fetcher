@@ -5906,7 +5906,8 @@ $defs:
           `clickhouse` only: scalo's client TLS section, as `rest_client.tls`
           takes it, for an `https://` connection string. With only the stock OS
           roots trusted (no CA file, no `SSL_CERT_FILE` or `SSL_CERT_DIR`) and no
-          exception named, the client takes `public-rest`. `server_name` is
+          exception named, the client takes `clickhouse-public`, which adds
+          `secp256r1` to what `public-rest` adds. `server_name` is
           refused. The other engines take TLS from the connection string.
         anyOf:
         - $ref: "#/$defs/ClientTlsConfig"

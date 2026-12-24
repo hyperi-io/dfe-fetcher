@@ -57,6 +57,7 @@ use dfe_clickhouse::{ClientExt, ServerException};
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use hyper_util::rt::TokioExecutor;
+use scalo::crypto::ExceptionAxis;
 use scalo::tls::{ClientTlsConfig, ConnectorOptions, HttpsConnector, ProfileSettings, TlsFailure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -91,10 +92,22 @@ fn handshake_reason(
         .kx_groups()
         .iter()
         .any(|group| format!("{:?}", group.name()) == "secp256r1");
-    if matches!(failure, TlsFailure::NoSharedParameters { .. }) && !p256 {
+    if p256_may_help(&failure) && !p256 {
         reason.push_str("; ClickHouse 24.8 and 25.3 take `secp256r1` alone, so add it to `groups`");
     }
     Some(reason)
+}
+
+/// Whether adding a group may cure `failure`: the peer shared no group, or did
+/// not say what it shared none of, on a profile that takes an exception.
+fn p256_may_help(failure: &TlsFailure) -> bool {
+    matches!(
+        failure,
+        TlsFailure::NoSharedParameters {
+            profile,
+            axis: None | Some(ExceptionAxis::Groups),
+        } if profile.takes_exceptions()
+    )
 }
 
 /// The framework error for a ClickHouse failure on a connection with `tls`:
@@ -130,6 +143,7 @@ struct Connection {
 /// The client under `base`: the crate's own over `http`, else the same one on
 /// scalo's connector running `tls`.
 fn transport_for(base: &str, scheme: &str, tls: Option<&ClientTlsConfig>) -> Result<Connection> {
+    // No connect timeout over http: scalo's connector refuses an `http://` URL.
     if scheme == "http" {
         return match tls {
             Some(_) => Err(Error::Config(
@@ -633,6 +647,31 @@ mod tests {
         let cleartext = client_from_url("http://ch.example:8123", Some(&tls))
             .expect_err("nothing would be verified");
         assert!(matches!(cleartext, Error::Config(_)), "{cleartext}");
+    }
+
+    #[test]
+    fn the_secp256r1_hint_needs_a_group_or_unnamed_failure_on_a_profile_with_exceptions() {
+        use scalo::crypto::CryptoProfile::{Cnsa2, Cnsa2Strict};
+
+        let cases = [
+            ("the peer named nothing", Cnsa2, None, true),
+            ("no group", Cnsa2, Some(ExceptionAxis::Groups), true),
+            // A P-256 CA signing with SHA-384.
+            ("no scheme", Cnsa2, Some(ExceptionAxis::Signatures), false),
+            ("no suite", Cnsa2, Some(ExceptionAxis::Ciphers), false),
+            ("strict", Cnsa2Strict, None, false),
+            (
+                "strict, no group",
+                Cnsa2Strict,
+                Some(ExceptionAxis::Groups),
+                false,
+            ),
+        ];
+        for (case, profile, axis, want) in cases {
+            let failure = TlsFailure::NoSharedParameters { profile, axis };
+            assert_eq!(p256_may_help(&failure), want, "{case}");
+        }
+        assert!(!p256_may_help(&TlsFailure::UntrustedChain));
     }
 
     #[test]
