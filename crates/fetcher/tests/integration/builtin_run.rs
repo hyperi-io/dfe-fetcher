@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 
+use scalo::SensitiveString;
 use scalo::transport::{MemoryConfig, MemoryTransport, TransportReceiver};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -278,4 +279,12 @@ pub async fn health(config: Config, connection_id: &str) -> Result<bool, String>
         .health_check()
         .await
         .map_err(|e| e.to_string())
+}
+
+/// `value` behind the `env:` reference a secret-reference key takes.
+pub fn env_secret(variable: &str, value: &str) -> SensitiveString {
+    // SAFETY: nextest runs one process per test, so no other thread reads the
+    // environment here and the variable leaks nowhere.
+    unsafe { std::env::set_var(variable, value) };
+    format!("env:{variable}").into()
 }

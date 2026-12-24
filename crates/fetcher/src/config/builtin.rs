@@ -144,17 +144,14 @@ fn instance(common: Common<'_>, auth: InstanceAuth, vars: BTreeMap<String, Value
 fn credential(
     block: &str,
     field: &str,
-    credential_secret: Option<&str>,
+    credential_secret: Option<&SensitiveString>,
     literal: Option<&SensitiveString>,
 ) -> Result<SensitiveString> {
-    credential_secret
-        .map(SensitiveString::from)
-        .or_else(|| literal.cloned())
-        .ok_or_else(|| {
-            Error::Config(format!(
-                "sources.{block}: `{field}` or `credential_secret` is required"
-            ))
-        })
+    credential_secret.or(literal).cloned().ok_or_else(|| {
+        Error::Config(format!(
+            "sources.{block}: `{field}` or `credential_secret` is required"
+        ))
+    })
 }
 
 /// A required, non-empty identity field of a block (an account id, a client
@@ -169,7 +166,7 @@ fn required<'a>(block: &str, field: &str, value: Option<&'a str>) -> Result<&'a 
 fn oauth2_identity(
     block: &str,
     client_id: Option<&str>,
-    credential_secret: Option<&str>,
+    credential_secret: Option<&SensitiveString>,
     client_secret: Option<&SensitiveString>,
 ) -> Result<InstanceAuth> {
     Ok(InstanceAuth {
@@ -238,7 +235,7 @@ impl GithubSourceConfig {
                     let token = credential(
                         "github",
                         "token",
-                        config.credential_secret.as_deref(),
+                        config.credential_secret.as_ref(),
                         config.token.as_ref(),
                     )?;
                     let include = Knobs::of(
@@ -309,7 +306,7 @@ impl OktaSourceConfig {
                     let token = credential(
                         "okta",
                         "token",
-                        config.credential_secret.as_deref(),
+                        config.credential_secret.as_ref(),
                         config.token.as_ref(),
                     )?;
                     let auth = if config.use_ssws_header {
@@ -378,7 +375,7 @@ impl SlackSourceConfig {
                     let token = credential(
                         "slack",
                         "token",
-                        config.credential_secret.as_deref(),
+                        config.credential_secret.as_ref(),
                         config.token.as_ref(),
                     )?;
                     let knobs = Knobs::of(
@@ -447,7 +444,7 @@ impl CloudflareSourceConfig {
                     let token = credential(
                         "cloudflare",
                         "token",
-                        config.credential_secret.as_deref(),
+                        config.credential_secret.as_ref(),
                         config.token.as_ref(),
                     )?;
                     let knobs = Knobs::of(
@@ -511,7 +508,7 @@ impl BitwardenSourceConfig {
                     let auth = oauth2_identity(
                         "bitwarden",
                         config.client_id.as_deref(),
-                        config.credential_secret.as_deref(),
+                        config.credential_secret.as_ref(),
                         config.client_secret.as_ref(),
                     )?;
                     let mut vars = BTreeMap::new();
@@ -564,7 +561,7 @@ impl OnePasswordSourceConfig {
                     let token = credential(
                         "onepassword",
                         "token",
-                        config.credential_secret.as_deref(),
+                        config.credential_secret.as_ref(),
                         config.token.as_ref(),
                     )?;
                     let mut vars = BTreeMap::new();
@@ -727,7 +724,7 @@ impl ObjectStoreSourceConfig {
         let auth = match &backend.credential_secret {
             Some(spec) => InstanceAuth {
                 mode: AuthKind::SigV4,
-                credentials_json: Some(SensitiveString::from(spec.as_str())),
+                credentials_json: Some(spec.clone()),
                 ..InstanceAuth::default()
             },
             None => InstanceAuth {
@@ -857,9 +854,9 @@ impl SalesforceSourceConfig {
                             .to_owned();
                     let private_key = config
                         .private_key_secret
-                        .as_deref()
-                        .or_else(|| config.private_key.as_ref().map(SensitiveString::expose))
-                        .filter(|k| !k.is_empty());
+                        .as_ref()
+                        .or(config.private_key.as_ref())
+                        .filter(|k| !k.expose().is_empty());
                     let mut vars = BTreeMap::new();
                     let auth = match private_key {
                         Some(key) => {
@@ -873,7 +870,7 @@ impl SalesforceSourceConfig {
                             );
                             InstanceAuth {
                                 mode: AuthKind::JwtBearer,
-                                private_key: Some(SensitiveString::from(key)),
+                                private_key: Some(key.clone()),
                                 ..InstanceAuth::default()
                             }
                         }
@@ -883,7 +880,7 @@ impl SalesforceSourceConfig {
                             client_secret: Some(credential(
                                 "salesforce",
                                 "client_secret (or private_key)",
-                                config.credential_secret.as_deref(),
+                                config.credential_secret.as_ref(),
                                 config.client_secret.as_ref(),
                             )?),
                             ..InstanceAuth::default()
@@ -963,7 +960,7 @@ impl GcpPubsubSourceConfig {
         let auth = match (&self.credential_secret, &self.service_account_key) {
             (Some(key_json), _) => InstanceAuth {
                 mode: AuthKind::JwtBearer,
-                service_account_key: Some(SensitiveString::from(key_json.as_str())),
+                service_account_key: Some(key_json.clone()),
                 ..InstanceAuth::default()
             },
             (None, Some(key)) => service_account_identity(key),
@@ -1082,7 +1079,7 @@ impl CrowdstrikeSourceConfig {
                     let auth = oauth2_identity(
                         "crowdstrike",
                         config.client_id.as_deref(),
-                        config.credential_secret.as_deref(),
+                        config.credential_secret.as_ref(),
                         config.client_secret.as_ref(),
                     )?;
                     let knobs = Knobs::of(
@@ -1158,7 +1155,7 @@ impl DuoSourceConfig {
                         secret_key: Some(credential(
                             "duo",
                             "secret_key",
-                            config.credential_secret.as_deref(),
+                            config.credential_secret.as_ref(),
                             config.secret_key.as_ref(),
                         )?),
                         signature_preset: Some(config.signature_version.preset()),
@@ -1220,7 +1217,7 @@ impl AzureSourceConfig {
                     let auth = oauth2_identity(
                         "azure",
                         config.client_id.as_deref(),
-                        config.credential_secret.as_deref(),
+                        config.credential_secret.as_ref(),
                         config.client_secret.as_ref(),
                     )?;
                     let services: Vec<(&str, &HashMap<String, Value>)> = config
@@ -1388,7 +1385,7 @@ impl M365SourceConfig {
                     let auth = oauth2_identity(
                         "m365",
                         config.client_id.as_deref(),
-                        config.credential_secret.as_deref(),
+                        config.credential_secret.as_ref(),
                         config.client_secret.as_ref(),
                     )?;
                     let mut vars = BTreeMap::new();
@@ -1464,7 +1461,7 @@ impl GcpSourceConfig {
                     let auth = match (&config.credential_secret, &config.service_account_key) {
                         (Some(token), _) => InstanceAuth {
                             mode: AuthKind::Bearer,
-                            token: Some(SensitiveString::from(token.as_str())),
+                            token: Some(token.clone()),
                             ..InstanceAuth::default()
                         },
                         (None, Some(key)) => service_account_identity(key),
@@ -1557,7 +1554,7 @@ impl GoogleWorkspaceSourceConfig {
                     let auth = match (&config.credential_secret, &config.service_account_key) {
                         (Some(key_json), _) => InstanceAuth {
                             mode: AuthKind::JwtBearer,
-                            service_account_key: Some(SensitiveString::from(key_json.as_str())),
+                            service_account_key: Some(key_json.clone()),
                             ..InstanceAuth::default()
                         },
                         (None, Some(key)) => service_account_identity(key),
@@ -1664,7 +1661,7 @@ impl AwsSourceConfig {
                     let auth = match &config.credential_secret {
                         Some(spec) => InstanceAuth {
                             mode: AuthKind::SigV4,
-                            credentials_json: Some(SensitiveString::from(spec.as_str())),
+                            credentials_json: Some(spec.clone()),
                             assume_role_arn,
                             ..InstanceAuth::default()
                         },

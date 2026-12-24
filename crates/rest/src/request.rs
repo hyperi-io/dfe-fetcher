@@ -584,7 +584,7 @@ impl RequestExecutor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use metrics_util::debugging::DebuggingRecorder;
 
     use super::*;
@@ -597,8 +597,8 @@ mod tests {
     }
 
     /// A CA in a PEM file, and a leaf for 127.0.0.1 it signed, both on `alg`.
-    struct TestChain {
-        ca_file: tempfile::NamedTempFile,
+    pub(crate) struct TestChain {
+        pub(crate) ca_file: tempfile::NamedTempFile,
         leaf: rustls::pki_types::CertificateDer<'static>,
         key: rustls::pki_types::PrivateKeyDer<'static>,
     }
@@ -625,7 +625,7 @@ mod tests {
 
     /// The servers the REST client is tried against.
     #[derive(Debug, Clone, Copy)]
-    enum Server {
+    pub(crate) enum Server {
         /// scalo's `cnsa2`, on a P-384 chain.
         Cnsa2,
         /// TLS 1.3 on X25519 and P-256 only, on a P-256 chain: a public API
@@ -635,7 +635,7 @@ mod tests {
 
     impl Server {
         /// The server's config, and the CA file a client trusts it by.
-        fn config(self) -> (rustls::ServerConfig, TestChain) {
+        pub(crate) fn config(self) -> (rustls::ServerConfig, TestChain) {
             let (provider, versions, chain) = match self {
                 Self::Cnsa2 => {
                     let settings = scalo::tls::ProfileSettings::new(
@@ -668,7 +668,7 @@ mod tests {
 
     /// An HTTPS server on `tls` that answers one request with 200, returning
     /// the group it agreed, or `None` when the handshake failed.
-    fn tls_server(
+    pub(crate) fn tls_server(
         tls: rustls::ServerConfig,
     ) -> (
         std::net::SocketAddr,

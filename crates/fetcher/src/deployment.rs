@@ -645,6 +645,11 @@ mod tests {
         "service_account_key",
     ];
 
+    /// Property names that hold a reference to a secret. The schema marks them,
+    /// so a literal pasted into one is redacted, and the catalog's forms show
+    /// them as text, because the reference is what an operator reads back.
+    const REFERENCE_FIELDS: &[&str] = &["credential_secret", "private_key_secret"];
+
     /// Every property declared in `schema` at any depth, as its name and whether
     /// its own object carries `x-scalo-secret`.
     fn declared_properties(schema: &serde_json::Value) -> Vec<(String, bool)> {
@@ -673,7 +678,12 @@ mod tests {
     fn unmarked_secret_fields(schema: &serde_json::Value) -> std::collections::BTreeSet<String> {
         declared_properties(schema)
             .into_iter()
-            .filter(|(name, marked)| !marked && SECRET_FIELDS.contains(&name.as_str()))
+            .filter(|(name, marked)| {
+                !marked
+                    && [SECRET_FIELDS, REFERENCE_FIELDS]
+                        .concat()
+                        .contains(&name.as_str())
+            })
             .map(|(name, _)| name)
             .collect()
     }
@@ -694,10 +704,10 @@ mod tests {
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        for field in SECRET_FIELDS {
+        for field in SECRET_FIELDS.iter().chain(REFERENCE_FIELDS) {
             assert!(
                 declared.contains(*field),
-                "`{field}` is declared nowhere in the config -- drop it from SECRET_FIELDS"
+                "`{field}` is declared nowhere in the config -- drop it from its list"
             );
         }
     }

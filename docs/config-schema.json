@@ -699,6 +699,8 @@
             "string",
             "null"
           ],
+          "x-scalo-secret": true,
+          "writeOnly": true,
           "default": null
         },
         "interval_secs": {
@@ -810,7 +812,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "endpoint_override": {
           "description": "Endpoint URL override for testing.",
@@ -874,6 +878,8 @@
             "string",
             "null"
           ],
+          "x-scalo-secret": true,
+          "writeOnly": true,
           "default": null
         },
         "subscription_id": {
@@ -1000,7 +1006,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "subscription_id": {
           "description": "Subscription ID.",
@@ -1085,6 +1093,8 @@
             "string",
             "null"
           ],
+          "x-scalo-secret": true,
+          "writeOnly": true,
           "default": null
         },
         "interval_secs": {
@@ -1210,7 +1220,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "management_url_override": {
           "description": "Management API (manage.office.com) base URL override for testing.",
@@ -1280,6 +1292,8 @@
             "string",
             "null"
           ],
+          "x-scalo-secret": true,
+          "writeOnly": true,
           "default": null
         },
         "interval_secs": {
@@ -1384,7 +1398,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base URL override for testing.",
@@ -1451,7 +1467,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base URL override for testing (e.g. wiremock).",
@@ -1554,7 +1572,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base URL override for testing.",
@@ -1612,7 +1632,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -1715,7 +1737,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -1768,7 +1792,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -1864,7 +1890,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -1910,7 +1938,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.\nProduction default: `https://events.1password.com`.\nEU-region tenants: `https://events.ent.1password.eu`.",
@@ -1999,7 +2029,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -2059,7 +2091,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "interval_secs": {
           "description": "Fetch interval override in seconds.",
@@ -2155,7 +2189,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "interval_secs": {
           "description": "Per-connection fetch-interval override in seconds.",
@@ -2194,7 +2230,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -2283,7 +2321,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -2336,7 +2376,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override (default `https://api.bitwarden.com`).\nSelf-hosted: `https://your-host/api`.",
@@ -2439,7 +2481,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override.",
@@ -2506,7 +2550,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "signature_version": {
           "description": "Which version of Duo's request signing the tenant verifies; `v5`\nunless an older tenant needs `v2`, which signs SHA-1 and warns.",
@@ -2629,7 +2675,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -2830,7 +2878,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "admin_email": {
           "description": "Admin email the SA impersonates (the `sub` claim of the signed JWT).\nMust be a Workspace admin in the target tenant; without this the\nReports API returns 403.",
@@ -2940,7 +2990,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "admin_email": {
           "description": "Admin email the SA impersonates (the `sub` claim of the signed JWT).",
@@ -3007,7 +3059,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing\n(default `https://pubsub.googleapis.com`).",
@@ -3169,7 +3223,9 @@
               "type": [
                 "string",
                 "null"
-              ]
+              ],
+              "x-scalo-secret": true,
+              "writeOnly": true
             },
             "settle_secs": {
               "description": "Seconds an object must age before it is read, used only where the\nstore refuses `ListMultipartUploads`. Default 300 (the profile's).",
@@ -3336,7 +3392,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "client_secret": {
           "description": "Connected app consumer secret. client-credentials flow only.",
@@ -3352,7 +3410,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "instance_url_override": {
           "description": "Pin the API instance URL instead of using the token response's\n`instance_url`. For testing or custom-domain deployments.",
@@ -3469,7 +3529,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "client_secret": {
           "description": "Connected app consumer secret (client-credentials flow only).",
@@ -3485,7 +3547,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "instance_url_override": {
           "description": "Pin the API instance URL for this connection.",

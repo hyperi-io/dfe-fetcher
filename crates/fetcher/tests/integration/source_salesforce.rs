@@ -36,7 +36,7 @@ use dfe_fetcher::cursor::CursorStore;
 use dfe_fetcher::cursor::file::FileCursorStore;
 use dfe_fetcher_core::FetchWindow;
 
-use crate::builtin_run::{Landed, enriched};
+use crate::builtin_run::{Landed, enriched, env_secret};
 use crate::common::rsa_key_pair;
 
 const TOKEN_PATH: &str = "/services/oauth2/token";
@@ -441,7 +441,7 @@ async fn client_credentials_run_when_no_private_key_is_set() {
 
     let mut cfg = secret_config(&server, &["login_history"]);
     cfg.client_secret = None;
-    cfg.credential_secret = Some("secret-consumer".into());
+    cfg.credential_secret = Some(env_secret("DFE_FETCHER_TEST_SF_SECRET", "secret-consumer"));
     let (outcome, _) = run(config(cfg), Some(&window())).await;
     outcome.expect("credential_secret supplies the consumer secret");
 }
