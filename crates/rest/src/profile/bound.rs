@@ -257,6 +257,10 @@ pub struct ItemMark {
 /// manifest, which is a lookup of one item per request whose templates
 /// read that item as `item`.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent facts about one stage, not a state machine"
+)]
 pub struct BoundLookup {
     /// Pointer into each first-stage row to its id; unset when the row is
     /// the id.
@@ -277,6 +281,9 @@ pub struct BoundLookup {
     /// The checkpoint mark every row of an item carries, when the manifest
     /// declares one.
     pub item_mark: Option<ItemMark>,
+    /// The listing narrows itself by the unit's committed checkpoint, so the
+    /// item cap ends the tick rather than failing it.
+    pub resume: bool,
     /// Items fetched per key per tick on a manifest; unbounded when unset.
     pub max_items: Option<u32>,
     /// Fields rendered per item and stamped on every row of it, which may
@@ -639,6 +646,7 @@ fn bind_endpoint(
                 per_step: request.references("window"),
                 manifest: false,
                 item_mark: None,
+                resume: false,
                 max_items: None,
                 item_fields: Vec::new(),
                 request,
@@ -669,6 +677,7 @@ fn bind_endpoint(
                 per_step: request.references("window"),
                 manifest: true,
                 item_mark,
+                resume: spec.resume,
                 max_items: spec.max_items,
                 item_fields: spec
                     .add_fields
@@ -728,6 +737,14 @@ fn bind_endpoint(
         ignore_status: endpoint.ignore_status.clone(),
         timeout: endpoint.timeout_secs.map(std::time::Duration::from_secs),
     };
+    if lookup.as_ref().is_some_and(|l| l.resume) {
+        let marked = lookup.as_ref().is_some_and(|l| l.item_mark.is_some());
+        if !marked || keyset.is_some() || !request.references("checkpoint") {
+            return Err(Error::Config(at(
+                "construct.manifest.resume needs `key` and `position`, a listing request that reads `checkpoint`, and no keyset",
+            )));
+        }
+    }
     let windowed = request.references("window")
         || lookup
             .as_ref()

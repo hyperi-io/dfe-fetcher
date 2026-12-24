@@ -1594,6 +1594,12 @@ pub struct ManifestSpec {
     /// Template of the item's RFC 3339 position in the listing order for
     /// its checkpoint mark; set together with `key`.
     pub position: Option<String>,
+    /// The listing request reads `checkpoint` (`checkpoint.position`, RFC 3339,
+    /// and `checkpoint.key`, both empty before the first commit) and lists only
+    /// the items after it, in `(position, key)` order. The cap then ends the
+    /// tick and the next one lists the rest. Needs `key` and `position`, and no
+    /// `keyset`.
+    pub resume: bool,
     /// Items fetched per key per tick. A lister with `key` and `position`
     /// lists the rest on the next tick, from its committed item checkpoint.
     /// A unit that reads the window, or a dump, fails the tick past the cap
