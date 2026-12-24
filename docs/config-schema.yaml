@@ -2800,9 +2800,55 @@ $defs:
         provider:
           type: string
           const: s3
-      $ref: "#/$defs/S3BackendConfig"
+        region:
+          description: AWS region for SigV4 signing + endpoint construction.
+          type: string
+        endpoint_override:
+          description: |-
+            Optional S3 endpoint override for S3-compatible stores
+            (MinIO, R2, B2) or for VPC endpoints. When unset, uses
+            `https://<bucket>.s3.<region>.amazonaws.com`.
+          type:
+          - string
+          - "null"
+        access_key_id:
+          description: AWS access key ID. May be a `vault:` or `env:` spec.
+          type:
+          - string
+          - "null"
+        secret_access_key:
+          description: AWS secret access key. May be a `vault:` or `env:` spec.
+          type:
+          - string
+          - "null"
+          x-scalo-secret: true
+          writeOnly: true
+        credential_secret:
+          description: |-
+            Vault secret spec containing both access_key_id +
+            secret_access_key as a JSON object.
+          type:
+          - string
+          - "null"
+        settle_secs:
+          description: |-
+            Seconds an object must age before it is read, used only where the
+            store refuses `ListMultipartUploads`. Default 300 (the profile's).
+          type:
+          - integer
+          - "null"
+          format: uint64
+          minimum: 0
+        buckets:
+          description: Buckets + prefixes to tail.
+          type: array
+          items:
+            $ref: "#/$defs/ObjectStoreBucket"
+      additionalProperties: false
       required:
       - provider
+      - region
+      - buckets
   ObjectStoreBucket:
     description: One bucket to tail, plus its prefixes.
     type: object
@@ -2815,6 +2861,7 @@ $defs:
         type: array
         items:
           $ref: "#/$defs/ObjectStorePrefix"
+    additionalProperties: false
     required:
     - bucket
     - prefixes
@@ -2842,6 +2889,7 @@ $defs:
         type:
         - string
         - "null"
+    additionalProperties: false
     required:
     - format
     - source_tag
@@ -2873,57 +2921,6 @@ $defs:
     - description: Plain text. Same as `text_gz` minus the gunzip step.
       type: string
       const: text
-  S3BackendConfig:
-    description: S3 backend configuration.
-    type: object
-    properties:
-      region:
-        description: AWS region for SigV4 signing + endpoint construction.
-        type: string
-      endpoint_override:
-        description: |-
-          Optional S3 endpoint override for S3-compatible stores
-          (MinIO, R2, B2) or for VPC endpoints. When unset, uses
-          `https://<bucket>.s3.<region>.amazonaws.com`.
-        type:
-        - string
-        - "null"
-      access_key_id:
-        description: AWS access key ID. May be a `vault:` or `env:` spec.
-        type:
-        - string
-        - "null"
-      secret_access_key:
-        description: AWS secret access key. May be a `vault:` or `env:` spec.
-        type:
-        - string
-        - "null"
-        x-scalo-secret: true
-        writeOnly: true
-      credential_secret:
-        description: |-
-          Vault secret spec containing both access_key_id +
-          secret_access_key as a JSON object.
-        type:
-        - string
-        - "null"
-      settle_secs:
-        description: |-
-          Seconds an object must age before it is read, used only where the
-          store refuses `ListMultipartUploads`. Default 300 (the profile's).
-        type:
-        - integer
-        - "null"
-        format: uint64
-        minimum: 0
-      buckets:
-        description: Buckets + prefixes to tail.
-        type: array
-        items:
-          $ref: "#/$defs/ObjectStoreBucket"
-    required:
-    - region
-    - buckets
   SalesforceSourceConfig:
     description: |-
       Salesforce audit source configuration.

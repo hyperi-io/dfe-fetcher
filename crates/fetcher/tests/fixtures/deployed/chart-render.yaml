@@ -1,0 +1,3 @@
+# The fetcher.yaml the dfe-infra chart renders before the engine adds a source.
+cursor:
+  directory: /var/lib/dfe-fetcher

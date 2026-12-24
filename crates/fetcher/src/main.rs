@@ -93,26 +93,25 @@ impl ServiceApp for App {
         let config =
             Config::load(path).map_err(|e| CliError::Config(format!("failed to load: {e}")))?;
         // No logger exists when the config loads, so `config-check` prints a
-        // misspelt key here, ahead of the validation it may be the cause of.
-        // `run` logs the keys from `on_config_loaded` once its logger is up, but
-        // a config that fails validation never reaches that hook, so its error
-        // names them instead.
-        let misspelt: Vec<&str> = config.misspelt_keys().collect();
+        // misspelt section here, ahead of the validation it may be the cause of.
+        // `run` logs it from `on_config_loaded` once its logger is up, but a
+        // config that fails validation never reaches that hook, so its error
+        // names it instead.
         let checking = matches!(self.command(), Some(StandardCommand::ConfigCheck));
         if checking {
-            for key in &misspelt {
+            for key in &config.unknown_keys {
                 scalo::cli::output::print_warn(&format!(
-                    "unknown config key `{key}` ignored -- check its spelling; it does nothing"
+                    "unknown config section `{key}` ignored -- check its spelling; it does nothing"
                 ));
             }
         }
         config.validate().map_err(|e| {
-            if checking || misspelt.is_empty() {
+            if checking || config.unknown_keys.is_empty() {
                 CliError::Config(format!("validation failed: {e}"))
             } else {
                 CliError::Config(format!(
-                    "validation failed: {e} (unknown config keys ignored, check their spelling: {})",
-                    misspelt.join(", ")
+                    "validation failed: {e} (unknown config sections ignored, check their spelling: {})",
+                    config.unknown_keys.join(", ")
                 ))
             }
         })?;
@@ -933,49 +932,27 @@ mod tests {
     }
 
     /// A config that fails validation never reaches `on_config_loaded`, so the
-    /// load error names the misspelt keys the operator would otherwise not see.
-    /// `config-check` prints them as it goes and leaves the error as it is.
+    /// load error names the misspelt section the operator would otherwise not
+    /// see. `config-check` prints it as it goes and leaves the error as it is.
     #[test]
-    fn a_refused_config_names_its_misspelt_keys() {
+    fn a_refused_config_names_its_misspelt_section() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("fetcher.yaml");
         let path = path.to_str().expect("utf-8");
         std::fs::write(
             path,
-            "scheduler:\n  default_interval_secs: 0\n  jitter_percnt: 10\n\
-             sources:\n  okta:\n    enabeld: true\nsourcess: {}\n",
+            "scheduler:\n  default_interval_secs: 0\nsourcess: {}\n",
         )
         .expect("write config");
 
-        let cases: [(&str, &[&str], &[&str]); 2] = [
-            (
-                "run",
-                &["dfe-fetcher", "--config", path, "run"],
-                &["scheduler.jitter_percnt", "sources.okta.enabeld"],
-            ),
-            (
-                "config-check",
-                &["dfe-fetcher", "--config", path, "config-check"],
-                &[],
-            ),
-        ];
-        for (name, args, named) in cases {
-            let app = App::parse_from(args);
+        for (command, named) in [("run", true), ("config-check", false)] {
+            let app = App::parse_from(["dfe-fetcher", "--config", path, command]);
             let err = app
                 .load_config(Some(path))
-                .expect_err("a zero interval is refused");
-            let err = err.to_string();
-            assert!(err.contains("default_interval_secs"), "{name}: {err}");
-            for key in named {
-                assert!(err.contains(key), "{name}: {key} not named in {err}");
-            }
-            if named.is_empty() {
-                assert!(!err.contains("jitter_percnt"), "{name}: {err}");
-            }
-            assert!(
-                !err.contains("sourcess"),
-                "{name}: a top-level key is not a typo: {err}"
-            );
+                .expect_err("a zero interval is refused")
+                .to_string();
+            assert!(err.contains("default_interval_secs"), "{command}: {err}");
+            assert_eq!(err.contains("sourcess"), named, "{command}: {err}");
         }
     }
 

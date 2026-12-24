@@ -362,10 +362,10 @@ const MARIADB_DIGEST: &str =
 /// passwordless `default` user unless `CLICKHOUSE_SKIP_USER_SETUP` says so.
 ///
 /// renovate: datasource=docker depName=clickhouse/clickhouse-server
-const CLICKHOUSE_TAG: &str = "26.3.42.3";
+const CLICKHOUSE_TAG: &str = "26.8.66.20";
 /// Digest of `CLICKHOUSE_TAG`.
 const CLICKHOUSE_DIGEST: &str =
-    "sha256:21d572843e59539c7d100286b6f5a6053c341fe4b33c2d7b74b1ff7cb24c5399";
+    "sha256:c787699094569e879f7cb8e51145b75096785f7782eaca24aa88ddba19cb1fda";
 
 /// The current 8.x line; the image carries `mongosh`, which the replica-set
 /// start runs `rs.initiate()` through.
