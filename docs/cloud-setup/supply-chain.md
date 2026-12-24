@@ -89,6 +89,7 @@ Each source takes a list of names to monitor plus a `topic`. No field is
 required, and an empty list fetches nothing.
 
 ```yaml
+instance_id: "supply-chain"           # required with more than one source
 sources:
   pypi:
     enabled: true

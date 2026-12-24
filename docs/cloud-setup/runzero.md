@@ -136,6 +136,7 @@ it, or the console answers 400.
 The stanzas below are the ones in [config.example.yaml](../../config.example.yaml), the annotated reference, which ships them with `enabled: false` and a few more comments:
 
 ```yaml
+instance_id: "runzero"                # required with two instances
 sources:
   rest:
     runzero_self_hosted:
