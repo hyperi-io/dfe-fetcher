@@ -195,7 +195,7 @@ DFE_FETCHER_SOURCES__SALESFORCE__ENABLED="true"
 DFE_FETCHER_SOURCES__SALESFORCE__CLIENT_ID="your-consumer-key"
 # JWT bearer:
 DFE_FETCHER_SOURCES__SALESFORCE__USERNAME="integration@yourco.com"
-DFE_FETCHER_SOURCES__SALESFORCE__PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
+DFE_FETCHER_SOURCES__SALESFORCE__PRIVATE_KEY="$(cat salesforce_dfe.key)"   # real newlines, not \n
 # or client credentials:
 DFE_FETCHER_SOURCES__SALESFORCE__CLIENT_SECRET="your-consumer-secret"
 ```

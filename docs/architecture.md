@@ -246,11 +246,11 @@ The release image has every database engine, the file tailer and jemalloc. A sou
 
 **Operations.** The config file reloads on SIGHUP, a file change or a timer, and a reload that fails validation is refused. On Kubernetes the chart rolls the pod for most config edits. [reference/configuration.md](reference/configuration.md) has the cascade and what reloads. Metrics and health answer on 9090 (`/metrics`, `/livez`, `/readyz`).
 
-**Performance.** A provider's API sets the pace, so the fetcher spends most of its time waiting on remote calls. It doesn't follow the zero-allocation hot-path rules of the loader and receiver. When memory pressure crosses `self_regulation.pause_above`, it stops polling for at most `max_hold_secs` and lets the provider hold the backlog.
+**Performance.** A provider's API sets the pace, so the fetcher spends most of its time waiting on remote calls. It doesn't follow the zero-allocation hot-path rules of the loader and receiver. When memory pressure crosses `self_regulation.pause_above`, a running tick stops polling for at most `max_hold_secs` and lets the provider hold the backlog.
 
 ## Why it's built this way
 
-**Profiles, not per-provider code.** 21 providers ship as YAML profiles over one REST reader. A quirk the grammar can't express is a hook on one of its axes, written once for every provider that needs it.
+**Profiles, not per-provider code.** REST providers ship as YAML profiles over one REST reader. A quirk the grammar can't express is a hook on one of its axes, written once for every provider that needs it.
 
 **Parse the framing, not the content.** The fetcher turns NDJSON lines, JSON arrays, CSV rows, XML records and API envelopes into one JSON record per row. Parsing a long text field with grok or dissect is the transforms' job. The fetcher keeps no raw copy of what it fetched.
 
@@ -277,7 +277,7 @@ The release image has every database engine, the file tailer and jemalloc. A sou
 
 ## What's next
 
-- [config.example.yaml](../config.example.yaml), the annotated config, and [config-schema.yaml](config-schema.yaml), every key
+- [config.example.yaml](../config.example.yaml), the annotated config, and [config-schema.yaml](config-schema.yaml), every key the fetcher defines
 - [cloud-setup/README.md](cloud-setup/README.md), one setup guide per provider
 - [reference/](reference/README.md), the profile grammar, the snapshot envelope, the database drivers and the configuration cascade
 - [CONTRIBUTING.md Context](../CONTRIBUTING.md#context), the workspace crates, their rules and the commands that test a change

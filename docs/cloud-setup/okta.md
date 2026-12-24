@@ -123,7 +123,7 @@ the fetcher can hold the key and mint the token itself:
 ```yaml
 sources:
   rest:
-    okta:
+    okta_app:
       profile: okta
       topic: "okta"
       auth:

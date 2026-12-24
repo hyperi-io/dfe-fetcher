@@ -14,7 +14,7 @@ The extractors are the part of [dfe-fetcher](architecture.md) that runs external
 |---|---|
 | Repo | [hyperi-io/dfe-fetcher](https://github.com/hyperi-io/dfe-fetcher), `crates/fetcher/src/extractor/` and `crates/fetcher/src/ingest/` |
 | Image and chart | `ghcr.io/hyperi-io/dfe-fetcher`, and the thin chart each release assembles from `crates/fetcher/src/deployment.rs` |
-| Config reference | `extractors` and `ingest` in [config.example.yaml](../config.example.yaml). Every change needs a restart |
+| Config reference | `extractors` and `ingest` in [config.example.yaml](../config.example.yaml). A reload applies a change |
 | Endpoints | Ingest HTTP on 8080 (`POST /ingest/{source}`, `POST /ingest/{source}/{topic}`), Vector gRPC on 6000. Both ship off |
 | Metrics | `dfe_fetcher_extractor_*` and `dfe_fetcher_ingest_*` on `:9090/metrics` |
 
@@ -196,7 +196,7 @@ What each mode guarantees its sender:
 
 - Vector: With `extractors.vector.acknowledgements.enabled` (the default), a push is answered `OK` once the outputs took its events or the DLQ confirmed them, and `UNAVAILABLE` otherwise. Vector's sink retries. A push still unanswered near its 25 s hold budget is answered `UNAVAILABLE` too, so a slow output can duplicate but not lose. Disabled, a push is answered once queued and a crash loses it. Under memory pressure a push is refused `UNAVAILABLE` before any work.
 - HTTP: With `ingest.acknowledgements.enabled` (the default), `/ingest` answers `200` once the outputs took the record or the DLQ confirmed it, and `503` otherwise, with `Retry-After` on backpressure. Disabled, it answers `200` at once and holds the record until the outputs take it. At most `accumulate.in_flight` records wait that way, and past that `/ingest` answers `503` with `Retry-After`. A crash, or a shutdown while the outputs still refuse it, loses the record.
-- stdout: A pipe can't be read twice, so a line the outputs can't take is held and retried from 1 s up to 30 s. The container blocks on its writes meanwhile. A line with no output to go to, or still held at shutdown, is dropped and counted.
+- stdout: A pipe can't be read twice, so a line the outputs can't take is held and sent again, every 200 ms to 5 s under backpressure and every 1 s to 30 s after a failure. The container blocks on its writes meanwhile. A line with no output to go to, or still held at shutdown, is dropped and counted.
 
 At shutdown the extractors deliver what they hold for up to 20 s before the outputs close. A scheduled container's `timeout_secs` bounds the whole run, stdout included. A Vector listener that can't bind at start-up fails the process, so the pod restarts rather than stay Ready with a dead intake.
 
@@ -387,7 +387,7 @@ A profile that needs a signer, a lister, a row builder or a paging quirk adds a 
 | Vector has a native source for it | - | - | Yes |
 | Needs process isolation from the fetcher | - | Yes | - |
 | Third-party maintained | - | Yes | Yes |
-| Wanted: checkpoint after ack, the snapshot envelope, the memory brake | Yes | - | - |
+| Wanted: checkpoint after ack, the snapshot envelope | Yes | - | - |
 
 | Source | Mode | Reason |
 | --- | --- | --- |
@@ -410,7 +410,7 @@ A log file the fetcher can read is a `sources.file` tail unit, not a container. 
 | `dfe_fetcher_extractor_runs_total{name,status}` | `status="error"` stays flat. A rise is a container exiting non-zero |
 | `dfe_fetcher_extractor_restart_exhausted_total` | Zero. Any count is a container stopped for good |
 | `dfe_fetcher_extractor_records_failed_total{extractor,outcome}` | No `dropped` outcomes |
-| `dfe_fetcher_ingest_requests_total` | `503`s stay rare |
+| `dfe_fetcher_ingest_requests_total{status}` | `status="error"` stays rare |
 
 ## Related
 

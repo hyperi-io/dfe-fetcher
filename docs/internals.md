@@ -192,7 +192,7 @@ A dump's rows travel as a `begin` frame, a frame per row and an `end` frame with
 
 `scheduler.max_concurrent_fetches` caps the ticks in flight across every connection. A fetcher never scales out, because two replicas would fetch the same windows.
 
-When the memory guard crosses `self_regulation.pause_above`, a source stops polling and flushes what it holds, so the provider keeps the backlog. A hold lasts at most `self_regulation.max_hold_secs`, then the source polls on and logs a warning. Database engines stream in bounded blocks, each leased on the memory guard.
+When the memory guard crosses `self_regulation.pause_above`, a source stops polling and flushes what it holds, so the provider keeps the backlog. A hold lasts at most `self_regulation.max_hold_secs`, then the source polls on and logs a warning. No tick starts while the guard is past `memory.pressure_threshold`, and that wait has no limit. Database engines stream in bounded blocks, each leased on the memory guard.
 
 A DB tail reads pages of `limit` rows within one tick and stops at the first short page or at `max_pages_per_tick`. One query a tick would cap a table at `limit / interval` rows a second, and a faster table would fall behind with no signal.
 

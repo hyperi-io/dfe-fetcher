@@ -105,7 +105,7 @@ sources:
       - "scalo"
     # api_url_override: "https://crates.io"   # default
     topic: "crates_io"
-    # filter: 'versions.size() > 0'           # hot-reloaded
+    # filter: 'yanked == true'                # yanked versions, drops the crate rows too
 
   go_modules:
     enabled: true
