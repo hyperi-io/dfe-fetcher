@@ -26,11 +26,16 @@ use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use scalo::governor::{Hysteresis, MemoryPressureSource, PressureSource, UnifiedPressure};
 use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
 use scalo::metrics::{MetricsConfig, MetricsManager};
-use scalo::transport::{MemoryConfig, MemoryTransport, TransportBase, TransportReceiver};
+use scalo::transport::{
+    AcknowledgementsConfig, GrpcConfig, GrpcTransport, MemoryConfig, MemoryTransport,
+    TransportBase, TransportReceiver,
+};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use dfe_fetcher::config::{Config, SharedConfig};
+use dfe_fetcher::config::{
+    Config, DestinationRef, DestinationSpec, OutputRoute, OutputType, SharedConfig,
+};
 use dfe_fetcher::driver::{Driver, DriverParts, Shape};
 use dfe_fetcher::emit::Emitter;
 use dfe_fetcher::metrics::Metrics;
@@ -1143,6 +1148,138 @@ async fn a_record_the_transport_refuses_is_dead_lettered_whole_and_the_rest_comm
     assert_eq!(entry.destination.as_deref(), Some("fixture_land"));
     assert!(entry.reason.contains("refused"), "{}", entry.reason);
     assert_eq!(dlq_entries(dlq_dir.path()).len(), 1);
+}
+
+/// A real scalo gRPC receiver that takes messages up to `limit` bytes, the
+/// sender's own limit being far higher. Returns its endpoint and the ids of
+/// what it received.
+async fn small_receiver(limit: usize) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let config = GrpcConfig {
+        max_message_size: limit,
+        ..GrpcConfig::server("127.0.0.1:0")
+    };
+    let mut acks = AcknowledgementsConfig::default();
+    acks.enabled = false;
+    let receiver = GrpcTransport::builder(&config)
+        .acknowledgements(acks)
+        .start()
+        .await
+        .expect("receiver");
+    let endpoint = format!("http://{}", receiver.local_addr().expect("bound"));
+    let ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&ids);
+    tokio::spawn(async move {
+        while let Ok(batch) = receiver.recv(100).await {
+            for record in batch.records {
+                let row: Value = serde_json::from_slice(&record.payload).expect("JSON");
+                seen.lock()
+                    .unwrap()
+                    .push(row["id"].as_str().unwrap().to_owned());
+            }
+        }
+    });
+    (endpoint, ids)
+}
+
+/// Over gRPC to a receiver with a smaller limit, the oversize record is
+/// dead-lettered by the fetcher, the records around it are delivered and the
+/// cursor moves past all three, on the default output and on a named
+/// destination.
+#[tokio::test]
+async fn an_oversize_record_the_grpc_receiver_refuses_is_dead_lettered_and_the_cursor_moves() {
+    for named in [false, true] {
+        let (endpoint, delivered) = small_receiver(4096).await;
+        let dlq_dir = tempfile::TempDir::new().unwrap();
+        let mut config = file_dlq_config(dlq_dir.path());
+        config.output.output_type = OutputType::Grpc;
+        config.output.grpc = Some(GrpcConfig::client(&endpoint));
+        if named {
+            config.output.destinations.insert(
+                "far".into(),
+                DestinationSpec {
+                    grpc: Some(GrpcConfig::client(&endpoint)),
+                    kafka: None,
+                },
+            );
+            config.output.routes.push(OutputRoute {
+                match_field: "to".into(),
+                match_value: "far".into(),
+                destination: DestinationRef::One("far".into()),
+            });
+        }
+        let output = OutputManager::new(&config.output, &config.kafka)
+            .await
+            .expect("output");
+        let mut h = harness(config.clone(), 10);
+        h.state = Arc::new(
+            PipelineState::new(
+                h.shared.clone(),
+                Arc::clone(&h.metrics),
+                Some(output),
+                CancellationToken::new(),
+            )
+            .expect("pipeline state"),
+        );
+        let dir = tempfile::TempDir::new().unwrap();
+        let store: Arc<dyn CursorStore> = Arc::new(
+            dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
+        );
+        let rows = ["b1", "big", "b3"]
+            .into_iter()
+            .map(|id| Row {
+                payload: Bytes::from(format!(
+                    r#"{{"id":"{id}","to":"far","blob":"{}"}}"#,
+                    "x".repeat(if id == "big" { 64 * 1024 } else { 8 })
+                )),
+                mark: Some(Mark::Item {
+                    position: chrono::Utc::now(),
+                    key: id.into(),
+                }),
+            })
+            .collect();
+        let shape = Scripted {
+            units: vec![UnitSpec::new("blobs", UnitShape::Incremental, "fixture")],
+            rows,
+            polled: Arc::default(),
+        };
+        let d = driver(
+            &h,
+            shape,
+            small(),
+            OversizePolicy::default(),
+            None,
+            Some(Arc::clone(&store)),
+            CancellationToken::new(),
+        );
+        d.run_tick(None).await.expect("the batch goes on");
+
+        let cursor = store
+            .get("inst.conn.blobs")
+            .await
+            .unwrap()
+            .expect("committed");
+        assert!(
+            matches!(cursor.checkpoint(), Some(dfe_fetcher_core::CheckpointValue::Item { ref key, .. }) if key == "b3"),
+            "named={named}: {cursor:?}"
+        );
+        let mut ids = Vec::new();
+        let mut entry = None;
+        for _ in 0..100 {
+            ids = delivered.lock().unwrap().clone();
+            entry = dlq_entries(dlq_dir.path()).into_iter().next();
+            if ids.len() == 2 && entry.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        ids.sort();
+        assert_eq!(ids, ["b1", "b3"], "named={named}");
+        let entry = entry.expect("the refused record reached the dead-letter queue");
+        let parked: Value = serde_json::from_slice(&entry.payload).unwrap();
+        assert_eq!(parked["id"], "big", "named={named}");
+        assert!(entry.reason.contains("refused"), "{}", entry.reason);
+        assert_eq!(dlq_entries(dlq_dir.path()).len(), 1, "named={named}");
+    }
 }
 
 /// A row the filter drops is consumed, not undelivered: a keyset unit whose

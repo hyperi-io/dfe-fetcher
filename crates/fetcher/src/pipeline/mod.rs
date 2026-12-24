@@ -716,6 +716,28 @@ impl PipelineState {
         output.send_all_but(topic, payload, taken).await
     }
 
+    /// Whether the default outputs take a block in one go.
+    #[must_use]
+    pub fn sends_blocks(&self) -> bool {
+        self.output.as_ref().is_some_and(|o| o.sends_blocks())
+    }
+
+    /// Send a block to the default outputs, one answer a record, as
+    /// [`OutputManager::send_block`] does.
+    pub async fn send_block(
+        &self,
+        records: &[(Arc<str>, Bytes)],
+        taken: &mut [Taken],
+    ) -> Vec<Result<()>> {
+        let Some(ref output) = self.output else {
+            return records
+                .iter()
+                .map(|_| Err(Error::Config("Output transport not configured".into())))
+                .collect();
+        };
+        output.send_block(records, taken).await
+    }
+
     /// Send one record to named destinations, as [`Self::send_all`] does. A
     /// bus destination naming its own topic gets the suffix in force
     /// appended, as a source's topic does.
