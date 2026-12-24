@@ -13,62 +13,26 @@
 //!
 //! All Kafka access via scalo's `KafkaTransport` -- no direct rdkafka dependency.
 //!
-//! A failed send is classified HERE and nowhere else: `classify_fatal`
-//! decides whether the transport refused one record or is unusable for every
-//! record, and the emitter acts on the two error variants without reading any
-//! error text of its own.
+//! A send's answer is turned into an error HERE and nowhere else. scalo
+//! answers `Reject` or `FilteredDlq` for a record it will never take, which the
+//! emitter dead-letters, and `Fatal` for the transport's own failure, which
+//! dead-letters nothing and aborts the tick.
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use scalo::transport::{
-    GrpcTransport, KafkaConfig as ScaloKafkaConfig, KafkaTransport, MemoryTransport, RoutedSender,
-    SendResult, SinkConfirmation, TransportBase, TransportConfig, TransportError, TransportSender,
-    TransportType,
+    GrpcTransport, KafkaConfig as ScaloKafkaConfig, KafkaTransport, MemoryTransport, PayloadFormat,
+    Record, RecordMeta, RoutedSender, SendResult, SinkConfirmation, TransportBase, TransportConfig,
+    TransportError, TransportSender, TransportType,
 };
 use tracing::{debug, error, info, trace};
 
 use crate::config::{KafkaConfig as LegacyKafkaConfig, OutputConfig};
 use crate::error::{Error, Result};
-
-/// The rdkafka error codes, as their Debug names appear in scalo's send error
-/// text, that name the RECORD rather than the transport: the broker or the
-/// producer refused this message for its size or its format and would refuse
-/// it again.
-///
-/// scalo answers `Backpressured` for a full queue, a timed-out delivery, a lost
-/// broker or an unknown topic, and `FilteredDlq` for an oversize message. Any
-/// other produce error is `Fatal` with its code in the text, so the record
-/// class is told apart by that text, here and only here.
-const RECORD_FAULT_CODES: [&str; 5] = [
-    "MessageSizeTooLarge",
-    "InvalidMessageSize",
-    "InvalidMessage",
-    "InvalidRecord",
-    "BadMessage",
-];
-
-/// tonic's wording when an outbound gRPC message exceeds the encoder's limit.
-const GRPC_RECORD_FAULT: &str = "message length too large";
-
-/// The error a fatal send maps to: a record fault the emitter dead-letters,
-/// or a transport fault that aborts the tick with no checkpoint.
-fn classify_fatal(what: &str, e: &TransportError) -> Error {
-    let record_fault = match e {
-        TransportError::Send(text) => {
-            RECORD_FAULT_CODES.iter().any(|code| text.contains(code))
-                || text.contains(GRPC_RECORD_FAULT)
-        }
-        _ => false,
-    };
-    if record_fault {
-        Error::TransportRecord(format!("{what}: {e}"))
-    } else {
-        Error::Transport(format!("{what}: {e}"))
-    }
-}
 
 /// The outputs that have taken one record, by their position in the send, so a
 /// re-send of a held record goes only to the rest. A route names at most
@@ -127,6 +91,26 @@ fn retry_rank(e: &Error) -> u8 {
     }
 }
 
+/// Log a failed send, sampled.
+fn note_send_error(transport: &'static str, e: &Error) {
+    static SEND_ERROR_SAMPLES: AtomicU64 = AtomicU64::new(0);
+    if scalo::logger::log_sampled(&SEND_ERROR_SAMPLES, 1000) {
+        error!(
+            transport,
+            error = %e,
+            total = SEND_ERROR_SAMPLES.load(Ordering::Relaxed),
+            "Output transport send failed (sampled 1/1000)"
+        );
+    }
+}
+
+/// Keep in `held` whichever failure ranks higher for the caller.
+fn keep_worst(held: &mut Option<Error>, e: Error) {
+    if held.as_ref().is_none_or(|h| retry_rank(&e) > retry_rank(h)) {
+        *held = Some(e);
+    }
+}
+
 /// Wrapper enum for transport backends.
 ///
 /// Needed because scalo's `Transport` traits carry an associated `Token`
@@ -176,6 +160,23 @@ impl OutputTransport {
         .record(elapsed.as_secs_f64());
 
         send_outcome(self.name(), key, elapsed, result, taken)
+    }
+
+    /// Whether a block send costs no more round trips than concurrent single
+    /// sends. scalo's Kafka transport queues the whole block before it awaits a
+    /// delivery report. Its gRPC transport answers a block one call a record,
+    /// in turn.
+    fn sends_blocks(&self) -> bool {
+        matches!(self, Self::Kafka(_) | Self::Memory(_))
+    }
+
+    /// Send `records` as one block, one result a record.
+    async fn send_block(&self, records: &[Record]) -> Vec<SendResult> {
+        match self {
+            Self::Kafka(t) => t.send_batch_each(records).await,
+            Self::Grpc(t) => t.send_batch_each(records).await,
+            Self::Memory(t) => t.send_batch_each(records).await,
+        }
     }
 
     /// What this transport's `Ok` proves about delivery.
@@ -254,7 +255,7 @@ fn send_outcome(
         SendResult::Reject(e) => Err(Error::TransportRecord(format!(
             "{name} transport rejected the record: {e}"
         ))),
-        SendResult::Fatal(e) => Err(classify_fatal("transport fatal", &e)),
+        SendResult::Fatal(e) => Err(Error::Transport(format!("transport fatal: {e}"))),
         SendResult::FilteredDlq => {
             debug!(
                 transport = name,
@@ -455,10 +456,9 @@ impl OutputManager {
                     ));
                 }
                 SendResult::Fatal(e) => {
-                    match classify_fatal(&format!("destination {destination} send failed"), &e) {
-                        Error::TransportRecord(text) => refused.push(text),
-                        transport_wide => return Err(transport_wide),
-                    }
+                    return Err(Error::Transport(format!(
+                        "destination {destination} send failed: {e}"
+                    )));
                 }
             }
         }
@@ -516,24 +516,8 @@ impl OutputManager {
                 taken.mark(position);
             }
             if let Err(e) = sent {
-                {
-                    use std::sync::atomic::{AtomicU64, Ordering};
-                    static SEND_ERROR_SAMPLES: AtomicU64 = AtomicU64::new(0);
-                    if scalo::logger::log_sampled(&SEND_ERROR_SAMPLES, 1000) {
-                        error!(
-                            transport = transport.name(),
-                            error = %e,
-                            total = SEND_ERROR_SAMPLES.load(Ordering::Relaxed),
-                            "Output transport send failed (sampled 1/1000)"
-                        );
-                    }
-                }
-                if first_error
-                    .as_ref()
-                    .is_none_or(|held| retry_rank(&e) > retry_rank(held))
-                {
-                    first_error = Some(e);
-                }
+                note_send_error(transport.name(), &e);
+                keep_worst(&mut first_error, e);
             }
         }
 
@@ -541,6 +525,79 @@ impl OutputManager {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    /// Whether every default transport takes a block in one go, so
+    /// [`Self::send_block`] is worth calling.
+    #[must_use]
+    pub fn sends_blocks(&self) -> bool {
+        !self.transports.is_empty() && self.transports.iter().all(OutputTransport::sends_blocks)
+    }
+
+    /// Send `records`, each a topic and a payload, to the default transports as
+    /// one block a transport, marking in `taken`, one mask a record, each
+    /// output that takes it. The answers are in record order, and each is what
+    /// [`Self::send_all_but`] would answer for that record.
+    pub async fn send_block(
+        &self,
+        records: &[(Arc<str>, Bytes)],
+        taken: &mut [Taken],
+    ) -> Vec<Result<()>> {
+        let mut failures: Vec<Option<Error>> = records.iter().map(|_| None).collect();
+        for (position, transport) in self.transports.iter().enumerate() {
+            let pending: Vec<usize> = (0..records.len())
+                .filter(|&i| !taken[i].has(position))
+                .collect();
+            if pending.is_empty() {
+                continue;
+            }
+            let block: Vec<Record> = pending
+                .iter()
+                .map(|&i| {
+                    let (topic, payload) = &records[i];
+                    Record {
+                        payload: payload.clone(),
+                        key: Some(Arc::clone(topic)),
+                        headers: Vec::new(),
+                        metadata: RecordMeta {
+                            timestamp_ms: None,
+                            format: PayloadFormat::Auto,
+                        },
+                    }
+                })
+                .collect();
+            let start = std::time::Instant::now();
+            let mut results = transport.send_block(&block).await.into_iter();
+            let elapsed = start.elapsed();
+            let duration = metrics::histogram!(
+                "dfe_fetcher_transport_send_duration_seconds",
+                "transport" => transport.name()
+            );
+            for &i in &pending {
+                duration.record(elapsed.as_secs_f64());
+                // A record with no answer is not known sent, so it fails the tick.
+                let result = results.next().unwrap_or_else(|| {
+                    SendResult::Fatal(TransportError::Send("no answer for a record".into()))
+                });
+                match send_outcome(
+                    transport.name(),
+                    &records[i].0,
+                    elapsed,
+                    result,
+                    &mut taken[i],
+                ) {
+                    Ok(()) => taken[i].mark(position),
+                    Err(e) => {
+                        note_send_error(transport.name(), &e);
+                        keep_worst(&mut failures[i], e);
+                    }
+                }
+            }
+        }
+        failures
+            .into_iter()
+            .map(|failure| failure.map_or(Ok(()), Err))
+            .collect()
     }
 
     /// Check if all transports and named destinations are healthy.
@@ -795,65 +852,15 @@ mod tests {
         assert_eq!(taken.take_wait(), None);
     }
 
-    /// The record faults rdkafka names (as scalo carries them in its send
-    /// error text) and tonic's oversize wording are per-record; everything
-    /// else a fatal send can carry is the transport's.
+    /// A fatal send is the transport's fault whatever its text says, so no
+    /// record is dead-lettered for it.
     #[test]
-    fn a_fatal_send_is_a_record_fault_only_for_a_message_the_broker_names() {
-        let too_large = TransportError::Send(
+    fn a_fatal_send_is_never_a_record_fault() {
+        let fatal = SendResult::Fatal(TransportError::Send(
             "Message production error: MessageSizeTooLarge (Broker: Message size too large)".into(),
-        );
-        assert!(matches!(
-            classify_fatal("transport fatal", &too_large),
-            Error::TransportRecord(ref text) if text.contains("MessageSizeTooLarge")
         ));
-        let bad_record = TransportError::Send(
-            "Message production error: InvalidRecord (Broker: Broker failed to validate record)"
-                .into(),
-        );
-        assert!(matches!(
-            classify_fatal("transport fatal", &bad_record),
-            Error::TransportRecord(_)
-        ));
-        let grpc = TransportError::Send(
-            "Error, message length too large: found 5000000 bytes, the limit is: 4194304 bytes"
-                .into(),
-        );
-        assert!(matches!(
-            classify_fatal("destination send failed", &grpc),
-            Error::TransportRecord(_)
-        ));
-
-        let timed_out = TransportError::Send(
-            "Message production error: MessageTimedOut (Local: Message timed out)".into(),
-        );
-        assert!(matches!(
-            classify_fatal("transport fatal", &timed_out),
-            Error::Transport(ref text) if text.contains("MessageTimedOut")
-        ));
-        for transport_wide in [
-            TransportError::Send(
-                "Message production error: UnknownTopicOrPartition (Broker: Unknown topic or partition)".into(),
-            ),
-            TransportError::Send(
-                "Message production error: TopicAuthorizationFailed (Broker: Topic authorization failed)".into(),
-            ),
-            TransportError::Send(
-                "Message production error: AllBrokersDown (Local: All broker connections are down)".into(),
-            ),
-            TransportError::Closed,
-            TransportError::Timeout,
-            TransportError::Connection("refused".into()),
-            TransportError::Config("no route".into()),
-        ] {
-            assert!(
-                matches!(
-                    classify_fatal("transport fatal", &transport_wide),
-                    Error::Transport(_)
-                ),
-                "{transport_wide}"
-            );
-        }
+        let outcome = send_outcome("kafka", "t", Duration::ZERO, fatal, &mut Taken::default());
+        assert!(matches!(outcome, Err(Error::Transport(_))), "{outcome:?}");
     }
 
     /// A bus destination that names a topic takes that topic with the suffix
