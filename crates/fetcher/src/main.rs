@@ -20,6 +20,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 scalo::require_cpu_floor!();
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -221,10 +222,28 @@ fn apply_config_metrics_addr(app: &mut App) {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() -> ExitCode {
     // A TLS client built by any library in the graph (the HANA driver's, reqwest's) reads this default.
     scalo::tls::install_default_provider();
+    match async_runtime() {
+        Ok(runtime) => {
+            runtime.block_on(run());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("fatal: the async runtime could not start: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The process's async runtime, never on fewer than 2 workers: on one, a call
+/// that blocks it stops the probes answering.
+fn async_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    scalo::runtime::multi_thread().build()
+}
+
+async fn run() {
     let mut app = App::parse();
     apply_config_metrics_addr(&mut app);
 
@@ -722,6 +741,40 @@ mod tests {
 
     /// Serialises the tests that set process-wide env vars.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A CPU limit under 2 leaves tokio one worker, and a call that blocks it stops `/livez` answering.
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_blocked_worker_leaves_another_for_the_probes() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: test-only, serialised by ENV_LOCK
+        unsafe { std::env::set_var("TOKIO_WORKER_THREADS", "1") };
+        let runtime = async_runtime().expect("the runtime builds");
+        // SAFETY: test-only, serialised by ENV_LOCK
+        unsafe { std::env::remove_var("TOKIO_WORKER_THREADS") };
+
+        let (blocked, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        runtime.spawn(async move {
+            let _ = blocked.send(());
+            let _ = held.recv();
+        });
+        started.recv().expect("the blocking task starts");
+
+        let (answer, probe) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let _ = answer.send(());
+        });
+        let answered = probe.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        assert!(
+            answered.is_ok(),
+            "{} worker(s): the probe task waited on the blocked one",
+            runtime.metrics().num_workers()
+        );
+    }
 
     /// The version check `ServiceRuntime::build` resolves after `load_config`
     /// reads `yaml` as the `--config` file, with the env opt-out at `enabled`.
