@@ -4579,11 +4579,11 @@ pub struct ContainerExtractorConfig {
     pub stable_after_secs: u64,
 }
 
-fn default_restart_backoff_max() -> u64 {
+pub(crate) fn default_restart_backoff_max() -> u64 {
     60
 }
 
-fn default_stable_after() -> u64 {
+pub(crate) fn default_stable_after() -> u64 {
     300
 }
 
