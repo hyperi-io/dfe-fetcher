@@ -127,6 +127,11 @@ format_push_string = "allow"
 unused_self = "allow"
 map_unwrap_or = "allow"
 
+# Full debug info takes a database-feature test build about 1 GiB more memory,
+# on a CI runner with 16 GB. Backtraces still carry file and line.
+[profile.test]
+debug = "line-tables-only"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

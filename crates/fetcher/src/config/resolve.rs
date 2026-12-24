@@ -27,7 +27,7 @@
 
 use scalo::config::sensitive::SensitiveString;
 
-use crate::config::Config;
+use crate::config::{Config, IngestConfig};
 use scalo::secrets::{CredentialError, resolve};
 
 /// Resolve all `env:`/`vault:` spec strings on opted-in config fields.
@@ -51,9 +51,7 @@ pub async fn resolve_config_specs(config: &mut Config) -> Result<(), CredentialE
     }
     // Unresolved, a `vault:`/`env:` spec here becomes the literal bearer token
     // the server accepts -- an auth setting that reads as configured and is not.
-    if config.ingest.enabled {
-        resolve_opt_sensitive(&mut config.ingest.auth_token).await?;
-    }
+    resolve_ingest_specs(&mut config.ingest).await?;
     // The identity fields are not secrets, but they are specs: unresolved they
     // reach the provider as literal text and come back as a bad tenant or
     // project rather than as a configuration error.
@@ -160,6 +158,18 @@ pub async fn resolve_config_specs(config: &mut Config) -> Result<(), CredentialE
 async fn resolve_opt(field: &mut Option<String>) -> Result<(), CredentialError> {
     if let Some(spec) = field.as_deref() {
         *field = Some(resolve(spec).await?);
+    }
+    Ok(())
+}
+
+/// Resolve the ingest listener's specs, when it is enabled.
+///
+/// # Errors
+///
+/// [`CredentialError`] when a spec does not resolve.
+pub async fn resolve_ingest_specs(ingest: &mut IngestConfig) -> Result<(), CredentialError> {
+    if ingest.enabled {
+        resolve_opt_sensitive(&mut ingest.auth_token).await?;
     }
     Ok(())
 }

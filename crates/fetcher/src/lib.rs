@@ -45,6 +45,7 @@ pub mod emit;
 pub mod error;
 pub mod extractor;
 pub mod ingest;
+pub mod intakes;
 pub mod json_unwrap;
 pub mod metrics;
 pub mod output;
