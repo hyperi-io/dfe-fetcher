@@ -321,6 +321,22 @@ mod tests {
     }
 
     #[test]
+    fn a_descriptor_with_no_metric_name_is_a_decode_error_in_otlp() {
+        let ids = vec![json!({"Namespace": "AWS/EC2", "Dimensions": []})];
+        let response = json!({"MetricDataResults": [
+            {"Id": "q0", "Timestamps": [1_709_424_000.0], "Values": [1.0]}
+        ]});
+        let refused = expand(
+            &serde_json::to_vec(&response).unwrap(),
+            &ctx(json!({"output_format": "otlp"}), ids),
+        );
+        assert!(
+            matches!(&refused, Err(Error::Decode(reason)) if reason.contains("MetricName")),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
     fn a_response_joins_each_result_onto_its_descriptor_as_one_row_per_datapoint() {
         let ids = vec![
             descriptor("CPUUtilization", Some("Percent")),
