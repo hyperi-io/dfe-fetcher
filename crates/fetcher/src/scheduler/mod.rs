@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use futures::StreamExt as _;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -40,6 +41,9 @@ use scalo::secrets::CredentialError;
 /// rebuilt source's new driver starts, so a file tailer's last checkpoint is
 /// written first.
 pub const DRIVER_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many drivers shutdown stops at once.
+const STOPS_AT_ONCE: usize = 32;
 
 /// How soon a sync that did not settle is tried again: a spec that did not
 /// resolve, or a generation not yet confirmed stopped.
@@ -162,7 +166,9 @@ impl RunningSources {
             warn!("a fetch task did not end in time for shutdown");
         }
         let drivers = self.drivers();
-        let stops = futures::future::join_all(drivers.iter().map(|d| d.stop()));
+        let stops = futures::stream::iter(drivers.iter().map(|d| d.stop()))
+            .buffer_unordered(STOPS_AT_ONCE)
+            .collect::<Vec<_>>();
         if tokio::time::timeout_at(deadline, stops).await.is_err() {
             warn!(
                 "a source driver did not stop in time, so its tailer's last checkpoint may be missing"

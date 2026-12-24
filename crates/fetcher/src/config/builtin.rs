@@ -1321,15 +1321,19 @@ fn m365_audit_log_unit(content_type: &str) -> String {
 
 impl M365SourceConfig {
     /// The content types one `audit_log` service fetches: the knob's list
-    /// when it is set, else every feed.
+    /// when it is set, else every feed. A set knob must be a list of names.
     fn audit_log_feeds(service: &HashMap<String, Value>) -> Result<Vec<&str>> {
         let Some(listed) = service.get("content_types") else {
             return Ok(M365_AUDIT_LOG_FEEDS.to_vec());
         };
         let listed: Vec<&str> = listed
             .as_array()
-            .map(|items| items.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
+            .and_then(|items| items.iter().map(Value::as_str).collect())
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "sources.m365: `content_types` is {listed}, not a list of names"
+                ))
+            })?;
         if let Some(unknown) = listed.iter().find(|ct| !M365_AUDIT_LOG_FEEDS.contains(ct)) {
             return Err(Error::Config(format!(
                 "sources.m365: `content_types` names `{unknown}`, not one of {}",
@@ -3338,6 +3342,22 @@ mod tests {
             err.contains("sources.m365") && err.contains("Audit.Teams"),
             "{err}"
         );
+        for not_a_list in [
+            json!("Audit.Exchange"),
+            json!(null),
+            json!({"Audit.Exchange": true}),
+            json!(["Audit.Exchange", 1]),
+        ] {
+            let mut cfg = m365();
+            cfg.services[0].config = [("content_types".to_string(), not_a_list.clone())]
+                .into_iter()
+                .collect();
+            let err = cfg.instances().unwrap_err().to_string();
+            assert!(
+                err.contains("not a list of names"),
+                "{not_a_list}: {err}"
+            );
+        }
         let mut cfg = m365();
         cfg.services[0].config = [("content_types".to_string(), json!([]))]
             .into_iter()

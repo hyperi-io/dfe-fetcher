@@ -234,14 +234,19 @@ fn otlp_record(points: &[Point<'_>], stat: &str, region: &str) -> Result<Bytes> 
     }
     let metrics = grouped
         .into_values()
-        .map(|(d, data_points)| Metric {
-            name: d["MetricName"].as_str().unwrap_or_default().to_owned(),
-            description: String::new(),
-            unit: ucum(d.get("Unit").and_then(Value::as_str).unwrap_or("None")).to_owned(),
-            metadata: vec![kv("stat", stat)],
-            data: Some(metric::Data::Gauge(Gauge { data_points })),
+        .map(|(d, data_points)| {
+            let name = d["MetricName"].as_str().ok_or_else(|| {
+                Error::Decode("cloudwatch_metrics: a descriptor has no MetricName".to_owned())
+            })?;
+            Ok(Metric {
+                name: name.to_owned(),
+                description: String::new(),
+                unit: ucum(d.get("Unit").and_then(Value::as_str).unwrap_or("None")).to_owned(),
+                metadata: vec![kv("stat", stat)],
+                data: Some(metric::Data::Gauge(Gauge { data_points })),
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let request = ExportMetricsServiceRequest {
         resource_metrics: vec![ResourceMetrics {
             resource: Some(Resource {

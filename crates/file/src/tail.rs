@@ -199,7 +199,7 @@ mod tailer {
 
     use bytes::Bytes;
     use futures::channel::mpsc;
-    use futures::future::{BoxFuture, Shared, join_all};
+    use futures::future::{BoxFuture, Shared};
     use futures::{FutureExt, Sink, StreamExt};
     use tokio::sync::{Mutex, MutexGuard};
     use tokio::time::Instant;
@@ -222,6 +222,9 @@ mod tailer {
     use super::{FingerprintStrategy, ReadFrom, TailDecoder, TailSpec};
     use crate::FileSource;
     use crate::dump::glob_base;
+
+    /// How many runs left stopping are waited on at once.
+    const STOPS_AT_ONCE: usize = 32;
 
     /// Bytes the tailer reads from one file per pass (Vector's default).
     ///
@@ -679,7 +682,10 @@ mod tailer {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            let stopped = join_all(pending).await;
+            let stopped: Vec<Stopped> = futures::stream::iter(pending)
+                .buffered(STOPS_AT_ONCE)
+                .collect()
+                .await;
             self.stopping
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
