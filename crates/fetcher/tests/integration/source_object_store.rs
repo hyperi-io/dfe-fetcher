@@ -35,7 +35,7 @@ use dfe_fetcher::config::{
 };
 use dfe_fetcher_core::FetchWindow;
 
-use crate::builtin_run::{Landed, enriched};
+use crate::builtin_run::{Landed, enriched, env_secret};
 
 const ACCESS_KEY: &str = "AKIATESTFETCHER";
 const REGION: &str = "ap-southeast-2";
@@ -1000,9 +1000,10 @@ async fn a_credential_secret_document_supplies_both_keys() {
     let ObjectStoreBackendConfig::S3(s3) = &mut cfg.backends[0];
     s3.access_key_id = None;
     s3.secret_access_key = None;
-    s3.credential_secret = Some(
-        json!({"access_key_id": ACCESS_KEY, "secret_access_key": "from-the-document"}).to_string(),
-    );
+    s3.credential_secret = Some(env_secret(
+        "DFE_FETCHER_TEST_S3_CREDENTIALS",
+        &json!({"access_key_id": ACCESS_KEY, "secret_access_key": "from-the-document"}).to_string(),
+    ));
     let (outcome, rows) = run(config(cfg), None).await;
     outcome.expect("fetch");
     assert!(rows.is_empty(), "an empty prefix lands nothing");

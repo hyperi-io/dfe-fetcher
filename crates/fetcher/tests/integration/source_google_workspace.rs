@@ -33,9 +33,10 @@ use dfe_fetcher::config::{
 };
 use dfe_fetcher_core::FetchWindow;
 
-use crate::builtin_run::{Landed, enriched};
+use crate::builtin_run::{Landed, enriched, env_secret};
 use crate::common::{rsa_key_pair, service_account_key};
 
+const KEY_VARIABLE: &str = "DFE_FETCHER_TEST_WORKSPACE_KEY";
 const TOKEN_PATH: &str = "/token";
 const CLIENT_EMAIL: &str = "reports@test-project.iam.gserviceaccount.com";
 const REPORTS_SCOPE: &str = "https://www.googleapis.com/auth/admin.reports.audit.readonly";
@@ -128,7 +129,7 @@ fn workspace_config(
 ) -> GoogleWorkspaceSourceConfig {
     GoogleWorkspaceSourceConfig {
         enabled: true,
-        credential_secret: Some(tenant.key_json.clone()),
+        credential_secret: Some(env_secret(KEY_VARIABLE, &tenant.key_json)),
         admin_email: Some("audit-admin@example.com".into()),
         api_url_override: Some(server.uri()),
         token_url_override: Some(format!("{}{TOKEN_PATH}", server.uri())),
@@ -525,10 +526,13 @@ async fn a_refused_exchange_fails_the_tick_and_requests_no_data() {
     mount_page(&server, "login", vec![activity("q-1", "login")]).await;
     let (other_private, _) = rsa_key_pair();
     let mut cfg = workspace_config(&server, &tenant, &["login"]);
-    cfg.credential_secret = Some(service_account_key(
-        &other_private,
-        CLIENT_EMAIL,
-        "https://oauth2.googleapis.com/token",
+    cfg.credential_secret = Some(env_secret(
+        KEY_VARIABLE,
+        &service_account_key(
+            &other_private,
+            CLIENT_EMAIL,
+            "https://oauth2.googleapis.com/token",
+        ),
     ));
     let (outcome, rows) = run(config(cfg), None).await;
     assert!(rows.is_empty());
@@ -554,13 +558,13 @@ async fn two_connections_poll_independently() {
     cfg.connections = vec![
         GoogleWorkspaceConnection {
             id: "ws-corp".into(),
-            credential_secret: Some(tenant.key_json.clone()),
+            credential_secret: Some(env_secret(KEY_VARIABLE, &tenant.key_json)),
             admin_email: Some("admin@corp.example".into()),
             ..GoogleWorkspaceConnection::default()
         },
         GoogleWorkspaceConnection {
             id: "ws-lab".into(),
-            credential_secret: Some(tenant.key_json.clone()),
+            credential_secret: Some(env_secret(KEY_VARIABLE, &tenant.key_json)),
             admin_email: Some("admin@lab.example".into()),
             customer_id: Some("C0lab".into()),
             ..GoogleWorkspaceConnection::default()
@@ -653,10 +657,13 @@ async fn the_health_check_is_the_delegated_exchange() {
 
     let (other_private, _) = rsa_key_pair();
     let mut cfg = workspace_config(&server, &tenant, &["login"]);
-    cfg.credential_secret = Some(service_account_key(
-        &other_private,
-        CLIENT_EMAIL,
-        "https://oauth2.googleapis.com/token",
+    cfg.credential_secret = Some(env_secret(
+        KEY_VARIABLE,
+        &service_account_key(
+            &other_private,
+            CLIENT_EMAIL,
+            "https://oauth2.googleapis.com/token",
+        ),
     ));
     assert!(!matches!(health(config(cfg)).await, Ok(true)));
 }

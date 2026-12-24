@@ -30,7 +30,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 use dfe_fetcher::config::{Config, GcpConnection, GcpService, GcpSourceConfig};
 use dfe_fetcher_core::FetchWindow;
 
-use crate::builtin_run::{Landed, enriched};
+use crate::builtin_run::{Landed, enriched, env_secret};
 use crate::common::{rsa_key_pair, service_account_key};
 
 const ENTRIES: &str = "/v2/entries:list";
@@ -56,7 +56,10 @@ fn project_config(server: &MockServer, services: &[&str]) -> GcpSourceConfig {
     GcpSourceConfig {
         enabled: true,
         project_id: Some("test-project".into()),
-        credential_secret: Some("mock-gcp-token".into()),
+        credential_secret: Some(env_secret(
+            "DFE_FETCHER_TEST_GCP_BASE_TOKEN",
+            "mock-gcp-token",
+        )),
         api_url_override: Some(server.uri()),
         services: services.iter().map(|s| service(s, &[])).collect(),
         topic: "test-gcp".into(),
@@ -816,13 +819,13 @@ async fn two_connections_poll_independently() {
         GcpConnection {
             id: "gcp-prod".into(),
             project_id: Some("prod-project".into()),
-            credential_secret: Some("token-prod".into()),
+            credential_secret: Some(env_secret("DFE_FETCHER_TEST_GCP_PROD", "token-prod")),
             ..GcpConnection::default()
         },
         GcpConnection {
             id: "gcp-dev".into(),
             project_id: Some("dev-project".into()),
-            credential_secret: Some("token-dev".into()),
+            credential_secret: Some(env_secret("DFE_FETCHER_TEST_GCP_DEV", "token-dev")),
             ..GcpConnection::default()
         },
     ];

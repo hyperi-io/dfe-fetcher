@@ -677,6 +677,8 @@ impl Config {
             }
         }
 
+        self.validate_secret_references()?;
+
         // Validate multi-endpoint connection ids: each connection needs a
         // non-empty id, unique within its type. The id is the cursor key (C4)
         // and the metric/log label; a collision would cross-checkpoint two
@@ -719,6 +721,20 @@ impl Config {
         // sources it counts are known to be sound.
         self.validate_instance_id()?;
 
+        Ok(())
+    }
+
+    /// Refuse a typed block, enabled or not, whose `credential_secret` or
+    /// `private_key_secret` holds anything but a secret reference. An empty
+    /// value is an unset one.
+    fn validate_secret_references(&self) -> Result<()> {
+        let sources = scalo::expose_during(|| serde_json::to_value(&self.sources))
+            .map_err(|e| Error::Config(format!("sources cannot be read: {e}")))?;
+        for block in REGISTRY {
+            if let Some(settings) = sources.get(block.name) {
+                refuse_secret_literals(&format!("sources.{}", block.name), settings)?;
+            }
+        }
         Ok(())
     }
 
@@ -1118,6 +1134,42 @@ fn overlay_opt<T: Clone>(dst: &mut Option<T>, src: &Option<T>) {
     if src.is_some() {
         dst.clone_from(src);
     }
+}
+
+/// Refuse the first `credential_secret` or `private_key_secret` at or below
+/// `settings` that names no secret, by its path and never its value.
+fn refuse_secret_literals(path: &str, settings: &serde_json::Value) -> Result<()> {
+    match settings {
+        serde_json::Value::Object(fields) => {
+            for (name, value) in fields {
+                let path = format!("{path}.{name}");
+                match value.as_str() {
+                    Some(spec)
+                        if matches!(name.as_str(), "credential_secret" | "private_key_secret")
+                            && !spec.is_empty() =>
+                    {
+                        if !scalo::secrets::is_reference(spec) {
+                            return Err(Error::Config(format!(
+                                "{path}: takes a secret reference such as \
+                                 `vault:kv/data/app:key`, `env:NAME` or `file:/path`, \
+                                 not the secret itself"
+                            )));
+                        }
+                        scalo::secrets::check_spec(spec)
+                            .map_err(|issue| Error::Config(format!("{path}: {issue}")))?;
+                    }
+                    _ => refuse_secret_literals(&path, value)?,
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                refuse_secret_literals(&format!("{path}[{index}]"), item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Validate the connection ids of one source type: each must be non-empty and
@@ -1776,7 +1828,7 @@ pub struct AwsConnection {
 
     /// Secret source for credentials ("provider:path:key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Endpoint URL override for testing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1809,7 +1861,7 @@ pub struct AwsSourceConfig {
     /// Secret source for credentials.
     /// Format: `vault:<mount>/data/<path>:<key>` (e.g. `vault:kv/data/aws:credentials`);
     /// the literal `data` segment names the KV v2 mount.
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Fetch interval override in seconds.
     pub interval_secs: Option<u64>,
@@ -1921,7 +1973,7 @@ pub struct AzureConnection {
 
     /// Secret source for credentials ("provider:path:key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Subscription ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1961,7 +2013,7 @@ pub struct AzureSourceConfig {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source for credentials.
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Subscription ID.
     pub subscription_id: Option<String>,
@@ -2091,7 +2143,7 @@ pub struct M365Connection {
 
     /// Secret source for credentials ("provider:path:key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Management API (manage.office.com) base URL override for testing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2127,7 +2179,7 @@ pub struct M365SourceConfig {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source for credentials.
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Fetch interval override in seconds.
     pub interval_secs: Option<u64>,
@@ -2255,7 +2307,7 @@ pub struct GcpConnection {
 
     /// Secret source for credentials ("provider:path:key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base URL override for testing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2285,7 +2337,7 @@ pub struct GcpSourceConfig {
     pub service_account_key: Option<SensitiveString>,
 
     /// Secret source for credentials.
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Fetch interval override in seconds.
     pub interval_secs: Option<u64>,
@@ -2412,7 +2464,7 @@ pub struct GithubSourceConfig {
 
     /// Secret source spec for the token (e.g. `vault:kv/data/github:token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base URL override for testing (e.g. wiremock).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2460,7 +2512,7 @@ pub struct GithubConnection {
 
     /// Secret source spec for the token ("provider:path:key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base URL override for testing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2562,7 +2614,7 @@ pub struct OktaSourceConfig {
 
     /// Secret source spec for the token (e.g. `vault:kv/data/okta:token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2610,7 +2662,7 @@ pub struct OktaConnection {
 
     /// Secret source spec for the token ("provider:path:key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2716,7 +2768,7 @@ pub struct CloudflareSourceConfig {
 
     /// Secret source spec for the token (e.g. `vault:kv/data/cloudflare:token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2760,7 +2812,7 @@ pub struct CloudflareConnection {
 
     /// Secret source spec for the token ("provider:path:key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2852,7 +2904,7 @@ pub struct OnePasswordSourceConfig {
     /// Secret source spec for the token
     /// (e.g. `vault:kv/data/onepassword:events_token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
     /// Production default: `https://events.1password.com`.
@@ -2894,7 +2946,7 @@ pub struct OnePasswordConnection {
 
     /// Secret source spec for the token ("provider:path:key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2996,7 +3048,7 @@ pub struct CrowdstrikeSourceConfig {
     /// Secret source spec for the client_secret
     /// (e.g. `vault:kv/data/crowdstrike:client_secret`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Fetch interval override in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3040,7 +3092,7 @@ pub struct CrowdstrikeConnection {
 
     /// Secret source spec for the client_secret ("provider:path:key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Per-connection fetch-interval override in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3129,7 +3181,7 @@ pub struct SlackSourceConfig {
     /// Secret source spec for the token
     /// (e.g. `vault:kv/data/slack:audit_token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3169,7 +3221,7 @@ pub struct SlackConnection {
 
     /// Secret source spec for the token ("provider:path:key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3267,7 +3319,7 @@ pub struct BitwardenSourceConfig {
     /// Secret source spec for the client_secret
     /// (e.g. `vault:kv/data/bitwarden:client_secret`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base override (default `https://api.bitwarden.com`).
     /// Self-hosted: `https://your-host/api`.
@@ -3318,7 +3370,7 @@ pub struct BitwardenConnection {
 
     /// Secret source spec for the client_secret ("provider:path:key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3456,7 +3508,7 @@ pub struct DuoSourceConfig {
     /// Secret source spec for the secret_key
     /// (e.g. `vault:kv/data/duo:skey`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Which version of Duo's request signing the tenant verifies; `v5`
     /// unless an older tenant needs `v2`, which signs SHA-1 and warns.
@@ -3509,7 +3561,7 @@ pub struct DuoConnection {
 
     /// Secret source spec for the secret_key ("provider:path:key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3711,7 +3763,7 @@ pub struct GoogleWorkspaceSourceConfig {
     /// Secret source spec for the SA key
     /// (e.g. `vault:kv/data/google_workspace:sa_key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Admin email the SA impersonates (the `sub` claim of the signed JWT).
     /// Must be a Workspace admin in the target tenant; without this the
@@ -3769,7 +3821,7 @@ pub struct GoogleWorkspaceConnection {
 
     /// Secret source spec for the SA key ("provider:path:key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Admin email the SA impersonates (the `sub` claim of the signed JWT).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3919,7 +3971,7 @@ pub struct SalesforceSourceConfig {
     /// (e.g. `vault:kv/data/salesforce:private_key`). Takes precedence over
     /// `private_key` when set. JWT-bearer flow only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub private_key_secret: Option<String>,
+    pub private_key_secret: Option<SensitiveString>,
 
     /// Connected app consumer secret. client-credentials flow only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3929,7 +3981,7 @@ pub struct SalesforceSourceConfig {
     /// (e.g. `vault:kv/data/salesforce:client_secret`). Takes precedence
     /// over `client_secret` when set. client-credentials flow only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Pin the API instance URL instead of using the token response's
     /// `instance_url`. For testing or custom-domain deployments.
@@ -3986,7 +4038,7 @@ pub struct SalesforceConnection {
 
     /// Secret source spec resolving to the RSA private key PEM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub private_key_secret: Option<String>,
+    pub private_key_secret: Option<SensitiveString>,
 
     /// Connected app consumer secret (client-credentials flow only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3994,7 +4046,7 @@ pub struct SalesforceConnection {
 
     /// Secret source spec resolving to the consumer secret ("provider:path:key").
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Pin the API instance URL for this connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4118,7 +4170,7 @@ pub struct GcpPubsubSourceConfig {
     /// Secret source spec for the SA key
     /// (e.g. `vault:kv/data/gcp-pubsub:sa_key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing
     /// (default `https://pubsub.googleapis.com`).
@@ -4263,7 +4315,7 @@ pub struct S3BackendConfig {
     /// Vault secret spec containing both access_key_id +
     /// secret_access_key as a JSON object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential_secret: Option<String>,
+    pub credential_secret: Option<SensitiveString>,
 
     /// Seconds an object must age before it is read, used only where the
     /// store refuses `ListMultipartUploads`. Default 300 (the profile's).
@@ -5978,7 +6030,7 @@ mod tests {
     fn a_typed_block_service_the_profile_has_no_unit_for_is_refused_naming_the_accepted_names() {
         let mut cfg = valid_config();
         cfg.sources.aws.enabled = true;
-        cfg.sources.aws.credential_secret = Some("vault:kv/data/aws:credentials".to_string());
+        cfg.sources.aws.credential_secret = Some("vault:kv/data/aws:credentials".into());
         cfg.sources.aws.services = vec![AwsService {
             name: "cloudtrial".to_string(),
             config: HashMap::new(),
@@ -6963,7 +7015,7 @@ sources:
     fn a_derived_typed_block_id_is_not_refused_alongside_generic_sources() {
         let mut cfg = from_yaml(TWO_GENERIC_SOURCES);
         cfg.sources.aws.enabled = true;
-        cfg.sources.aws.credential_secret = Some("vault:kv/data/aws:credentials".to_string());
+        cfg.sources.aws.credential_secret = Some("vault:kv/data/aws:credentials".into());
         cfg.sources.aws.services = vec![AwsService {
             name: "cloudtrail".to_string(),
             config: HashMap::new(),
@@ -7321,7 +7373,7 @@ sources:
             AwsConnection {
                 id: "acct-a".to_string(),
                 region: Some("eu-west-1".to_string()),
-                credential_secret: Some("vault:kv/data/a:creds".to_string()),
+                credential_secret: Some("vault:kv/data/a:creds".into()),
                 ..Default::default()
             },
             AwsConnection {
@@ -7339,8 +7391,8 @@ sources:
         assert_eq!(resolved[0].id, "acct-a");
         assert_eq!(resolved[0].config.region, "eu-west-1");
         assert_eq!(
-            resolved[0].config.credential_secret.as_deref(),
-            Some("vault:kv/data/a:creds")
+            resolved[0].config.credential_secret,
+            Some("vault:kv/data/a:creds".into())
         );
         // Shared type-level fields are preserved on every connection.
         assert_eq!(resolved[0].config.topic, "aws");
@@ -7457,7 +7509,7 @@ sources:
                 .iter()
                 .map(|id| AwsConnection {
                     id: (*id).to_owned(),
-                    credential_secret: Some(format!("vault:kv/data/{id}:credentials")),
+                    credential_secret: Some(format!("vault:kv/data/{id}:credentials").into()),
                     ..Default::default()
                 })
                 .collect();
@@ -7506,12 +7558,12 @@ sources:
         cfg.sources.aws.connections = vec![
             AwsConnection {
                 id: "acct-a".to_string(),
-                credential_secret: Some("vault:kv/data/aws-a:credentials".to_string()),
+                credential_secret: Some("vault:kv/data/aws-a:credentials".into()),
                 ..Default::default()
             },
             AwsConnection {
                 id: "acct-b".to_string(),
-                credential_secret: Some("vault:kv/data/aws-b:credentials".to_string()),
+                credential_secret: Some("vault:kv/data/aws-b:credentials".into()),
                 ..Default::default()
             },
         ];
@@ -7570,5 +7622,81 @@ sources:
         // All connections of a group share the one type-level topic (C2).
         assert_eq!(resolved[0].config.topic, "aws");
         assert_eq!(resolved[1].config.topic, "aws");
+    }
+
+    /// Every `credential_secret` and `private_key_secret` takes a secret
+    /// reference. Anything else in one is refused on a disabled block too, by
+    /// the key's path and never its value, and neither `Debug` nor `Serialize`
+    /// prints what the key holds.
+    #[test]
+    fn a_literal_in_a_secret_reference_key_is_refused_by_its_path() {
+        const LITERAL: &str = "hunter2-literal";
+        let block = |name: &str, key: &str| {
+            (
+                format!("sources.{name}.{key}"),
+                format!("sources:\n  {name}:\n    {key}: SPEC\n"),
+            )
+        };
+        let connection = |name: &str, key: &str| {
+            (
+                format!("sources.{name}.connections[1].{key}"),
+                format!(
+                    "sources:\n  {name}:\n    connections:\n      - id: a\n      - id: b\n        {key}: SPEC\n"
+                ),
+            )
+        };
+        let mut cases = vec![
+            block("gcp_pubsub", "credential_secret"),
+            block("salesforce", "private_key_secret"),
+            connection("salesforce", "private_key_secret"),
+            (
+                "sources.object_store.backends[0].credential_secret".to_owned(),
+                "sources:\n  object_store:\n    backends:\n      - provider: s3\n        region: ap-southeast-2\n        buckets: []\n        credential_secret: SPEC\n"
+                    .to_owned(),
+            ),
+        ];
+        for name in [
+            "aws",
+            "azure",
+            "m365",
+            "gcp",
+            "github",
+            "okta",
+            "cloudflare",
+            "onepassword",
+            "crowdstrike",
+            "slack",
+            "bitwarden",
+            "duo",
+            "google_workspace",
+            "salesforce",
+        ] {
+            cases.push(block(name, "credential_secret"));
+            cases.push(connection(name, "credential_secret"));
+        }
+
+        for (path, yaml) in cases {
+            for allowed in [
+                "env:FETCHER_KEY",
+                "vault:kv/data/a:key",
+                "file:/run/key",
+                "\"\"",
+            ] {
+                from_yaml(&yaml.replace("SPEC", allowed))
+                    .validate()
+                    .unwrap_or_else(|e| panic!("{path}: {allowed}: {e}"));
+            }
+            for refused in [LITERAL, "Vault:kv/data/a:hunter2-literal"] {
+                let cfg = from_yaml(&yaml.replace("SPEC", refused));
+                let err = cfg.validate().expect_err(&path).to_string();
+                assert!(err.contains(&format!("{path}: ")), "{path}: {err}");
+                assert!(!err.contains(LITERAL), "{path}: {err}");
+                assert!(!format!("{cfg:?}").contains(LITERAL), "{path}: Debug");
+                assert!(
+                    !serde_json::to_string(&cfg).unwrap().contains(LITERAL),
+                    "{path}: Serialize"
+                );
+            }
+        }
     }
 }

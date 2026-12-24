@@ -670,6 +670,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
         default: null
       interval_secs:
         description: Fetch interval override in seconds.
@@ -757,6 +759,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       endpoint_override:
         description: Endpoint URL override for testing.
         type:
@@ -806,6 +810,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
         default: null
       subscription_id:
         description: Subscription ID.
@@ -908,6 +914,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       subscription_id:
         description: Subscription ID.
         type:
@@ -972,6 +980,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
         default: null
       interval_secs:
         description: Fetch interval override in seconds.
@@ -1074,6 +1084,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       management_url_override:
         description: Management API (manage.office.com) base URL override for testing.
         type:
@@ -1127,6 +1139,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
         default: null
       interval_secs:
         description: Fetch interval override in seconds.
@@ -1215,6 +1229,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: API base URL override for testing.
         type:
@@ -1279,6 +1295,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: API base URL override for testing (e.g. wiremock).
         type:
@@ -1362,6 +1380,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: API base URL override for testing.
         type:
@@ -1417,6 +1437,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: API base override for testing.
         type:
@@ -1503,6 +1525,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: API base override for testing.
         type:
@@ -1552,6 +1576,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: API base override for testing.
         type:
@@ -1632,6 +1658,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: API base override for testing.
         type:
@@ -1675,6 +1703,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: |-
           API base override for testing.
@@ -1753,6 +1783,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: API base override for testing.
         type:
@@ -1811,6 +1843,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       interval_secs:
         description: Fetch interval override in seconds.
         type:
@@ -1893,6 +1927,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       interval_secs:
         description: Per-connection fetch-interval override in seconds.
         type:
@@ -1931,6 +1967,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: API base override for testing.
         type:
@@ -2006,6 +2044,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: API base override for testing.
         type:
@@ -2058,6 +2098,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: |-
           API base override (default `https://api.bitwarden.com`).
@@ -2144,6 +2186,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: API base override.
         type:
@@ -2206,6 +2250,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       signature_version:
         description: |-
           Which version of Duo's request signing the tenant verifies; `v5`
@@ -2313,6 +2359,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: API base override for testing.
         type:
@@ -2500,6 +2548,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       admin_email:
         description: |-
           Admin email the SA impersonates (the `sub` claim of the signed JWT).
@@ -2601,6 +2651,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       admin_email:
         description: Admin email the SA impersonates (the `sub` claim of the signed JWT).
         type:
@@ -2678,6 +2730,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       api_url_override:
         description: |-
           API base override for testing
@@ -2823,6 +2877,8 @@ $defs:
           type:
           - string
           - "null"
+          x-scalo-secret: true
+          writeOnly: true
         settle_secs:
           description: |-
             Seconds an object must age before it is read, used only where the
@@ -2988,6 +3044,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       client_secret:
         description: Connected app consumer secret. client-credentials flow only.
         type:
@@ -3003,6 +3061,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       instance_url_override:
         description: |-
           Pin the API instance URL instead of using the token response's
@@ -3101,6 +3161,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       client_secret:
         description: Connected app consumer secret (client-credentials flow only).
         type:
@@ -3113,6 +3175,8 @@ $defs:
         type:
         - string
         - "null"
+        x-scalo-secret: true
+        writeOnly: true
       instance_url_override:
         description: Pin the API instance URL for this connection.
         type:

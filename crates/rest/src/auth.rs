@@ -65,6 +65,7 @@ use scalo::auth::{
     HeaderPlacement, MetadataServer, Placement, QueryPlacement, TokenPost, TokenReading,
 };
 use scalo::http_client::{RequestSigner, SignError, Unsigned};
+use scalo::response_body::read_capped;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
@@ -913,6 +914,10 @@ pub(crate) fn credential_url_issue(url: &str) -> Option<String> {
     })
 }
 
+/// The most of a login or STS response that is read: a credential document is
+/// a few KiB, and past this the exchange fails.
+const EXCHANGE_BODY_BYTES: usize = 256 * 1024;
+
 /// What a refused login is allowed to say.
 ///
 /// The status and nothing else. A login response is not RFC 6749, so there is
@@ -1046,10 +1051,11 @@ impl SessionExchange {
                     ))
                 }),
             SessionToken::At(pointer) => {
-                let body: Value = response
-                    .json()
+                let body = read_capped(response, EXCHANGE_BODY_BYTES)
                     .await
-                    .map_err(|e| malformed(e.without_url().to_string()))?;
+                    .map_err(|e| malformed(e.to_string()))?;
+                let body: Value =
+                    serde_json::from_slice(&body).map_err(|e| malformed(e.to_string()))?;
                 body.pointer(pointer)
                     .and_then(Value::as_str)
                     .filter(|token| !token.is_empty())
@@ -1487,6 +1493,43 @@ enum SigV4Keys {
     },
     /// One spec resolving to a JSON document carrying both.
     Json(Secret),
+}
+
+/// reqsign's transport to STS, on the exchange clients, so the role's exchange
+/// runs `rest_client.tls` as every other credential exchange does.
+#[derive(Debug)]
+struct StsClient(Arc<ExchangeClients>);
+
+impl reqsign::HttpSend for StsClient {
+    async fn http_send(
+        &self,
+        request: http::Request<bytes::Bytes>,
+    ) -> reqsign::Result<http::Response<bytes::Bytes>> {
+        let (parts, body) = request.into_parts();
+        let url = parts.uri.to_string();
+        let client = self
+            .0
+            .for_url(&url)
+            .map_err(|e| reqsign::Error::unexpected("no client for STS").with_source(e))?;
+        let response = client
+            .send_signed(
+                parts.method,
+                &url,
+                Some(body.to_vec()),
+                |builder| builder.headers(parts.headers.clone()),
+                &Unsigned,
+            )
+            .await
+            .map_err(|e| reqsign::Error::unexpected("STS request failed").with_source(e))?;
+        let mut answer = http::Response::new(bytes::Bytes::new());
+        *answer.status_mut() = response.status();
+        *answer.headers_mut() = response.headers().clone();
+        *answer.body_mut() = read_capped(response, EXCHANGE_BODY_BYTES)
+            .await
+            .map_err(|e| reqsign::Error::unexpected("STS response not read").with_source(e))?
+            .into();
+        Ok(answer)
+    }
 }
 
 /// The role an instance's keys assume: one STS `AssumeRole` per instance on
@@ -2256,7 +2299,8 @@ impl AuthMode {
                         ));
                     }
                 };
-                let context = reqsign::default_context();
+                let context =
+                    reqsign::default_context().with_http_send(StsClient(Arc::clone(&http)));
                 AuthMode::SigV4(Box::new(SigV4 {
                     service: Template::compile(&spec.sigv4.service)?,
                     region: Template::compile(&spec.sigv4.region)?,
@@ -3792,6 +3836,54 @@ mod tests {
         );
     }
 
+    /// The STS exchange runs `rest_client.tls`: it trusts a CA only `ca_paths`
+    /// names, and agrees ML-KEM-1024 with a `cnsa2` server.
+    #[tokio::test]
+    async fn the_sts_exchange_runs_the_rest_client_tls() {
+        use crate::request::tests::{Server, tls_server};
+
+        let (config, chain) = Server::Cnsa2.config();
+        let (addr, server) = tls_server(config);
+        let http = crate::request::exchange_clients(&scalo::tls::ClientTlsConfig {
+            trust: scalo::tls::TrustChoice::Bundle,
+            ca_paths: vec![chain.ca_file.path().to_path_buf()],
+            ..scalo::tls::ClientTlsConfig::default()
+        })
+        .unwrap();
+        let mut sigv4_spec = spec(&[AuthKind::SigV4]);
+        sigv4_spec.sigv4.service = "cloudtrail".into();
+        sigv4_spec.sigv4.region = "ap-southeast-2".into();
+        let mode = AuthMode::build(
+            &sigv4_spec,
+            &InstanceAuth {
+                mode: AuthKind::SigV4,
+                access_key_id: Some("AKIAIOSFODNN7EXAMPLE".into()),
+                secret_access_key: Some(NEVER_PRINTED.into()),
+                assume_role_arn: Some("arn:aws:iam::123456789012:role/dfe-reader".into()),
+                ..InstanceAuth::default()
+            },
+            http,
+            &TemplateCtx::new(),
+        )
+        .unwrap();
+        let AuthMode::SigV4(signer) = &mode else {
+            panic!("sigv4")
+        };
+        let role = signer.assume_role.as_ref().expect("a role to assume");
+
+        let answer = role
+            .context
+            .http_send(
+                http::Request::get(format!("https://{addr}/?Action=AssumeRole"))
+                    .body(bytes::Bytes::new())
+                    .unwrap(),
+            )
+            .await;
+        let agreed = server.join().unwrap();
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(agreed, Some(rustls::NamedGroup::MLKEM1024));
+    }
+
     #[tokio::test]
     async fn an_env_spec_resolves_once_and_a_missing_variable_is_a_credential_error() {
         let secret = Secret::new("env:DFE_FETCHER_TEST_MISSING_SECRET_VAR".into());
@@ -4360,6 +4452,62 @@ mod tests {
             token_at: Some(String::new()),
             header: "vmware-api-session-id".into(),
             ..SessionLoginSpec::default()
+        }
+    }
+
+    /// A login response is read under a cap, whether its length is declared or
+    /// only read, and the token in a body past it is never taken.
+    #[tokio::test]
+    async fn a_login_response_past_the_cap_is_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let document = |pad: usize| format!(r#"{{"token":"t0k","pad":"{}"}}"#, "x".repeat(pad));
+        let small = document(8);
+        let large = document(1024 * 1024);
+        for (name, body, declared, taken) in [
+            ("small, declared", &small, true, true),
+            ("small, chunked", &small, false, true),
+            ("large, declared", &large, true, false),
+            ("large, chunked", &large, false, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let length = body.len();
+            let answer = if declared {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+                )
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n\
+                     {length:x}\r\n{body}\r\n0\r\n\r\n"
+                )
+            };
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = socket.read(&mut request).await;
+                let _ = socket.write_all(answer.as_bytes()).await;
+            });
+
+            let mut login = spec(&[AuthKind::SessionLogin]);
+            login.session_login = SessionLoginSpec {
+                url: format!("http://{addr}/api/session"),
+                token_at: Some("/token".into()),
+                ..vcenter_login()
+            };
+            let mode = build(&login, &identity(AuthKind::SessionLogin)).unwrap();
+            let mut request =
+                reqwest::Request::new(reqwest::Method::GET, "https://a.example/".parse().unwrap());
+            let signed = authorize(&mode, &mut request, &TemplateCtx::new()).await;
+            if taken {
+                signed.unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(request.headers()["vmware-api-session-id"], "t0k", "{name}");
+            } else {
+                let err = signed.expect_err(name).to_string();
+                assert!(err.contains("over 262144 bytes"), "{name}: {err}");
+                assert!(!err.contains("t0k"), "{name}: {err}");
+            }
         }
     }
 
