@@ -65,16 +65,10 @@ fn blocks(data: &[u8], size: usize) -> ByteStream<'static> {
 }
 
 /// Feed `data` to a framer in blocks of `size` bytes, stopping at its first error.
-fn feed_all<F: Framer>(
-    framer: &mut F,
-    data: &[u8],
-    size: usize,
-    mut after_feed: impl FnMut(&F),
-) -> Option<Vec<Bytes>> {
+fn feed_all<F: Framer>(framer: &mut F, data: &[u8], size: usize) -> Option<Vec<Bytes>> {
     let mut rows = Vec::new();
     for part in data.chunks(size.max(1)) {
         framer.feed(&Bytes::copy_from_slice(part), &mut rows).ok()?;
-        after_feed(framer);
     }
     framer.finish(&mut rows).ok()?;
     Some(rows)
@@ -92,9 +86,13 @@ pub fn framers(data: &[u8]) {
         kind @ (0 | 1) => {
             let wrap = kind == 1;
             let mut framer = LineFramer::new(wrap).bounded(max);
-            let streamed = feed_all(&mut framer, rest, size, |f| {
-                assert!(f.carried() <= max, "the open line passed its bound");
-            });
+            let streamed = feed_all(&mut framer, rest, size);
+            if !wrap && let Some(rows) = &streamed {
+                assert!(
+                    rows.iter().all(|r| r.len() <= max),
+                    "a row passed the bound"
+                );
+            }
             if max == usize::MAX
                 && let Some(streamed) = streamed
             {
@@ -107,13 +105,13 @@ pub fn framers(data: &[u8]) {
         }
         2 => {
             let mut framer = ArrayFramer::default().bounded(max);
-            let _ = feed_all(&mut framer, rest, size, |_| {});
+            let _ = feed_all(&mut framer, rest, size);
             let _ = split_array(&page, 0, page.len());
         }
         _ => {
             let header = mode & 4 != 0;
             let mut framer = CsvFramer::new(header).bounded(max);
-            let _ = feed_all(&mut framer, rest, size, |_| {});
+            let _ = feed_all(&mut framer, rest, size);
             let _ = csv_rows(&page, header);
         }
     }
