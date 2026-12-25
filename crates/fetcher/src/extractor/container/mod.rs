@@ -35,9 +35,10 @@ use crate::pipeline::PipelineState;
 /// up on: the grace `docker stop --time 10` gives the container.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
-/// How long the kill of a timed-out container is repeated before its client is
+/// How long the kill or the stop of a container is repeated before its client is
 /// killed instead: a busy disk can hold up the container's creation for over a
-/// minute, and a runtime that never takes the kill must not end the schedule.
+/// minute, and a runtime that never ends it must not end the schedule or hold up
+/// the extractor that replaces this one.
 const KILL_LIMIT: Duration = Duration::from_mins(5);
 
 /// The pause before a held stdout line is sent again: 1 s doubling to 30 s,
@@ -184,12 +185,7 @@ impl ContainerExtractor {
         }
     }
 
-    /// Kill a container that ran past its timeout.
-    ///
-    /// The runtime client is left to exit by itself, which it does once the
-    /// container has been removed: killed any sooner, it leaves behind a
-    /// container the runtime was still creating. A runtime that has not taken
-    /// the kill by `kill_limit` loses its client anyway, so the next run starts.
+    /// Kill a container that ran past its timeout, or stop it once told to stop.
     async fn kill_container(&self, child: &mut Child) {
         warn!(
             name = %self.config.name,
@@ -197,24 +193,38 @@ impl ContainerExtractor {
             "Container timed out, killing it"
         );
         let container = self.container_name();
-        let killing = runtime::keep_killing(self.runtime_cmd(), &container);
-        let killed = tokio::select! {
+        let kill = async {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => {
+                    runtime::keep_stopping(self.runtime_cmd(), &container).await;
+                }
+                () = runtime::keep_killing(self.runtime_cmd(), &container) => {}
+            }
+            tokio::time::sleep(STOP_GRACE).await;
+        };
+        self.end_client(child, kill).await;
+    }
+
+    /// Wait for `child`, the client running the container, to exit while
+    /// `ending` ends the container.
+    ///
+    /// The client exits by itself once the container has been removed: killed
+    /// any sooner, it leaves behind a container the runtime was still creating.
+    /// It is killed when `ending` is over, or at `kill_limit` with a warning.
+    async fn end_client(&self, child: &mut Child, ending: impl Future<Output = ()>) {
+        tokio::select! {
             biased;
             _ = child.wait() => return,
-            () = self.cancel.cancelled() => return self.stop_container(child).await,
-            killed = tokio::time::timeout(self.kill_limit, killing) => killed.is_ok(),
-        };
-        if !killed {
-            warn!(
-                container = %container,
-                limit_secs = self.kill_limit.as_secs(),
-                "The container runtime never took the kill: giving up, and the container may be left"
-            );
+            ended = tokio::time::timeout(self.kill_limit, ending) => if ended.is_err() {
+                warn!(
+                    container = %self.container_name(),
+                    limit_secs = self.kill_limit.as_secs(),
+                    "The container's client never exited: killing it, and the container may be left"
+                );
+            }
         }
-        let exited = killed && tokio::time::timeout(STOP_GRACE, child.wait()).await.is_ok();
-        if !exited {
-            let _ = child.start_kill();
-        }
+        let _ = child.kill().await;
     }
 
     /// Deliver one stdout line, counting it received only once it is
@@ -305,11 +315,10 @@ impl ContainerExtractor {
     /// Stop the container until `child`, the client running it, has exited.
     async fn stop_container(&self, child: &mut Child) {
         let container = self.container_name();
-        tokio::select! {
-            biased;
-            _ = child.wait() => {}
-            never = runtime::keep_stopping(self.runtime_cmd(), &container) => never,
-        }
+        let stop = async {
+            runtime::keep_stopping(self.runtime_cmd(), &container).await;
+        };
+        self.end_client(child, stop).await;
     }
 
     /// Deliver one stdout line as a record on the extractor's topic. A send
@@ -992,11 +1001,12 @@ esac
         }
     }
 
-    /// A timed-out run fails as timed out with its client gone, whether the
-    /// runtime creates the container late, never kills it, or is told to stop
-    /// it meanwhile. Only a container never killed is warned of a second time.
+    /// A run that times out or is told to stop ends with its client gone,
+    /// whether the runtime creates the container late, never kills it, is told
+    /// to stop it meanwhile, or has a client that hangs on after the stop. Only
+    /// giving up on the runtime warns that the container may be left.
     #[tokio::test]
-    async fn a_timed_out_run_ends_however_late_or_deaf_the_runtime_is() {
+    async fn a_run_ends_however_late_or_deaf_the_runtime_is() {
         let late = r#"case "$1" in
   run) echo $$ > pid; (sleep 3; touch left) & exec sleep 3600 ;;
   kill) mv left removed 2>/dev/null && kill -9 "$(cat pid)" ;;
@@ -1008,10 +1018,44 @@ esac
   stop) kill "$(cat pid)" ;;
 esac
 "#;
-        for (case, runtime, kill_limit, stopped, warnings) in [
-            ("created late", late, KILL_LIMIT, false, 1),
-            ("never killed", deaf, Duration::from_secs(2), false, 2),
-            ("told to stop", deaf, KILL_LIMIT, true, 1),
+        let hung = r#"case "$1" in
+  run) echo $$ > pid; touch asked; exec sleep 3600 ;;
+esac
+"#;
+        let short = Duration::from_secs(2);
+        for (case, mode, runtime, kill_limit, stopped, warnings) in [
+            (
+                "created late",
+                ContainerMode::Scheduled,
+                late,
+                KILL_LIMIT,
+                false,
+                1,
+            ),
+            (
+                "never killed",
+                ContainerMode::Scheduled,
+                deaf,
+                short,
+                false,
+                2,
+            ),
+            (
+                "told to stop",
+                ContainerMode::Scheduled,
+                deaf,
+                KILL_LIMIT,
+                true,
+                1,
+            ),
+            (
+                "replaced, client hung",
+                ContainerMode::Continuous,
+                hung,
+                short,
+                true,
+                1,
+            ),
         ] {
             for communication in [Communication::Http, Communication::Stdout] {
                 let warned = crate::logged::Events::at(
@@ -1022,12 +1066,19 @@ esac
                 let dir = tempfile::tempdir().expect("tempdir");
                 let cancel = CancellationToken::new();
                 let config = ContainerExtractorConfig {
+                    mode,
                     timeout_secs: Some(1),
                     communication,
                     ..default_container_config()
                 };
                 let mut ext = extractor_under(dir.path(), runtime, None, cancel.clone(), config);
                 ext.kill_limit = kill_limit;
+                let run = async {
+                    match mode {
+                        ContainerMode::Scheduled => ext.run_scheduled().await,
+                        ContainerMode::Continuous => ext.run_continuous().await,
+                    }
+                };
                 let stop = async {
                     if stopped {
                         appears(&dir.path().join("asked")).await;
@@ -1035,13 +1086,14 @@ esac
                     }
                 };
 
-                let both = Box::pin(async { tokio::join!(ext.run_scheduled(), stop) });
-                let (run, ()) = tokio::time::timeout(Duration::from_secs(10), both)
+                let both = Box::pin(async { tokio::join!(run, stop) });
+                let (ended, ()) = tokio::time::timeout(Duration::from_secs(10), both)
                     .await
                     .unwrap_or_else(|_| panic!("{case}, {communication:?}: the run never ends"));
 
-                let err = run.expect_err("a timed-out run fails");
-                assert!(err.to_string().contains("timed out"), "{case}: {err}");
+                let error = ended.err().map(|e| e.to_string()).unwrap_or_default();
+                let scheduled = mode == ContainerMode::Scheduled;
+                assert_eq!(error.contains("timed out"), scheduled, "{case}: {error}");
                 assert_eq!(warned.count(), warnings, "{case}, {communication:?}");
                 let pid = std::fs::read_to_string(dir.path().join("pid")).expect("pid");
                 let client = std::path::Path::new("/proc").join(pid.trim());
