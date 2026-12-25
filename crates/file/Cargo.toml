@@ -50,5 +50,5 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [features]
 default = []
-# The app forwards this as `file-tail`: docs/architecture.md "Build graph".
+# The app forwards this as `file-tail`.
 tail = ["dep:file-source", "dep:file-source-common", "dep:scalo", "dep:tokio-util"]

@@ -390,6 +390,44 @@ async fn a_manifest_item_cap_fails_a_windowed_unit_and_a_dump_rather_than_skip_i
     );
 }
 
+/// `resume` is refused where a listing could not carry on from the unit's one
+/// item checkpoint, and on a dump, which would close on part of its store.
+#[tokio::test]
+async fn a_resume_the_checkpoint_cannot_carry_is_refused_at_bind() {
+    let fx = common::start().await;
+    let p = format!(
+        "{PLAIN}endpoints:\n  - unit: files\n    path: /manifest/list\n    query: {{ after: \"{{{{ checkpoint.key }}}}\" }}\n    rows: {{ decoder: json_array }}\n    construct:\n      manifest:\n        item_request: {{ path: \"/manifest/blob/{{{{ item.id }}}}\" }}\n        rows: {{ decoder: json_array }}\n        key: \"{{{{ item.id }}}}\"\n        position: \"{{{{ item.created }}}}\"\n        resume: true\n"
+    );
+    let mark = "        key: \"{{ item.id }}\"\n        position: \"{{ item.created }}\"\n";
+    for (case, from, to) in [
+        ("as it stands", "", ""),
+        ("no mark", mark, ""),
+        ("no checkpoint read", "{{ checkpoint.key }}", "x"),
+        (
+            "a keyset",
+            "    construct:\n",
+            "    construct:\n      keyset: { from: \"{{ ['a'] }}\" }\n",
+        ),
+        ("a dump", "    path:", "    shape: dump\n    path:"),
+    ] {
+        assert!(p.contains(from), "{case}");
+        let bound = RestShape::from_instance(
+            &profile(&p.replacen(from, to, 1)),
+            &instance(&fx, BEARER_INSTANCE),
+            "conn",
+            reqwest::Client::new(),
+            &exchange(),
+        );
+        match bound {
+            Ok(_) => assert_eq!(case, "as it stands"),
+            Err(e) => assert!(
+                case != "as it stands" && e.to_string().contains("resume needs"),
+                "{case}: {e}"
+            ),
+        }
+    }
+}
+
 /// The page sequence is LAZY: page N+1 is requested only once the driver has
 /// polled past the last row of page N. That is what "stop asking" means for a
 /// paginated provider under memory pressure -- the gate stops polling, and the

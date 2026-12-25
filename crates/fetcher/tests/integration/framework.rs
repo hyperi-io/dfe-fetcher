@@ -1188,7 +1188,13 @@ async fn small_receiver(limit: usize) -> (String, Arc<std::sync::Mutex<Vec<Strin
 #[tokio::test]
 async fn an_oversize_record_the_grpc_receiver_refuses_is_dead_lettered_and_the_cursor_moves() {
     for named in [false, true] {
-        let (endpoint, delivered) = small_receiver(4096).await;
+        let (endpoint, by_default) = small_receiver(4096).await;
+        let (far, by_name) = small_receiver(4096).await;
+        let (delivered, passed_over) = if named {
+            (by_name, by_default)
+        } else {
+            (by_default, by_name)
+        };
         let dlq_dir = tempfile::TempDir::new().unwrap();
         let mut config = file_dlq_config(dlq_dir.path());
         config.output.output_type = OutputType::Grpc;
@@ -1197,7 +1203,7 @@ async fn an_oversize_record_the_grpc_receiver_refuses_is_dead_lettered_and_the_c
             config.output.destinations.insert(
                 "far".into(),
                 DestinationSpec {
-                    grpc: Some(GrpcConfig::client(&endpoint)),
+                    grpc: Some(GrpcConfig::client(&far)),
                     kafka: None,
                 },
             );
@@ -1274,6 +1280,7 @@ async fn an_oversize_record_the_grpc_receiver_refuses_is_dead_lettered_and_the_c
         }
         ids.sort();
         assert_eq!(ids, ["b1", "b3"], "named={named}");
+        assert!(passed_over.lock().unwrap().is_empty(), "named={named}");
         let entry = entry.expect("the refused record reached the dead-letter queue");
         let parked: Value = serde_json::from_slice(&entry.payload).unwrap();
         assert_eq!(parked["id"], "big", "named={named}");

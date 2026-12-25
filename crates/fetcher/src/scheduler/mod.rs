@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use futures::StreamExt as _;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -41,9 +40,6 @@ use scalo::secrets::CredentialError;
 /// rebuilt source's new driver starts, so a file tailer's last checkpoint is
 /// written first.
 pub const DRIVER_STOP_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// How many drivers shutdown stops at once.
-const STOPS_AT_ONCE: usize = 32;
 
 /// How soon a sync that did not settle is tried again: a spec that did not
 /// resolve, or a generation not yet confirmed stopped.
@@ -165,10 +161,9 @@ impl RunningSources {
         {
             warn!("a fetch task did not end in time for shutdown");
         }
-        let drivers = self.drivers().into_iter();
-        let stops = futures::stream::iter(drivers.map(|d| async move { d.stop().await }))
-            .buffer_unordered(STOPS_AT_ONCE)
-            .collect::<Vec<_>>();
+        // All at once, or the ones that hang keep the rest from being told to stop.
+        let drivers = self.drivers();
+        let stops = futures::future::join_all(drivers.iter().map(|d| d.stop()));
         if tokio::time::timeout_at(deadline, stops).await.is_err() {
             warn!(
                 "a source driver did not stop in time, so its tailer's last checkpoint may be missing"
@@ -382,12 +377,19 @@ impl Scheduler {
                         }
 
                         // The driver has awaited every acknowledgement inside
-                        // run_tick, so the window is safe to advance past.
+                        // run_tick, so the window is safe to advance past. One a
+                        // unit left at its cap is held at its start, since a lost
+                        // item checkpoint falls back to it.
                         retry = None;
+                        let end = if report.capped {
+                            window.start
+                        } else {
+                            window.end
+                        };
                         write_cursor(
                             cursor_store.as_deref(),
                             &cursor_key,
-                            &window,
+                            &FetchWindow { end, ..window },
                             total_records,
                             &metrics,
                         )
@@ -1052,6 +1054,7 @@ mod tests {
     use crate::emit::Emitter;
     use crate::metrics::recorded::Recorder;
     use crate::pipeline::PipelineState;
+    use dfe_fetcher_core::checkpoint::CheckpointValue;
     use dfe_fetcher_core::{RowSource, RowStream, SourceMaturity, TickCtx, UnitShape, UnitSpec};
 
     /// Build a test config with zero jitter for deterministic assertions.
@@ -2175,7 +2178,10 @@ mod tests {
         fn probe(&self) -> BoxFuture<'_, dfe_fetcher_core::Result<()>> {
             Box::pin(async { Ok(()) })
         }
-        fn stop(&self) -> BoxFuture<'_, ()> {
+        fn stop<'a>(
+            &'a self,
+            _committed: &'a HashMap<String, CheckpointValue>,
+        ) -> BoxFuture<'a, ()> {
             Box::pin(async move {
                 if self.stops.hold.load(Ordering::SeqCst) {
                     self.stops.gate.acquire().await.unwrap().forget();
@@ -2577,6 +2583,39 @@ mod tests {
         assert!(factory.stops.position("stopped 5").is_some());
     }
 
+    /// Shutdown tells every driver to stop, however many of them hang.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_stops_every_driver_past_the_ones_that_hang() {
+        let shared = SharedConfig::new(test_config_no_jitter());
+        let metrics = Arc::new(Metrics::new());
+        let [hung, live] = [true, false].map(|hold| {
+            let gate = StopGate::default();
+            gate.hold.store(hold, Ordering::SeqCst);
+            Arc::new(gate)
+        });
+        let mut generations = Generations::default();
+        for build in 0..80 {
+            let source = Box::new(Generation {
+                units: vec![UnitSpec::new("unit", UnitShape::Incremental, "t")],
+                ticks: Arc::default(),
+                build,
+                stops: Arc::clone(if build % 2 == 0 { &hung } else { &live }),
+            });
+            let id = format!("s{build}");
+            let driver = driver_over(&shared, &metrics, &id, source);
+            generations
+                .stopping
+                .insert(id, Stopping { driver, task: None });
+        }
+        let running = RunningSources {
+            generations: Arc::new(parking_lot::Mutex::new(generations)),
+            tasks: TaskTracker::new(),
+        };
+        running.shutdown().await;
+        assert_eq!(live.log.lock().unwrap().len(), 40);
+        assert!(hung.log.lock().unwrap().is_empty());
+    }
+
     /// Spawn a paced source over a cursor store seeded at `last_end` (empty
     /// when `None`), whose shape records each window and fails its first
     /// `fail_ticks` ticks and whose provider publishes `delay` behind the
@@ -2655,6 +2694,137 @@ mod tests {
 
         let windows = seen.lock().unwrap().clone();
         (windows, store)
+    }
+
+    /// A unit that lists five items, two a tick, from its item checkpoint or
+    /// the window, beside a unit that only counts its windows.
+    struct Backlog {
+        units: Vec<UnitSpec>,
+        first: chrono::DateTime<Utc>,
+        listed: Arc<Mutex<Vec<String>>>,
+        seen_by_sibling: Arc<Mutex<Vec<FetchWindow>>>,
+    }
+
+    impl RowSource for Backlog {
+        fn name(&self) -> &'static str {
+            "backlog"
+        }
+        fn maturity(&self) -> SourceMaturity {
+            SourceMaturity::Alpha
+        }
+        fn units(&self) -> &[UnitSpec] {
+            &self.units
+        }
+        fn rows<'a>(&'a self, tick: TickCtx<'a>) -> RowStream<'a> {
+            use dfe_fetcher_core::{Mark, Row};
+            let window = tick.window.expect("a windowed unit");
+            if &*tick.unit.name == "sibling" {
+                self.seen_by_sibling.lock().unwrap().push(window.clone());
+                return futures::stream::empty().boxed();
+            }
+            let left = (0..5)
+                .map(|n| {
+                    (
+                        self.first + chrono::Duration::minutes(n),
+                        format!("item{n}"),
+                    )
+                })
+                .filter(|(position, _)| match tick.checkpoint {
+                    Some(CheckpointValue::Item { position: read, .. }) => position > read,
+                    _ => *position >= window.start,
+                })
+                .filter(|(position, _)| *position < window.end)
+                .collect::<Vec<_>>();
+            let capped = (left.len() > 2).then(|| Ok(Row::mark_only(Mark::Capped)));
+            let mut listed = self.listed.lock().unwrap();
+            let rows = left.into_iter().take(2).map(|(position, key)| {
+                listed.push(key.clone());
+                let key = key.into_boxed_str();
+                Ok(Row::mark_only(Mark::Item { key, position }))
+            });
+            futures::stream::iter(rows.chain(capped).collect::<Vec<_>>()).boxed()
+        }
+        fn probe(&self) -> BoxFuture<'_, dfe_fetcher_core::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A window with items left past a unit's cap is not committed, so losing
+    /// that unit's item checkpoint reads items twice and passes none over. The
+    /// unit beside it reads each part of the window once.
+    #[tokio::test(start_paused = true)]
+    async fn a_checkpoint_lost_during_a_capped_backlog_skips_no_item() {
+        let mut cfg = test_config_no_jitter();
+        cfg.scheduler.default_interval_secs = 1;
+        cfg.cursor.default_window_hours = 1;
+        let shared = SharedConfig::new(cfg.clone());
+        let metrics = Arc::new(Metrics::new());
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(
+            crate::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
+        );
+        let cursors: Arc<dyn CursorStore> = Arc::clone(&store) as _;
+        let listed = Arc::new(Mutex::new(Vec::new()));
+        let seen_by_sibling = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(PipelineState::for_tests(
+            shared.clone(),
+            Arc::clone(&metrics),
+            None,
+        ));
+        let driver = Arc::new(Driver::new(DriverParts {
+            shape: Box::new(Backlog {
+                units: ["items", "sibling"]
+                    .map(|unit| UnitSpec::new(unit, UnitShape::Incremental, "t"))
+                    .to_vec(),
+                first: Utc::now() - chrono::Duration::minutes(30),
+                listed: Arc::clone(&listed),
+                seen_by_sibling: Arc::clone(&seen_by_sibling),
+            }),
+            connection_id: "backlog".into(),
+            instance_id: "test".into(),
+            shared_config: shared.clone(),
+            emitter: Emitter::new(Arc::clone(&state), Arc::clone(&metrics), 4),
+            pressure: None,
+            memory_guard: Arc::clone(state.memory_guard()),
+            checkpoints: Some(Arc::clone(&cursors)),
+            metrics: Arc::clone(&metrics),
+            shutdown: CancellationToken::new(),
+        }));
+        let scheduler = Scheduler::new(&cfg.scheduler, shared, Some(cursors), "test".into());
+        let shutdown = CancellationToken::new();
+        scheduler.spawn_source_task(
+            driver,
+            Some(1),
+            metrics,
+            shutdown.clone(),
+            Arc::new(|| true),
+        );
+
+        let item_checkpoint = "test.backlog.items";
+        let mut lost = false;
+        for _ in 0..8 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            settle(&store).await;
+            if !lost && store.get(item_checkpoint).await.unwrap().is_some() {
+                store.delete(item_checkpoint).await.unwrap();
+                lost = true;
+            }
+        }
+        shutdown.cancel();
+        assert!(lost, "the first tick commits the item checkpoint");
+
+        assert_eq!(
+            *listed.lock().unwrap(),
+            [
+                "item0", "item1", "item0", "item1", "item2", "item3", "item4"
+            ]
+        );
+        let windows = seen_by_sibling.lock().unwrap().clone();
+        assert!(windows.len() >= 4, "{windows:?}");
+        assert!(
+            windows.windows(2).all(|w| w[0].end == w[1].start),
+            "the sibling reads nothing twice: {windows:?}"
+        );
     }
 
     /// One scheduled tick of a REST source whose two units both answer 500,
@@ -3596,6 +3766,9 @@ mod tests {
             MemoryConfig, MemoryTransport, SendResult, TransportReceiver, TransportSender,
         };
 
+        let recorder = Recorder::new();
+        let _recording = recorder.install();
+        let active = || recorder.gauges(&[("dfe_fetcher_active_fetches", &[])]);
         let mut cfg = test_config_no_jitter();
         cfg.scheduler.default_interval_secs = 3600;
         let shared = SharedConfig::new(cfg);
@@ -3675,12 +3848,17 @@ mod tests {
             1,
             "the other source fetches while the first is held"
         );
+        assert_eq!(active(), [Some(1.0)], "one of the two holds a permit");
 
         let mut landed = 0;
-        while landed < 2 {
-            landed += full.recv(10).await.expect("recv").records.len();
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while landed < 2 {
+                landed += full.recv(10).await.expect("recv").records.len();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the held row lands once the output drains");
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!(
             asked_again.load(Ordering::SeqCst),
@@ -3691,6 +3869,7 @@ mod tests {
         gate.add_permits(1);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(asked_again.load(Ordering::SeqCst), 1);
+        assert_eq!(active(), [Some(0.0)], "both ticks are over");
         shutdown.cancel();
     }
 }

@@ -40,8 +40,6 @@ use crate::error::{Error, Result};
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Taken {
     outputs: u64,
-    /// The longest wait an output asked for since it was last read.
-    wait: Option<Duration>,
 }
 
 const _: () = assert!(crate::config::MAX_ROUTE_DESTINATIONS <= 64);
@@ -60,15 +58,6 @@ impl Taken {
 
     fn mark(&mut self, position: usize) {
         self.outputs |= Self::bit(position);
-    }
-
-    fn ask_wait(&mut self, wait: Duration) {
-        self.wait = self.wait.max(Some(wait));
-    }
-
-    /// The longest wait an output asked for since the last call.
-    pub(crate) fn take_wait(&mut self) -> Option<Duration> {
-        self.wait.take()
     }
 }
 
@@ -135,7 +124,7 @@ impl OutputTransport {
     /// `payload` is a [`Bytes`] (scalo's `TransportSender::send` takes it by
     /// value); it is ref-counted, so the per-transport clone in `send_all` is
     /// cheap (no buffer copy).
-    async fn send(&self, key: &str, payload: Bytes, taken: &mut Taken) -> Result<()> {
+    async fn send(&self, key: &str, payload: Bytes) -> Result<()> {
         let start = std::time::Instant::now();
 
         trace!(
@@ -159,7 +148,7 @@ impl OutputTransport {
         )
         .record(elapsed.as_secs_f64());
 
-        send_outcome(self.name(), key, elapsed, result, taken)
+        send_outcome(self.name(), key, elapsed, result)
     }
 
     /// Whether a block send costs no more round trips than concurrent single
@@ -217,13 +206,12 @@ impl OutputTransport {
     }
 }
 
-/// What the caller does with `result`, noting in `taken` a wait the output asked for.
+/// What the caller does with `result`.
 fn send_outcome(
     name: &'static str,
     key: &str,
     elapsed: Duration,
     result: SendResult,
-    taken: &mut Taken,
 ) -> Result<()> {
     match result {
         SendResult::Ok => {
@@ -235,7 +223,8 @@ fn send_outcome(
             );
             Ok(())
         }
-        SendResult::Backpressured => {
+        // No transport built here asks for a wait of its own.
+        SendResult::Backpressured | SendResult::RetryAfter(_) => {
             debug!(
                 transport = name,
                 topic = key,
@@ -243,13 +232,6 @@ fn send_outcome(
             );
             Err(Error::Backpressured(format!(
                 "{name} transport backpressured"
-            )))
-        }
-        SendResult::RetryAfter(wait) => {
-            taken.ask_wait(wait);
-            Err(Error::Backpressured(format!(
-                "{name} transport asked for a {} ms wait",
-                wait.as_millis()
             )))
         }
         SendResult::Reject(e) => Err(Error::TransportRecord(format!(
@@ -442,10 +424,7 @@ impl OutputManager {
                 SendResult::FilteredDlq => {
                     refused.push(format!("destination {destination}: filtered to DLQ"));
                 }
-                waiting @ (SendResult::Backpressured | SendResult::RetryAfter(_)) => {
-                    if let SendResult::RetryAfter(wait) = waiting {
-                        taken.ask_wait(wait);
-                    }
+                SendResult::Backpressured | SendResult::RetryAfter(_) => {
                     backpressured.get_or_insert_with(|| {
                         Error::Backpressured(format!("destination {destination} backpressured"))
                     });
@@ -511,7 +490,7 @@ impl OutputManager {
                 continue;
             }
             // Cheap ref-counted clone per transport (no buffer copy).
-            let sent = transport.send(key, payload.clone(), taken).await;
+            let sent = transport.send(key, payload.clone()).await;
             if sent.is_ok() {
                 taken.mark(position);
             }
@@ -579,13 +558,7 @@ impl OutputManager {
                 let result = results.next().unwrap_or_else(|| {
                     SendResult::Fatal(TransportError::Send("no answer for a record".into()))
                 });
-                match send_outcome(
-                    transport.name(),
-                    &records[i].0,
-                    elapsed,
-                    result,
-                    &mut taken[i],
-                ) {
+                match send_outcome(transport.name(), &records[i].0, elapsed, result) {
                     Ok(()) => taken[i].mark(position),
                     Err(e) => {
                         note_send_error(transport.name(), &e);
@@ -834,24 +807,6 @@ mod tests {
     use super::*;
     use crate::config::*;
 
-    /// A wait an output asks for holds the record, and the longest one is kept
-    /// until the emitter reads it.
-    #[test]
-    fn a_wait_an_output_asks_for_is_kept_until_read() {
-        let mut taken = Taken::default();
-        for secs in [7, 3] {
-            let asked = SendResult::RetryAfter(Duration::from_secs(secs));
-            let outcome = send_outcome("kafka", "t", Duration::ZERO, asked, &mut taken);
-            assert!(
-                matches!(outcome, Err(Error::Backpressured(_))),
-                "{outcome:?}"
-            );
-        }
-
-        assert_eq!(taken.take_wait(), Some(Duration::from_secs(7)));
-        assert_eq!(taken.take_wait(), None);
-    }
-
     /// A fatal send is the transport's fault whatever its text says, so no
     /// record is dead-lettered for it.
     #[test]
@@ -859,7 +814,7 @@ mod tests {
         let fatal = SendResult::Fatal(TransportError::Send(
             "Message production error: MessageSizeTooLarge (Broker: Message size too large)".into(),
         ));
-        let outcome = send_outcome("kafka", "t", Duration::ZERO, fatal, &mut Taken::default());
+        let outcome = send_outcome("kafka", "t", Duration::ZERO, fatal);
         assert!(matches!(outcome, Err(Error::Transport(_))), "{outcome:?}");
     }
 

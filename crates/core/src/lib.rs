@@ -115,6 +115,9 @@ pub enum Mark {
         /// Byte offset just past this line.
         end_offset: u64,
     },
+    /// The unit left items of its window unread at its item cap, for the next
+    /// tick to list from the item checkpoint.
+    Capped,
 }
 
 /// One JSON object as the provider sent it (or as a hook built it), plus the
@@ -322,6 +325,9 @@ pub struct TickReport {
     pub oversize: u64,
     /// Batches flushed to the transport.
     pub flushes: u64,
+    /// Whether a unit left items of the window unread at its item cap, so the
+    /// window is not one to advance past.
+    pub capped: bool,
 }
 
 impl TickReport {
@@ -332,6 +338,7 @@ impl TickReport {
         self.filtered += other.filtered;
         self.oversize += other.oversize;
         self.flushes += other.flushes;
+        self.capped |= other.capped;
     }
 }
 
@@ -385,16 +392,12 @@ pub trait RowSource: Send + Sync {
     fn probe(&self) -> BoxFuture<'_, Result<()>>;
 
     /// Stop what the source runs between ticks and wait for it to finish.
-    /// Its driver calls this when it stops, possibly more than once.
-    fn stop(&self) -> BoxFuture<'_, ()> {
-        Box::pin(std::future::ready(()))
-    }
-
-    /// [`stop`](Self::stop), given each unit's last committed checkpoint by
-    /// unit name, for a source that writes a final one of its own.
-    fn stop_at<'a>(&'a self, committed: &'a HashMap<String, CheckpointValue>) -> BoxFuture<'a, ()> {
+    /// Its driver calls this when it stops, possibly more than once, with
+    /// each unit's last committed checkpoint by unit name, for a source that
+    /// writes a final one of its own.
+    fn stop<'a>(&'a self, committed: &'a HashMap<String, CheckpointValue>) -> BoxFuture<'a, ()> {
         let _ = committed;
-        self.stop()
+        Box::pin(std::future::ready(()))
     }
 }
 
@@ -510,6 +513,7 @@ mod tests {
             filtered: 3,
             oversize: 4,
             flushes: 5,
+            capped: true,
         });
         total.absorb(TickReport {
             rows: 10,
@@ -517,6 +521,7 @@ mod tests {
             filtered: 30,
             oversize: 40,
             flushes: 50,
+            capped: false,
         });
         assert_eq!(
             total,
@@ -526,6 +531,7 @@ mod tests {
                 filtered: 33,
                 oversize: 44,
                 flushes: 55,
+                capped: true,
             }
         );
     }

@@ -87,6 +87,13 @@ pub fn framers(data: &[u8]) {
             let wrap = kind == 1;
             let mut framer = LineFramer::new(wrap).bounded(max);
             let streamed = feed_all(&mut framer, rest, size);
+            if streamed.is_some() {
+                let longest = rest.split(|&b| b == b'\n').map(<[u8]>::len).max();
+                assert!(
+                    longest.unwrap_or(0) <= max.saturating_add(size),
+                    "a line past the bound was held"
+                );
+            }
             if !wrap && let Some(rows) = &streamed {
                 assert!(
                     rows.iter().all(|r| r.len() <= max),

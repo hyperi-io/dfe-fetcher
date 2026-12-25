@@ -41,8 +41,9 @@ vars:
 endpoints:
   - unit: metadata
     path: "/api/v1/crates/{{ key }}"
-    # Naming what to include leaves the versions list out.
-    query: { include: "keywords,categories" }
+    # Naming what to include leaves the versions list out, and the recent
+    # downloads too unless `downloads` is named.
+    query: { include: "keywords,categories,downloads" }
     rows: { decoder: document }
     construct:
       keyset:

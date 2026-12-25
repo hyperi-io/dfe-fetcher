@@ -1033,7 +1033,7 @@ stores:
                 "engine: {engine}\nconnection_string: \"{url}\"\n{tls}\ntopic: t\n"
             ));
             let issues: Vec<String> = inst
-                .validate()
+                .validate_with(|_| None)
                 .into_iter()
                 .filter(|i| i.starts_with("tls"))
                 .collect();

@@ -15,6 +15,7 @@
 //! file's item mark); a tail unit is incremental and its rows carry line
 //! marks the driver commits after the acks.
 
+#[cfg(feature = "tail")]
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ use futures::{FutureExt, StreamExt};
 
 use dfe_fetcher_core::autoparse::Autoparsers;
 use dfe_fetcher_core::batch::Lease;
+#[cfg(feature = "tail")]
 use dfe_fetcher_core::checkpoint::CheckpointValue;
 use dfe_fetcher_core::error::{Error, Result};
 use dfe_fetcher_core::{
@@ -127,38 +129,6 @@ impl FileShape {
             bound,
         })
     }
-
-    /// Stop every tailer, writing its final checkpoints; a no-op for dumps.
-    ///
-    /// Boxed like [`RowSource::probe`] so the signature is the same whether
-    /// or not the tailer is built: without it there is nothing to await.
-    pub fn stop(&self) -> BoxFuture<'_, ()> {
-        async move { self.stop_at(&HashMap::new()).await }.boxed()
-    }
-
-    /// [`stop`](Self::stop), with each unit's last committed checkpoint by
-    /// unit name, so the final checkpoint includes the last acknowledged tick.
-    pub fn stop_at<'a>(
-        &'a self,
-        committed: &'a HashMap<String, CheckpointValue>,
-    ) -> BoxFuture<'a, ()> {
-        #[cfg(feature = "tail")]
-        {
-            async move {
-                for b in &self.bound {
-                    if let UnitKind::Tail(t) = &b.kind {
-                        t.stop_at(committed.get(&*b.unit.name)).await;
-                    }
-                }
-            }
-            .boxed()
-        }
-        #[cfg(not(feature = "tail"))]
-        {
-            let _ = committed;
-            futures::future::ready(()).boxed()
-        }
-    }
 }
 
 fn build_unit(
@@ -185,8 +155,17 @@ fn build_unit(
 }
 
 impl RowSource for FileShape {
-    fn stop_at<'a>(&'a self, committed: &'a HashMap<String, CheckpointValue>) -> BoxFuture<'a, ()> {
-        FileShape::stop_at(self, committed)
+    /// Stop every tailer, with the last committed tick in its final checkpoint.
+    #[cfg(feature = "tail")]
+    fn stop<'a>(&'a self, committed: &'a HashMap<String, CheckpointValue>) -> BoxFuture<'a, ()> {
+        async move {
+            for b in &self.bound {
+                if let UnitKind::Tail(t) = &b.kind {
+                    t.stop_at(committed.get(&*b.unit.name)).await;
+                }
+            }
+        }
+        .boxed()
     }
 
     fn name(&self) -> &str {

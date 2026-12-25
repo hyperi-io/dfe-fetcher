@@ -1597,14 +1597,14 @@ pub struct ManifestSpec {
     /// The listing request reads `checkpoint` (`checkpoint.position`, RFC 3339,
     /// and `checkpoint.key`, both empty before the first commit) and lists only
     /// the items after it, in `(position, key)` order. The cap then ends the
-    /// tick and the next one lists the rest. Needs `key` and `position`, and no
-    /// `keyset`.
+    /// tick and the next one lists the rest, over the same window. Needs `key`
+    /// and `position`, no `keyset`, and a unit that is no dump.
     pub resume: bool,
-    /// Items fetched per key per tick. A lister with `key` and `position`
-    /// lists the rest on the next tick, from its committed item checkpoint.
-    /// A unit that reads the window, or a dump, fails the tick past the cap
-    /// rather than skip items. Any other unit stops paging at the cap and
-    /// counts the items left on that page.
+    /// Items fetched per key per tick. A lister with `key` and `position`, or
+    /// a manifest with `resume`, lists the rest on the next tick, from its
+    /// committed item checkpoint. Any other unit that reads the window, and a
+    /// dump, fails the tick past the cap rather than skip items. The rest stop
+    /// paging at the cap and count the items left on that page.
     pub max_items: Option<u32>,
     /// Fields added to every row of an item, rendered per item: a value is
     /// a template, or a JSON object or array whose string leaves are
@@ -2174,14 +2174,25 @@ pub(crate) fn credential_placement_issues(placements: &[CredentialPlacementSpec]
 /// this crate, and one added without a thought for signing would otherwise
 /// widen what can reach a signature.
 ///
-/// A denylist is the weaker of the two shapes -- a twelfth name added here
+/// A denylist is the weaker of the two shapes -- a new name added to the grammar
 /// would pass load validation until someone remembered this list -- and an
 /// allowlist over [`SIGNATURE_FACTS`] alone would be safer. It is not one
 /// because CEL reads a name the grammar never set as an error rather than a
-/// blank, so the render is fail-closed and the twelfth name would refuse the
+/// blank, so the render is fail-closed and the new name would refuse the
 /// request instead of signing over it.
-pub(crate) const CONTEXT_NAMES: [&str; 11] = [
-    "vars", "base_url", "unit", "window", "page", "key", "item", "ids", "auth", "body", "headers",
+pub(crate) const CONTEXT_NAMES: [&str; 12] = [
+    "vars",
+    "base_url",
+    "unit",
+    "window",
+    "page",
+    "key",
+    "item",
+    "ids",
+    "checkpoint",
+    "auth",
+    "body",
+    "headers",
 ];
 
 /// The fact a `headers` template may not read: the hash covering the headers
@@ -4759,6 +4770,25 @@ endpoints:
             parse(GITHUB).rate_of(&parse(GITHUB).endpoints[0]).is_none(),
             "no rate anywhere is no pacing"
         );
+    }
+
+    /// The units on the defaults' rate are paced together, since the provider
+    /// counts their requests together, and a unit's own rate paces it alone.
+    #[test]
+    fn units_on_the_defaults_rate_share_one_gate() {
+        let profile = parse(
+            "profile: x\nbase_url: \"{{ vars.base_url }}\"\nauth: { accepts: [none] }\ndefaults: { rate: { requests_per_sec: 1 }, rows: { decoder: json_array } }\nendpoints:\n  - { unit: a, path: /a }\n  - { unit: b, path: /b }\n  - { unit: c, path: /c, rate: { requests_per_sec: 2 } }\n",
+        );
+        let instance = scalo::yaml::from_str(
+            "profile: x\ntopic: t\nauth: { mode: none }\nvars: { base_url: \"https://api.example\" }\n",
+            "config.yaml",
+            scalo::yaml::Profile::Config,
+        )
+        .expect("instance");
+        let bound = bound::bind(&profile, &instance, "conn").expect("binds");
+        let [a, b, c] = [0, 1, 2].map(|i| bound.endpoints[i].rate.as_ref().expect("paced"));
+        assert!(std::sync::Arc::ptr_eq(a, b));
+        assert!(!std::sync::Arc::ptr_eq(a, c));
     }
 
     /// `retry.throttle_when` round-trips, and a status the profile never

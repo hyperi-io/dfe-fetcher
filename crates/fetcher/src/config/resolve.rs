@@ -8,8 +8,8 @@
 
 //! Post-load spec resolution for dfe-fetcher config.
 //!
-//! Runs once at startup, after `Config::load()` and before any source is
-//! constructed. Resolves `env:VAR_NAME` / `vault:path:key` / literal specs
+//! Runs at startup and again on each reload, before the source or listener
+//! that reads the value is built. Resolves `env:VAR_NAME` / `vault:path:key` / literal specs
 //! on fields that opt in to the syntax.
 //!
 //! Resolves `ingest.auth_token` and, at block level and on every connection,

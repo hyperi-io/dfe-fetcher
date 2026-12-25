@@ -669,9 +669,10 @@ fn metrics_address_from_a_named_config_file_reaches_the_listener() {
         } else {
             command.env(named_by, &path);
         }
-        if let Some(address) = flat {
-            command.env("DFE_FETCHER_METRICS_ADDRESS", address);
-        }
+        match flat {
+            Some(address) => command.env("DFE_FETCHER_METRICS_ADDRESS", address),
+            None => command.env_remove("DFE_FETCHER_METRICS_ADDRESS"),
+        };
         let out = command
             .arg("config-check")
             .output()
@@ -750,7 +751,20 @@ fn a_misspelt_typed_key_stops_config_check_and_run() {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-fetcher"))
             .args(["--config", &path, "--metrics-addr", "127.0.0.1:0", command])
             .env("DFE_FETCHER_VERSION_CHECK__ENABLED", "false")
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                // `run` serves until it is told to stop, so one that starts is killed.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while child.try_wait()?.is_none() {
+                    if std::time::Instant::now() >= deadline {
+                        child.kill()?;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                child.wait_with_output()
+            })
             .unwrap_or_else(|e| panic!("run {command}: {e}"));
         let report = format!(
             "{}{}",

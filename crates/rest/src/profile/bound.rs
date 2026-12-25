@@ -14,6 +14,7 @@
 //! with the instance's field path, so a bad profile never reaches a tick.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use dfe_fetcher_core::autoparse::Autoparsers;
 use dfe_fetcher_core::batch::AccumulateConfig;
@@ -208,10 +209,9 @@ pub struct BoundEndpoint {
     pub fail_when: Option<Predicate>,
     /// Page ceiling per window step.
     pub max_pages: u32,
-    /// The pace this unit's requests are held to, when it declares a rate;
-    /// one gate per unit, so its pages, window steps and ticks share the
-    /// one sequence of slots.
-    pub rate: Option<RateGate>,
+    /// The pace this unit's requests are held to: a gate of its own when it
+    /// declares a rate, else the one every unit on the defaults' rate shares.
+    pub rate: Option<Arc<RateGate>>,
     /// Bound on a page-bounded decoder's buffer.
     pub max_page_bytes: usize,
     /// The context every request of this unit renders from: the instance's
@@ -739,9 +739,10 @@ fn bind_endpoint(
     };
     if lookup.as_ref().is_some_and(|l| l.resume) {
         let marked = lookup.as_ref().is_some_and(|l| l.item_mark.is_some());
-        if !marked || keyset.is_some() || !request.references("checkpoint") {
+        // A dump's snapshot would close on the part of the store one tick lists.
+        if !marked || keyset.is_some() || unit.is_dump() || !request.references("checkpoint") {
             return Err(Error::Config(at(
-                "construct.manifest.resume needs `key` and `position`, a listing request that reads `checkpoint`, and no keyset",
+                "construct.manifest.resume needs `key` and `position`, a listing request that reads `checkpoint`, and no keyset, on a unit that is no dump",
             )));
         }
     }
@@ -774,9 +775,11 @@ fn bind_endpoint(
             .transpose()
             .map_err(|e| Error::Config(format!("{}: {e}", at("fail_when"))))?,
         max_pages: profile.max_pages_of(endpoint),
-        rate: profile
-            .rate_of(endpoint)
-            .and_then(|rate| RateGate::new(rate.requests_per_sec)),
+        rate: endpoint
+            .rate
+            .as_ref()
+            .and_then(|rate| RateGate::new(rate.requests_per_sec))
+            .map(Arc::new),
         max_page_bytes: profile.max_page_bytes_of(endpoint),
         ctx,
         keyset,
@@ -1026,6 +1029,16 @@ pub fn bind(
         endpoints.push(bind_endpoint(
             profile, instance, endpoint, name, &ctx, plaintext, &autoparse,
         )?);
+    }
+    // A provider's rate limit counts every request, whichever unit sends it.
+    let shared = profile
+        .defaults
+        .rate
+        .as_ref()
+        .and_then(|rate| RateGate::new(rate.requests_per_sec))
+        .map(Arc::new);
+    for endpoint in &mut endpoints {
+        endpoint.rate = endpoint.rate.take().or_else(|| shared.clone());
     }
     refuse_per_unit_credentials(&profile.auth, instance.auth.mode, &ctx, &endpoints)?;
     let units = endpoints.iter().map(|e| e.unit.clone()).collect();

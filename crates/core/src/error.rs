@@ -195,6 +195,20 @@ pub fn non_http_error_code(msg: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    /// Every cause is named once, and one its parent already ends with is not
+    /// repeated.
+    #[test]
+    fn a_cause_chain_names_each_cause_once() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("{0}")]
+        struct Layer(&'static str, #[source] Option<Box<Layer>>);
+        let error = ["unknown issuer", "tls: unknown issuer", "request failed"]
+            .into_iter()
+            .fold(None, |cause, text| Some(Box::new(Layer(text, cause))))
+            .expect("three layers");
+        assert_eq!(cause_chain(&*error), "request failed: tls: unknown issuer");
+    }
+
     #[test]
     fn api_status_classifies_from_the_typed_code_not_the_text() {
         let throttled = Error::Api {

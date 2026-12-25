@@ -29,9 +29,7 @@
 //! and each pass that leaves records held counts one in
 //! `transport_backpressured_total{transport="output"}`. A batch still held
 //! after a few seconds gives up its tick's place under
-//! `scheduler.max_concurrent_fetches`, and a wait an output asks for is taken
-//! in place of the doubling one, up to the same ceiling. An intake that
-//! answers a waiting client sends once instead ([`Emitter::emit_once`]). A row
+//! `scheduler.max_concurrent_fetches`. An intake that answers a waiting client sends once instead ([`Emitter::emit_once`]). A row
 //! enrichment refused (it opens as a JSON object the stamp cannot reach) is
 //! never sent: it is dead-lettered the same way, or dropped and counted under
 //! `{reason="unstampable"}`. A failure the transport reports for every record
@@ -234,10 +232,6 @@ impl Emitter {
         while !pending.is_empty() {
             let before = pending.len();
             pending = self.send_round(pending, &mut report, &mut usage).await?;
-            let asked = pending
-                .iter_mut()
-                .filter_map(|(_, taken)| taken.take_wait())
-                .max();
             attempts += 1;
             if pending.is_empty() {
                 break;
@@ -247,7 +241,7 @@ impl Emitter {
                 failures = 0;
             }
             failures = failures.saturating_add(1);
-            let backoff = BACKPRESSURE_BACKOFF.next_delay(failures, asked);
+            let backoff = BACKPRESSURE_BACKOFF.delay(failures);
             self.metrics.inc_transport_backpressured();
             if hold == Hold::Once {
                 return Err(Error::Backpressured(format!(
@@ -317,8 +311,12 @@ impl Emitter {
         let mut round = Round::default();
         let mut unstampable = Vec::new();
         let blocks = self.state.sends_blocks();
-        let mut block = Vec::new();
-        let mut singles = Vec::new();
+        // Nearly every row takes one of the two, so that one is sized for them all.
+        let (mut block, mut singles) = if blocks {
+            (Vec::with_capacity(rows.len()), Vec::new())
+        } else {
+            (Vec::new(), Vec::with_capacity(rows.len()))
+        };
         for (row, taken) in rows {
             match row.tenancy {
                 Tenancy::Stamped | Tenancy::Unstamped if blocks && row.route.is_none() => {

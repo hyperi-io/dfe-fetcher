@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "Main configuration struct.\n\n## Hot-reload behaviour\n\nThe config file is re-read on SIGHUP, when the file changes, and every\n`config_reload_secs` when that is set. A reload that does not validate is\nrefused and the running config kept. Not every setting takes effect without\na restart.\n\n**Hot-reloaded:**\n- `scheduler.default_interval_secs`, `scheduler.jitter_percent`,\n  `cursor.default_window_hours`, `cursor.on_missing_cursor` -- the scheduler\n  re-reads them on each tick\n- `sources.*.filter`, `output.routes`, `output.topic_suffix`, `org_id`,\n  `default_org_id`, `unwrap_nested_json`, `accumulate`, `oversize`,\n  `self_regulation` -- each source re-reads them on each tick, and `org_id`\n  and `default_org_id` are also re-read for each extractor record\n- adding, removing or changing a source, `enabled` and credentials\n  included -- its fetch task is started, stopped or rebuilt, its `env:` and\n  `vault:` specs resolved first\n- `ingest.*` -- the listener is closed and started again, `auth_token`\n  resolved first\n- `extractors.*` -- a container extractor added, removed or changed is\n  started, stopped or replaced, and the Vector extractor is rebuilt, as it\n  is when the topic suffix changes\n\n**Requires pod restart:**\n- `output.*` other than the two above -- transports and destinations are\n  built at startup\n- `kafka.*` -- transport config bound at startup\n- `metrics.*` -- metrics server binds at startup\n- `instance_id` -- cursor key prefix set at startup\n- `cursor.directory` -- cursor store created at startup\n- `scheduler.max_concurrent_fetches` -- semaphore created at startup\n- `dlq.*` -- DLQ created at startup\n- `rest_client.*` -- the REST client and credential exchange client are\n  built at startup",
+  "description": "Main configuration struct.\n\n## Hot-reload behaviour\n\nThe config file is re-read on SIGHUP, when the file changes, and every\n`config_reload_secs` when that is set. A reload that does not validate is\nrefused and the running config kept. Not every setting takes effect without\na restart.\n\n**Hot-reloaded:**\n- `scheduler.default_interval_secs`, `scheduler.jitter_percent`,\n  `cursor.default_window_hours`, `cursor.on_missing_cursor` -- the scheduler\n  re-reads them on each tick\n- `sources.*.filter`, `output.routes`, `output.topic_suffix`,\n  `kafka.topic_suffix`, `org_id`, `default_org_id`, `unwrap_nested_json`,\n  `accumulate`, `oversize`, `self_regulation` -- each source re-reads them\n  on each tick, and `org_id` and `default_org_id` are also re-read for each\n  extractor record\n- adding, removing or changing a source, `enabled` and credentials\n  included -- its fetch task is started, stopped or rebuilt, its `env:` and\n  `vault:` specs resolved first\n- `ingest.*` -- the listener is closed and started again, `auth_token`\n  resolved first\n- `extractors.*` -- a container extractor added, removed or changed is\n  started, stopped or replaced, and the Vector extractor is rebuilt, as it\n  is when the topic suffix changes\n\n**Requires pod restart:**\n- `output.*` other than the two above -- transports and destinations are\n  built at startup\n- `kafka.*` other than `topic_suffix` -- transport config bound at startup\n- `metrics.*` -- metrics server binds at startup\n- `instance_id` -- cursor key prefix set at startup\n- `cursor.directory` -- cursor store created at startup\n- `scheduler.max_concurrent_fetches` -- semaphore created at startup\n- `dlq.*` -- DLQ created at startup\n- `memory.*` -- memory guard created at startup\n- `config_reload_secs` -- the reloader's own intervals are set at startup\n- `rest_client.*` -- the REST client and credential exchange client are\n  built at startup",
   "type": "object",
   "properties": {
     "scheduler": {
@@ -345,7 +345,7 @@
       }
     },
     "self_regulation": {
-      "description": "The memory-pressure brake on framework sources: when the memory guard\ncrosses `pause_above` a source stops polling its provider until the\nbuffer drains below `resume_below`.",
+      "description": "The memory-pressure brake on framework sources: when the memory guard\ncrosses `pause_above` a source stops polling its provider until the\nbuffer drains below `resume_below`, or for `max_hold_secs`.",
       "$ref": "#/$defs/SelfRegulationConfig",
       "default": {
         "enabled": true,
@@ -608,7 +608,7 @@
           }
         },
         "object_store": {
-          "description": "Object-store source family configuration (S3 / GCS / Azure Blob).\n\nThe S3 backend is live; GCS and Azure Blob are stubs that log-and-skip,\nso naming them here does not fail the tick.",
+          "description": "Object-store source configuration: S3, and the stores that speak its API.",
           "$ref": "#/$defs/ObjectStoreSourceConfig",
           "default": {
             "enabled": false,
@@ -6012,12 +6012,12 @@
           "default": null
         },
         "resume": {
-          "description": "The listing request reads `checkpoint` (`checkpoint.position`, RFC 3339,\nand `checkpoint.key`, both empty before the first commit) and lists only\nthe items after it, in `(position, key)` order. The cap then ends the\ntick and the next one lists the rest. Needs `key` and `position`, and no\n`keyset`.",
+          "description": "The listing request reads `checkpoint` (`checkpoint.position`, RFC 3339,\nand `checkpoint.key`, both empty before the first commit) and lists only\nthe items after it, in `(position, key)` order. The cap then ends the\ntick and the next one lists the rest, over the same window. Needs `key`\nand `position`, no `keyset`, and a unit that is no dump.",
           "type": "boolean",
           "default": false
         },
         "max_items": {
-          "description": "Items fetched per key per tick. A lister with `key` and `position`\nlists the rest on the next tick, from its committed item checkpoint.\nA unit that reads the window, or a dump, fails the tick past the cap\nrather than skip items. Any other unit stops paging at the cap and\ncounts the items left on that page.",
+          "description": "Items fetched per key per tick. A lister with `key` and `position`, or\na manifest with `resume`, lists the rest on the next tick, from its\ncommitted item checkpoint. Any other unit that reads the window, and a\ndump, fails the tick past the cap rather than skip items. The rest stop\npaging at the cap and count the items left on that page.",
           "type": [
             "integer",
             "null"

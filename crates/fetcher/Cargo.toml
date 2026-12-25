@@ -36,7 +36,7 @@ required-features = ["pgo-driver"]
 workspace = true
 
 [dependencies]
-# Always linked, engines and tailer aside: docs/architecture.md "Build graph".
+# Always linked, engines and tailer aside.
 dfe-fetcher-core = { workspace = true }
 dfe-fetcher-rest = { workspace = true }
 dfe-fetcher-db = { workspace = true }

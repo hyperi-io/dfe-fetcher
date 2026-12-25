@@ -41,7 +41,7 @@ use scalo::memory::MemoryGuard;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use dfe_fetcher_core::batch::{AccumulateConfig, Batcher, Lease, Tenancy, Trigger};
 use dfe_fetcher_core::checkpoint::{
     CHECKPOINT_CURSOR_VERSION, Checkpoint, CheckpointValue, CursorStore,
@@ -251,6 +251,9 @@ pub struct Driver {
     memory_guard: Arc<MemoryGuard>,
     lease: Arc<dyn Lease>,
     checkpoints: Option<Arc<dyn CursorStore>>,
+    /// Where each unit has read to, past the start of a window held for
+    /// another unit's cap.
+    read_to: parking_lot::Mutex<HashMap<String, DateTime<Utc>>>,
     metrics: Arc<Metrics>,
     /// When rows dropped over `max_record_bytes` were last warned of.
     oversize_warned_at: std::sync::atomic::AtomicU64,
@@ -285,6 +288,7 @@ impl Driver {
             lease: Arc::new(GuardLease(Arc::clone(&parts.memory_guard))),
             memory_guard: parts.memory_guard,
             checkpoints: parts.checkpoints,
+            read_to: parking_lot::Mutex::default(),
             metrics: parts.metrics,
             oversize_warned_at: std::sync::atomic::AtomicU64::new(0),
             shutdown: parts.shutdown,
@@ -317,13 +321,6 @@ impl Driver {
         self.shape.window_delay()
     }
 
-    /// The shape itself, for a caller that must stop what it runs (a file
-    /// tailer's background task) before the driver is dropped.
-    #[must_use]
-    pub fn shape(&self) -> &dyn RowSource {
-        self.shape.as_ref()
-    }
-
     /// Stop what the shape runs in the background and wait for it to finish.
     ///
     /// A file tailer writes its final checkpoint, including the last
@@ -336,7 +333,7 @@ impl Driver {
                 committed.insert(unit.name.to_string(), checkpoint);
             }
         }
-        self.shape.stop_at(&committed).await;
+        self.shape.stop(&committed).await;
     }
 
     /// The connection id.
@@ -689,10 +686,12 @@ impl Driver {
             self.admit(unit, &mut run, settings.gate.as_deref(), settings.max_hold)
                 .await?;
             // A held flush gave the tick's permit up, and asking the provider for more needs one.
-            tokio::select! {
-                biased;
-                () = self.shutdown.cancelled() => return Err(Error::Shutdown),
-                () = crate::permit::take_back() => {}
+            if crate::permit::given_up() {
+                tokio::select! {
+                    biased;
+                    () = self.shutdown.cancelled() => return Err(Error::Shutdown),
+                    () = crate::permit::take_back() => {}
+                }
             }
             let next = match run.batch.window_deadline() {
                 Some(deadline) => tokio::select! {
@@ -727,6 +726,10 @@ impl Driver {
                     return Err(e.into());
                 }
             };
+            if row.mark == Some(Mark::Capped) {
+                run.report.capped = true;
+                continue;
+            }
             if row.is_mark_only() {
                 self.consume(unit, &mut run, row.mark).await?;
                 continue;
@@ -861,7 +864,8 @@ impl Driver {
     /// Run one scheduled tick: every unit of the shape in turn, each
     /// streamed, emitted and checkpointed inside the tick, and the report
     /// of what was emitted. `window` is the scheduler's; a dump unit ignores
-    /// it.
+    /// it. A report with `capped` set leaves the window for the next tick, and
+    /// the units that did read it all start that tick where they stopped.
     ///
     /// # Errors
     ///
@@ -885,10 +889,20 @@ impl Driver {
         };
         let mut total = TickReport::default();
         let mut first_error: Option<Error> = None;
+        let mut read = HashMap::new();
         for unit in self.shape.units() {
-            let unit_window = if unit.is_dump() { None } else { window };
-            match self.run_unit(unit, unit_window, &settings).await {
+            let unit_window = window.filter(|_| !unit.is_dump()).map(|w| {
+                let read_to = self.read_to.lock().get(&*unit.name).copied();
+                FetchWindow {
+                    start: read_to.map_or(w.start, |at| at.clamp(w.start, w.end)),
+                    end: w.end,
+                }
+            });
+            match self.run_unit(unit, unit_window.as_ref(), &settings).await {
                 Ok(report) => {
+                    if let Some(w) = unit_window.filter(|_| !report.capped) {
+                        read.insert(unit.name.to_string(), w.end);
+                    }
                     info!(
                         source = self.name,
                         unit = %unit.name,
@@ -919,7 +933,10 @@ impl Driver {
         }
         match first_error {
             Some(e) => Err(e),
-            None => Ok(total),
+            None => {
+                *self.read_to.lock() = if total.capped { read } else { HashMap::new() };
+                Ok(total)
+            }
         }
     }
 

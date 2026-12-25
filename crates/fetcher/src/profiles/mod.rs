@@ -774,6 +774,12 @@ mod tests {
                 Some("{{ vars.crates }}")
             );
         }
+        assert_eq!(profile.vars["api_url"], "https://crates.io");
+        assert_eq!(
+            profile.defaults.rate.as_ref().map(|r| r.requests_per_sec),
+            Some(1.0),
+            "crates.io's usage policy allows one request a second"
+        );
         assert_eq!(profile.rows_of(metadata).decoder, DecoderKind::Document);
         assert_eq!(
             profile.paginate_of(versions).strategy,

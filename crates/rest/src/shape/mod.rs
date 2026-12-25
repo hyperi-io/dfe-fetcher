@@ -759,7 +759,7 @@ impl RestShape {
                     origins: &endpoint.origins,
                     idempotent: request.idempotent(),
                     ignore,
-                    rate: endpoint.rate.as_ref(),
+                    rate: endpoint.rate.as_deref(),
                 },
                 make,
             )
@@ -1215,7 +1215,7 @@ impl<'a> Tick<'a> {
     }
 
     /// A page row of a lookup unit is an id: buffer it, and flush a full
-    /// batch. `true` when a lookup is now in flight.
+    /// batch. Yields the mark a `resume` listing cut at its cap leaves.
     ///
     /// A manifest past its item cap for the key takes no more and asks for
     /// no more pages. On a lister whose items carry a checkpoint mark the
@@ -1229,9 +1229,9 @@ impl<'a> Tick<'a> {
     ///
     /// [`Error::PageCeiling`] for an item past the cap on a windowed or dump
     /// unit that is not a marked lister, or the lookup's own error.
-    async fn take_id(&mut self, payload: &[u8]) -> Result<bool> {
+    async fn take_id(&mut self, payload: &[u8]) -> Result<Option<Row>> {
         let Some(lookup) = &self.endpoint.lookup else {
-            return Ok(false);
+            return Ok(None);
         };
         if let Some(max) = lookup
             .max_items
@@ -1240,20 +1240,24 @@ impl<'a> Tick<'a> {
             if lookup.item_mark.is_some() && self.endpoint.lister.is_some() {
                 self.current = None;
                 self.pending = None;
-                return Ok(false);
+                return Ok(None);
             }
             if lookup.resume {
-                tracing::info!(
-                    source = %self.shape.bound.connection_id,
-                    unit = %self.endpoint.unit.name,
+                let source = &self.shape.bound.connection_id;
+                let unit = &self.endpoint.unit.name;
+                metrics::counter!(metric_names::PAGES_TRUNCATED_TOTAL, "source" => source.clone(), "unit" => unit.to_string()).increment(1);
+                tracing::warn!(
+                    source,
+                    unit = %unit,
                     max_items = max,
-                    "manifest item cap reached; the rest follow on the next tick"
+                    "manifest item cap reached; the rest follow on the next tick. A cap reached \
+                     on every tick means items arrive faster than they are read"
                 );
                 self.current = None;
                 self.pending = None;
                 // A later window step would commit a position past the items left.
                 self.steps = Vec::new().into_iter();
-                return Ok(false);
+                return Ok(Some(Row::mark_only(Mark::Capped)));
             }
             if self.must_read_every_page() {
                 let unit = &self.endpoint.unit.name;
@@ -1281,15 +1285,14 @@ impl<'a> Tick<'a> {
                 );
                 self.skipped_named.push(id);
             }
-            return Ok(false);
+            return Ok(None);
         }
         self.items_taken += 1;
         self.ids.push(row_id(payload, lookup.id_at.as_deref())?);
         if self.ids.len() >= lookup.batch {
             self.flush_lookup().await?;
-            return Ok(true);
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Report the manifest items a finished page left past `max_items`, and
@@ -1538,7 +1541,8 @@ impl<'a> Tick<'a> {
                         page.count += 1;
                         if self.endpoint.lookup.is_some() {
                             match self.take_id(&payload).await {
-                                Ok(_) => continue,
+                                Ok(Some(row)) => return Some(Ok(row)),
+                                Ok(None) => continue,
                                 Err(e) => return Some(self.fail(e)),
                             }
                         }

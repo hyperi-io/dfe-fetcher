@@ -107,10 +107,11 @@ async fn run_checkpointed(
     // Boxed so this future stays under clippy's large_futures limit.
     let built =
         Box::new(crate::builtin_run::built_instance(&config, "object_store").expect("maps"));
-    Box::pin(crate::builtin_run::run_checkpointed(
+    let (outcome, rows) = Box::pin(crate::builtin_run::run_checkpointed(
         config, &built, None, store,
     ))
-    .await
+    .await;
+    (outcome.map(drop), rows)
 }
 
 /// The source's health check as configured.

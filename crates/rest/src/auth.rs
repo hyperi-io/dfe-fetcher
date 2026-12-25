@@ -1520,6 +1520,8 @@ impl reqsign::HttpSend for StsClient {
                 &Unsigned,
             )
             .await
+            // reqsign reports a failed send in its own words and drops the source.
+            .inspect_err(|e| tracing::warn!(error = %e, "the STS AssumeRole request failed"))
             .map_err(|e| reqsign::Error::unexpected("STS request failed").with_source(e))?;
         let mut answer = http::Response::new(bytes::Bytes::new());
         *answer.status_mut() = response.status();
@@ -1745,7 +1747,7 @@ fn parse_aws_credentials(json: &str) -> Result<(String, SensitiveString)> {
 /// value decides the identity the token acts as -- a domain-wide-delegation
 /// `sub` -- that is one unit's data fetched as another unit's principal, so the
 /// template is refused rather than documented.
-const PER_UNIT_NAMES: [&str; 5] = ["unit", "window", "page", "key", "item"];
+const PER_UNIT_NAMES: [&str; 6] = ["unit", "window", "page", "key", "item", "checkpoint"];
 
 /// Render a credential template against the instance's context, at bind.
 ///
@@ -3879,9 +3881,8 @@ mod tests {
                     .unwrap(),
             )
             .await;
-        let agreed = server.join().unwrap();
         assert!(answer.is_ok(), "{answer:?}");
-        assert_eq!(agreed, Some(rustls::NamedGroup::MLKEM1024));
+        assert_eq!(server.join().unwrap(), Some(rustls::NamedGroup::MLKEM1024));
     }
 
     #[tokio::test]
@@ -4142,18 +4143,19 @@ mod tests {
     fn a_credential_template_reading_a_per_unit_name_is_refused_when_the_instance_is_bound() {
         let mut jwt = spec(&[AuthKind::JwtBearer]);
         jwt.jwt_bearer.token_url = "https://idp.example/token".into();
-        jwt.jwt_bearer
-            .claims
-            .insert("sub".into(), "{{ unit.name }}@example.com".into());
         let mut id = identity(AuthKind::JwtBearer);
         id.private_key = Some("not-a-key".into());
-        let err = build(&jwt, &id).expect_err("the subject decides who the token acts as");
-        assert!(matches!(err, Error::Config(_)), "{err:?}");
-        assert!(
-            err.to_string().contains("auth.jwt_bearer.claims.sub"),
-            "{err}"
-        );
-        assert!(err.to_string().contains("only a unit supplies"), "{err}");
+        for per_unit in ["unit.name", "checkpoint.key"] {
+            let subject = format!("{{{{ {per_unit} }}}}@example.com");
+            jwt.jwt_bearer.claims.insert("sub".into(), subject);
+            let err = build(&jwt, &id).expect_err("the subject decides who the token acts as");
+            assert!(matches!(err, Error::Config(_)), "{err:?}");
+            assert!(
+                err.to_string().contains("auth.jwt_bearer.claims.sub"),
+                "{err}"
+            );
+            assert!(err.to_string().contains("only a unit supplies"), "{err}");
+        }
 
         // The endpoint of a minting mode is refused the same way.
         let mut oauth = spec(&[AuthKind::Oauth2ClientCredentials]);

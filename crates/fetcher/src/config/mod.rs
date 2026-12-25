@@ -72,10 +72,11 @@ pub type SharedConfig = scalo::config::shared::SharedConfig<Config>;
 /// - `scheduler.default_interval_secs`, `scheduler.jitter_percent`,
 ///   `cursor.default_window_hours`, `cursor.on_missing_cursor` -- the scheduler
 ///   re-reads them on each tick
-/// - `sources.*.filter`, `output.routes`, `output.topic_suffix`, `org_id`,
-///   `default_org_id`, `unwrap_nested_json`, `accumulate`, `oversize`,
-///   `self_regulation` -- each source re-reads them on each tick, and `org_id`
-///   and `default_org_id` are also re-read for each extractor record
+/// - `sources.*.filter`, `output.routes`, `output.topic_suffix`,
+///   `kafka.topic_suffix`, `org_id`, `default_org_id`, `unwrap_nested_json`,
+///   `accumulate`, `oversize`, `self_regulation` -- each source re-reads them
+///   on each tick, and `org_id` and `default_org_id` are also re-read for each
+///   extractor record
 /// - adding, removing or changing a source, `enabled` and credentials
 ///   included -- its fetch task is started, stopped or rebuilt, its `env:` and
 ///   `vault:` specs resolved first
@@ -88,12 +89,14 @@ pub type SharedConfig = scalo::config::shared::SharedConfig<Config>;
 /// **Requires pod restart:**
 /// - `output.*` other than the two above -- transports and destinations are
 ///   built at startup
-/// - `kafka.*` -- transport config bound at startup
+/// - `kafka.*` other than `topic_suffix` -- transport config bound at startup
 /// - `metrics.*` -- metrics server binds at startup
 /// - `instance_id` -- cursor key prefix set at startup
 /// - `cursor.directory` -- cursor store created at startup
 /// - `scheduler.max_concurrent_fetches` -- semaphore created at startup
 /// - `dlq.*` -- DLQ created at startup
+/// - `memory.*` -- memory guard created at startup
+/// - `config_reload_secs` -- the reloader's own intervals are set at startup
 /// - `rest_client.*` -- the REST client and credential exchange client are
 ///   built at startup
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -176,7 +179,7 @@ pub struct Config {
 
     /// The memory-pressure brake on framework sources: when the memory guard
     /// crosses `pause_above` a source stops polling its provider until the
-    /// buffer drains below `resume_below`.
+    /// buffer drains below `resume_below`, or for `max_hold_secs`.
     #[serde(default)]
     pub self_regulation: SelfRegulationConfig,
 
@@ -518,10 +521,11 @@ impl Config {
     ///
     /// Returns an error naming the first contradictory or missing setting.
     pub fn validate(&self) -> Result<()> {
-        if let Some(field) = pem_in_a_path_field(&self.rest_client.tls) {
-            return Err(Error::Config(format!(
-                "rest_client.tls.{field}: {PEM_IN_PATH}"
-            )));
+        // Disabled and unused sections too: the loaded config is logged whole.
+        for (path, tls) in self.client_tls_sections() {
+            if let Some(field) = pem_in_a_path_field(tls) {
+                return Err(Error::Config(format!("{path}.{field}: {PEM_IN_PATH}")));
+            }
         }
 
         // A missing broker or endpoint is a contradiction only once something
@@ -699,20 +703,16 @@ impl Config {
         // Validate the Vector listeners: which instance each serves, and each
         // address.
         if self.extractors.vector.enabled {
-            for instance in &self.extractors.vector.instances {
-                if instance.mode == VectorMode::Container {
-                    self.extractors.vector.image_for(instance)?;
-                }
             let mut seen = std::collections::HashSet::new();
-            }
+            for instance in &self.extractors.vector.instances {
                 if !seen.insert(&instance.name) {
                     return Err(Error::Config(format!(
                         "duplicate Vector instance name: '{}'",
                         instance.name
                     )));
                 }
-            for listener in self.extractors.vector.listeners()? {
-                if listener
+                if instance.mode == VectorMode::Container {
+                    self.extractors.vector.image_for(instance)?;
                     let clash = format!("vector-{}", instance.name);
                     if self.extractors.containers.iter().any(|c| c.name == clash) {
                         return Err(Error::Config(format!(
@@ -721,6 +721,10 @@ impl Config {
                             instance.name
                         )));
                     }
+                }
+            }
+            for listener in self.extractors.vector.listeners()? {
+                if listener
                     .bind_address
                     .parse::<std::net::SocketAddr>()
                     .is_err()
@@ -736,6 +740,8 @@ impl Config {
         self.accumulate.validate()?;
         self.self_regulation.hysteresis()?;
         self.validate_builtin_instances()?;
+        // After the instances, so a misspelt service is refused by its own name.
+        self.validate_service_settings()?;
         self.validate_rest_instances()?;
         self.validate_db_instances()?;
         self.validate_file_instances()?;
@@ -744,6 +750,36 @@ impl Config {
         self.validate_instance_id()?;
 
         Ok(())
+    }
+
+    /// Every client TLS section of the config, by its path.
+    fn client_tls_sections(&self) -> Vec<(String, &scalo::tls::ClientTlsConfig)> {
+        let mut sections = vec![
+            ("rest_client.tls".to_owned(), &self.rest_client.tls),
+            ("kafka.tls".to_owned(), &self.kafka.tls.client),
+        ];
+        let output = &self.output;
+        if let Some(kafka) = &output.kafka {
+            sections.push(("output.kafka.tls".to_owned(), &kafka.tls));
+        }
+        if let Some(tls) = output.grpc.as_ref().and_then(|grpc| grpc.tls.as_ref()) {
+            sections.push(("output.grpc.tls".to_owned(), tls));
+        }
+        for (name, spec) in &output.destinations {
+            if let Some(tls) = spec.grpc.as_ref().and_then(|grpc| grpc.tls.as_ref()) {
+                sections.push((format!("output.destinations.{name}.grpc.tls"), tls));
+            }
+            if let Some(kafka) = spec.kafka.as_ref().and_then(|kafka| kafka.config.as_ref()) {
+                let path = format!("output.destinations.{name}.kafka.config.tls");
+                sections.push((path, &kafka.tls));
+            }
+        }
+        for (id, instance) in &self.sources.db {
+            if let Some(tls) = &instance.tls {
+                sections.push((format!("sources.db.{id}.tls"), tls));
+            }
+        }
+        sections
     }
 
     /// Refuse a typed block, enabled or not, whose `credential_secret` or
@@ -755,6 +791,18 @@ impl Config {
         for block in REGISTRY {
             if let Some(settings) = sources.get(block.name) {
                 refuse_secret_literals(&format!("sources.{}", block.name), settings)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a service setting nothing reads, in a typed block enabled or not.
+    fn validate_service_settings(&self) -> Result<()> {
+        let sources = serde_json::to_value(&self.sources)
+            .map_err(|e| Error::Config(format!("sources cannot be read: {e}")))?;
+        for block in REGISTRY {
+            if let Some(settings) = sources.get(block.name) {
+                builtin::refuse_unread_service_settings(block.name, settings)?;
             }
         }
         Ok(())
@@ -856,12 +904,6 @@ impl Config {
                 return Err(Error::Config(
                     "sources.db: every instance needs a non-empty id".into(),
                 ));
-            }
-            // A disabled section too: the loaded config is logged whole.
-            if let Some(field) = instance.tls.as_ref().and_then(pem_in_a_path_field) {
-                return Err(Error::Config(format!(
-                    "sources.db.{id}.tls.{field}: {PEM_IN_PATH}"
-                )));
             }
             if typed.contains(&id.as_str()) || self.sources.rest.contains_key(id) {
                 return Err(Error::Config(format!(
@@ -1162,6 +1204,15 @@ fn overlay_opt<T: Clone>(dst: &mut Option<T>, src: &Option<T>) {
     if src.is_some() {
         dst.clone_from(src);
     }
+}
+
+/// An empty secret reference is an unset one, so it can't win over the literal
+/// credential beside it.
+fn empty_is_unset<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<SensitiveString>, D::Error> {
+    Ok(Option::<SensitiveString>::deserialize(deserializer)?
+        .filter(|secret| !secret.expose().is_empty()))
 }
 
 /// Refuse the first `credential_secret` or `private_key_secret` at or below
@@ -1526,10 +1577,7 @@ pub struct SourcesConfig {
     /// Requires a tenant-side Log Sink, Pub/Sub topic and subscription.
     pub gcp_pubsub: GcpPubsubSourceConfig,
 
-    /// Object-store source family configuration (S3 / GCS / Azure Blob).
-    ///
-    /// The S3 backend is live; GCS and Azure Blob are stubs that log-and-skip,
-    /// so naming them here does not fail the tick.
+    /// Object-store source configuration: S3, and the stores that speak its API.
     pub object_store: ObjectStoreSourceConfig,
 
     /// Salesforce audit source configuration (SetupAuditTrail,
@@ -1855,7 +1903,11 @@ pub struct AwsConnection {
     pub assume_role_arn: Option<String>,
 
     /// Secret source for credentials ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Endpoint URL override for testing.
@@ -1889,6 +1941,7 @@ pub struct AwsSourceConfig {
     /// Secret source for credentials.
     /// Format: `vault:<mount>/data/<path>:<key>` (e.g. `vault:kv/data/aws:credentials`);
     /// the literal `data` segment names the KV v2 mount.
+    #[serde(deserialize_with = "empty_is_unset")]
     pub credential_secret: Option<SensitiveString>,
 
     /// Fetch interval override in seconds.
@@ -2000,7 +2053,11 @@ pub struct AzureConnection {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source for credentials ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Subscription ID.
@@ -2041,6 +2098,7 @@ pub struct AzureSourceConfig {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source for credentials.
+    #[serde(deserialize_with = "empty_is_unset")]
     pub credential_secret: Option<SensitiveString>,
 
     /// Subscription ID.
@@ -2170,7 +2228,11 @@ pub struct M365Connection {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source for credentials ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Management API (manage.office.com) base URL override for testing.
@@ -2207,6 +2269,7 @@ pub struct M365SourceConfig {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source for credentials.
+    #[serde(deserialize_with = "empty_is_unset")]
     pub credential_secret: Option<SensitiveString>,
 
     /// Fetch interval override in seconds.
@@ -2334,7 +2397,11 @@ pub struct GcpConnection {
     pub service_account_key: Option<SensitiveString>,
 
     /// Secret source for credentials ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base URL override for testing.
@@ -2365,6 +2432,7 @@ pub struct GcpSourceConfig {
     pub service_account_key: Option<SensitiveString>,
 
     /// Secret source for credentials.
+    #[serde(deserialize_with = "empty_is_unset")]
     pub credential_secret: Option<SensitiveString>,
 
     /// Fetch interval override in seconds.
@@ -2491,7 +2559,11 @@ pub struct GithubSourceConfig {
     pub token: Option<SensitiveString>,
 
     /// Secret source spec for the token (e.g. `vault:kv/data/github:token`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base URL override for testing (e.g. wiremock).
@@ -2539,7 +2611,11 @@ pub struct GithubConnection {
     pub token: Option<SensitiveString>,
 
     /// Secret source spec for the token ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base URL override for testing.
@@ -2641,7 +2717,11 @@ pub struct OktaSourceConfig {
     pub use_ssws_header: bool,
 
     /// Secret source spec for the token (e.g. `vault:kv/data/okta:token`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -2689,7 +2769,11 @@ pub struct OktaConnection {
     pub use_ssws_header: Option<bool>,
 
     /// Secret source spec for the token ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -2795,7 +2879,11 @@ pub struct CloudflareSourceConfig {
     pub token: Option<SensitiveString>,
 
     /// Secret source spec for the token (e.g. `vault:kv/data/cloudflare:token`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -2839,7 +2927,11 @@ pub struct CloudflareConnection {
     pub token: Option<SensitiveString>,
 
     /// Secret source spec for the token ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -2931,7 +3023,11 @@ pub struct OnePasswordSourceConfig {
 
     /// Secret source spec for the token
     /// (e.g. `vault:kv/data/onepassword:events_token`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -2973,7 +3069,11 @@ pub struct OnePasswordConnection {
     pub token: Option<SensitiveString>,
 
     /// Secret source spec for the token ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -3075,7 +3175,11 @@ pub struct CrowdstrikeSourceConfig {
 
     /// Secret source spec for the client_secret
     /// (e.g. `vault:kv/data/crowdstrike:client_secret`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Fetch interval override in seconds.
@@ -3119,7 +3223,11 @@ pub struct CrowdstrikeConnection {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source spec for the client_secret ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Per-connection fetch-interval override in seconds.
@@ -3208,7 +3316,11 @@ pub struct SlackSourceConfig {
 
     /// Secret source spec for the token
     /// (e.g. `vault:kv/data/slack:audit_token`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -3248,7 +3360,11 @@ pub struct SlackConnection {
     pub token: Option<SensitiveString>,
 
     /// Secret source spec for the token ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -3346,7 +3462,11 @@ pub struct BitwardenSourceConfig {
 
     /// Secret source spec for the client_secret
     /// (e.g. `vault:kv/data/bitwarden:client_secret`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override (default `https://api.bitwarden.com`).
@@ -3397,7 +3517,11 @@ pub struct BitwardenConnection {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source spec for the client_secret ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override.
@@ -3535,7 +3659,11 @@ pub struct DuoSourceConfig {
 
     /// Secret source spec for the secret_key
     /// (e.g. `vault:kv/data/duo:skey`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Which version of Duo's request signing the tenant verifies; `v5`
@@ -3588,7 +3716,11 @@ pub struct DuoConnection {
     pub secret_key: Option<SensitiveString>,
 
     /// Secret source spec for the secret_key ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -3790,7 +3922,11 @@ pub struct GoogleWorkspaceSourceConfig {
 
     /// Secret source spec for the SA key
     /// (e.g. `vault:kv/data/google_workspace:sa_key`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Admin email the SA impersonates (the `sub` claim of the signed JWT).
@@ -3848,7 +3984,11 @@ pub struct GoogleWorkspaceConnection {
     pub service_account_key: Option<SensitiveString>,
 
     /// Secret source spec for the SA key ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Admin email the SA impersonates (the `sub` claim of the signed JWT).
@@ -3998,7 +4138,11 @@ pub struct SalesforceSourceConfig {
     /// Secret source spec resolving to the RSA private key PEM
     /// (e.g. `vault:kv/data/salesforce:private_key`). Takes precedence over
     /// `private_key` when set. JWT-bearer flow only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub private_key_secret: Option<SensitiveString>,
 
     /// Connected app consumer secret. client-credentials flow only.
@@ -4008,7 +4152,11 @@ pub struct SalesforceSourceConfig {
     /// Secret source spec resolving to the consumer secret
     /// (e.g. `vault:kv/data/salesforce:client_secret`). Takes precedence
     /// over `client_secret` when set. client-credentials flow only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Pin the API instance URL instead of using the token response's
@@ -4065,7 +4213,11 @@ pub struct SalesforceConnection {
     pub private_key: Option<SensitiveString>,
 
     /// Secret source spec resolving to the RSA private key PEM.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub private_key_secret: Option<SensitiveString>,
 
     /// Connected app consumer secret (client-credentials flow only).
@@ -4073,7 +4225,11 @@ pub struct SalesforceConnection {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source spec resolving to the consumer secret ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Pin the API instance URL for this connection.
@@ -4197,7 +4353,11 @@ pub struct GcpPubsubSourceConfig {
 
     /// Secret source spec for the SA key
     /// (e.g. `vault:kv/data/gcp-pubsub:sa_key`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing
@@ -4342,7 +4502,11 @@ pub struct S3BackendConfig {
 
     /// Vault secret spec containing both access_key_id +
     /// secret_access_key as a JSON object.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Seconds an object must age before it is read, used only where the
@@ -6077,6 +6241,43 @@ mod tests {
         cfg.validate().expect("a declared unit name loads");
     }
 
+    /// A service setting nothing reads is refused by its path, in a disabled
+    /// block too, and a setting the service reads loads.
+    #[test]
+    fn a_misspelt_service_setting_is_refused_by_its_path() {
+        for (block, service, typo, setting) in [
+            ("m365", "audit_log", "content_type", "content_types"),
+            ("gcp", "cloud_logging", "filters", "filter"),
+            ("onepassword", "signin_attempts", "limits", "limit"),
+            ("aws", "cloudtrail", "limit", ""),
+        ] {
+            let load = |setting: &str| {
+                from_yaml(&format!(
+                    "sources: {{ {block}: {{ services: [{{ name: {service}, config: {{ {setting}: [x] }} }}] }} }}"
+                ))
+                .validate()
+            };
+            let err = load(typo).expect_err(typo).to_string();
+            let path = format!("sources.{block}.services.{service}.config.{typo}");
+            assert!(err.contains(&path) && err.contains(setting), "{err}");
+            if !setting.is_empty() {
+                load(setting).expect(setting);
+            }
+        }
+    }
+
+    /// An empty secret reference leaves the literal credential in force.
+    #[test]
+    fn an_empty_credential_secret_is_an_unset_one() {
+        let cfg = from_yaml(
+            "sources:\n  github: { token: t, credential_secret: '' }\n  \
+             aws: { credential_secret: '' }\n  salesforce: { private_key_secret: '' }\n",
+        );
+        assert_eq!(cfg.sources.github.credential_secret, None);
+        assert_eq!(cfg.sources.aws.credential_secret, None);
+        assert_eq!(cfg.sources.salesforce.private_key_secret, None);
+    }
+
     #[test]
     fn test_validate_grpc_output_without_endpoint() {
         let mut cfg = valid_config();
@@ -6424,6 +6625,14 @@ mod tests {
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("syslog, firewall"), "{err}");
 
+        cfg.extractors.vector.instances[1] = vector_instance("syslog", Some("127.0.0.1:6001"));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate Vector instance name: 'syslog'"),
+            "{err}"
+        );
+        cfg.extractors.vector.instances[1] = vector_instance("firewall", None);
+
         cfg.extractors.vector.instances[1].grpc_bind_address = Some("127.0.0.1:6001".into());
         cfg.validate()
             .expect("one shared instance and one on its own listener load");
@@ -6491,6 +6700,20 @@ mod tests {
         cfg.extractors.vector.instances[0] = container("syslog", Some(OWN));
         let vector = &cfg.extractors.vector;
         assert_eq!(vector.image_for(&vector.instances[0]).unwrap(), OWN);
+
+        cfg.extractors.containers = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "vector-syslog",
+                "image": "img:1",
+                "topic": "t",
+            }))
+            .unwrap(),
+        ];
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("'vector-syslog' and Vector instance 'syslog'"),
+            "{err}"
+        );
     }
 
     // =========================================================================
@@ -6625,14 +6848,6 @@ kafka:
     /// `report_unknown_keys`, with or without an env override, which round-trips
     /// the config through serde and drops every `#[serde(skip)]` field.
     #[test]
-        cfg.extractors.vector.instances[1] = vector_instance("syslog", Some("127.0.0.1:6001"));
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("duplicate Vector instance name: 'syslog'"),
-            "{err}"
-        );
-        cfg.extractors.vector.instances[1] = vector_instance("firewall", None);
-
     fn the_loader_keeps_a_misspelt_section_through_the_env_merge() {
         let cases: &[(&str, &[(&str, &str)])] = &[
             ("no env", &[]),
@@ -6700,20 +6915,6 @@ kafka:
                     let message = e.to_string();
                     assert!(message.contains(text), "{block}: {message}");
                     assert!(
-
-        cfg.extractors.containers = vec![
-            serde_json::from_value(serde_json::json!({
-                "name": "vector-syslog",
-                "image": "img:1",
-                "topic": "t",
-            }))
-            .unwrap(),
-        ];
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("'vector-syslog' and Vector instance 'syslog'"),
-            "{err}"
-        );
                         message.contains("`autowash`") && message.contains("AUTOPARSE"),
                         "{block}: {message}"
                     );
@@ -7751,29 +7952,43 @@ sources:
         }
     }
 
-    /// The same refusal for `rest_client.tls`, and for a disabled store's
-    /// section, which the loaded-config log line would otherwise print.
+    /// The same refusal for every client TLS section, a disabled store's
+    /// included, which the loaded-config log line would otherwise print.
     #[test]
     fn pem_text_in_a_tls_path_field_fails_the_load_without_its_value() {
-        let pasted = std::path::PathBuf::from("-----BEGIN PRIVATE KEY-----\nMIIsecret\n");
-        let mut rest = Config::default();
-        rest.rest_client.tls.client_key_path = Some(pasted);
-        let mut disabled = Config::default();
-        disabled.sources.db.insert(
-            "ch".to_owned(),
-            scalo::yaml::from_str(
-                "enabled: false\nengine: clickhouse\nconnection_string: 'https://ch.example'\ntls: { ca_paths: \"-----BEGIN MIIsecret\" }\ntopic: t\n",
-                "config.yaml",
-                scalo::yaml::Profile::Config,
-            )
-            .expect("instance parses"),
-        );
-        for (config, want) in [
-            (rest, "rest_client.tls.client_key_path: "),
-            (disabled, "sources.db.ch.tls.ca_paths: "),
+        let key = r#"{ client_key_path: "-----BEGIN PRIVATE KEY-----\nMIIsecret\n" }"#;
+        for (yaml, want) in [
+            (format!("rest_client: {{ tls: {key} }}"), "rest_client.tls"),
+            (format!("kafka: {{ tls: {key} }}"), "kafka.tls"),
+            (
+                format!("output: {{ kafka: {{ tls: {key} }} }}"),
+                "output.kafka.tls",
+            ),
+            (
+                format!("output: {{ grpc: {{ tls: {key} }} }}"),
+                "output.grpc.tls",
+            ),
+            (
+                format!("output: {{ destinations: {{ a: {{ grpc: {{ tls: {key} }} }} }} }}"),
+                "output.destinations.a.grpc.tls",
+            ),
+            (
+                format!(
+                    "output: {{ destinations: {{ a: {{ kafka: {{ config: {{ tls: {key} }} }} }} }} }}"
+                ),
+                "output.destinations.a.kafka.config.tls",
+            ),
+            (
+                format!(
+                    "sources: {{ db: {{ ch: {{ enabled: false, engine: clickhouse, \
+                     connection_string: 'https://ch.example', topic: t, tls: {key} }} }} }}"
+                ),
+                "sources.db.ch.tls",
+            ),
         ] {
-            let err = config.validate().expect_err(want).to_string();
-            assert!(err.contains(want), "{err}");
+            let want = format!("{want}.client_key_path: ");
+            let err = from_yaml(&yaml).validate().expect_err(&want).to_string();
+            assert!(err.contains(&want), "{err}");
             assert!(!err.contains("MIIsecret"), "the value is printed: {err}");
         }
     }

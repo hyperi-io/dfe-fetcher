@@ -145,6 +145,8 @@ impl Checkpoint {
     pub fn fold(&mut self, mark: Mark) {
         match (mark, &mut self.value) {
             (Mark::Ack(id), _) => self.acks.push(id),
+            // About the window, not the unit's own position.
+            (Mark::Capped, _) => {}
             (Mark::Keyset(values), slot @ (None | Some(CheckpointValue::Keyset(_)))) => {
                 *slot = Some(CheckpointValue::Keyset(values.into_vec()));
             }
