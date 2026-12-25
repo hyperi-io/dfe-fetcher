@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project:   dfe-fetcher
 # File:      scripts/pull-test-images.sh
-# Purpose:   Pull every container image the tests start, before any test runs
+# Purpose:   Ready the Docker daemon to start the tests' containers, before any test runs
 # Language:  Bash
 #
 # License:   BUSL-1.1
@@ -67,6 +67,9 @@ main() {
         echo "pull-test-images: pulling ${image}" >&2
         pull "${image}"
     done
+    # Docker creates no container until its disk has taken every pending write,
+    # and the build that just finished can leave gigabytes of them.
+    sync
 }
 
 main "$@"
