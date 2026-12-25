@@ -377,9 +377,11 @@ pub trait RowSource: Send + Sync {
         std::time::Duration::ZERO
     }
 
-    /// How far back the provider still serves records, when it refuses a
-    /// request for older ones. No window starts before now minus this.
-    fn window_retention(&self) -> Option<std::time::Duration> {
+    /// How far back the provider still serves the records of `unit`, when it
+    /// refuses a request for older ones. No window of the unit starts before
+    /// now minus this. A unit that asks for no window has no such limit.
+    fn window_retention(&self, unit: &UnitSpec) -> Option<std::time::Duration> {
+        let _ = unit;
         None
     }
 

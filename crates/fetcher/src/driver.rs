@@ -331,13 +331,13 @@ impl Driver {
         self.shape.window_delay()
     }
 
-    /// How far back a window may start, or `None` where the provider sets no
-    /// limit. The overlap read before every window counts against it.
+    /// How far back a window of `unit` may start, or `None` where the provider
+    /// sets no limit. The overlap read before every window counts against it.
     #[must_use]
-    pub fn window_retention(&self) -> Option<Duration> {
+    pub fn window_retention(&self, unit: &UnitSpec) -> Option<Duration> {
         let overlap = self.shape.window_overlap();
         self.shape
-            .window_retention()
+            .window_retention(unit)
             .map(|retention| retention.saturating_sub(overlap))
     }
 

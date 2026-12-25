@@ -1675,8 +1675,10 @@ impl RowSource for RestShape {
             .map_or(std::time::Duration::ZERO, |overlap| overlap.0)
     }
 
-    fn window_retention(&self) -> Option<std::time::Duration> {
-        self.bound.window.retention.map(|retention| retention.0)
+    fn window_retention(&self, unit: &UnitSpec) -> Option<std::time::Duration> {
+        let endpoint = self.bound.endpoint(&unit.name)?;
+        let retention = endpoint.window.retention?;
+        endpoint.windowed.then_some(retention.0)
     }
 
     // SHORTCUT: pages are requested one at a time per unit and a connection's

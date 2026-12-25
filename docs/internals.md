@@ -198,7 +198,7 @@ A DB tail reads pages of `limit` rows within one tick and stops at the first sho
 
 Each windowed unit has a separate position in the source's cursor. It moves to the end of its window once the unit has read the whole window and every row is acknowledged. A unit that fails, is stopped or stops at a cap stays where it was and asks for the same window next tick, while the source's other units read on.
 
-The cursor's `last_fetch_end` is the oldest position and `units` names the units past it. A unit added to a source starts at the oldest position. A unit that leaves the profile or the config leaves the cursor. Where a profile sets `window.retention`, a unit further behind than that skips to it, logs one warning when it next reads and records the gap in `dfe_fetcher_window_expired_seconds`.
+The cursor's `last_fetch_end` is the oldest position and `units` names the units past it. A unit added to a source starts at the oldest position. A unit that leaves the profile or the config leaves the cursor. Where a profile sets `window.retention`, a unit that reads its window and is further behind than that skips to it, logs one warning when it next reads and records the gap in `dfe_fetcher_window_expired_seconds`.
 
 A source with no cursor is a cold start. `cursor.on_missing_cursor: lookback` (the default) fetches the last `default_window_hours`, so a lost cursor skips anything older. `refuse` fetches nothing until a cursor exists, so a new source never starts unaided. A cursor read that fails is refused under either setting and tried again next tick. A unit checkpoint that can't be read logs `checkpoint read failed; starting the unit over` and the unit starts from empty.
 

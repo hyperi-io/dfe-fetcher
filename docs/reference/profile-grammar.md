@@ -565,7 +565,7 @@ A final retry failure fails the unit. It keeps its window and asks for it again 
 | `window.lookback` | Window of a tick run with none. The scheduler always passes one, from the stored cursor or `cursor.default_window_hours` back, so a scheduled tick never reads this |
 | `window.delay` | How long after the fact the provider publishes a record (`<n>s\|m\|h\|d`). Every window ends at least this long before now, so the cursor never passes a record not yet visible. Duo's is `2m` |
 | `window.overlap` | How far back from the scheduler's window start each tick reads again (`<n>s\|m\|h\|d`). A record that becomes visible within `delay` plus `overlap` of its timestamp is read, and the rows read twice are delivered twice. s4hana's is `5m` |
-| `window.retention` | How far back the provider still serves records (`<n>s\|m\|h\|d`), longer than `delay` and `overlap` together. Set it where the provider rejects an older start and nowhere else. A unit further behind starts there. M365's is `167h` |
+| `window.retention` | How far back the provider still serves records (`<n>s\|m\|h\|d`), longer than `delay` and `overlap` together. Set it where the provider rejects an older start and nowhere else. A unit further behind starts there, unless its templates read no `window`. M365's is `167h` |
 | `endpoints[].window.format` | A unit's rendering when its API differs from the profile's |
 
 Use `overlap` where the consumer takes at-least-once delivery. The driver widens the window once, before any split under a page ceiling, so the halves tile the widened window. A manifest with `resume` lists from its checkpoint and the overlap reaches it only before its first commit. A tick with no scheduler window reads its `lookback` and no more.

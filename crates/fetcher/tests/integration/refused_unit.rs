@@ -14,6 +14,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use chrono::Utc;
+use metrics_util::debugging::DebuggingRecorder;
 use scalo::transport::{MemoryConfig, MemoryTransport, TransportReceiver};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -485,11 +486,19 @@ async fn held_source(n: usize, refusing: bool) -> Option<&'static str> {
 
 /// The Office 365 Management Activity API answers a start over seven days old
 /// with a 400, so a cursor older than that moves up to what it still lists.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Graph's current alerts have no window to move, so none are reported skipped.
+#[tokio::test]
 async fn an_m365_cursor_past_the_seven_days_the_api_lists_reads_on() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recording = metrics::set_default_local_recorder(&recorder);
     let server = MockServer::start().await;
     let base = server.uri();
-    let case = cases(&base).remove(0);
+    let mut case = cases(&base).remove(0);
+    case.config.sources.m365.services.push(M365Service {
+        name: "alerts".into(),
+        config: std::collections::HashMap::new(),
+    });
     let healthy = case.healthy;
     Mock::given(wiremock::matchers::any())
         .respond_with(move |request: &Request| {
@@ -507,4 +516,26 @@ async fn an_m365_cursor_past_the_seven_days_the_api_lists_reads_on() {
     let (windows, _, _) = Box::pin(run(&server, case, chrono::Duration::days(10))).await;
     assert!(windows.len() >= TICKS, "{windows:?}");
     assert!(windows.windows(2).all(|w| w[0].1 == w[1].0), "{windows:?}");
+    let requests = server.received_requests().await.expect("recording");
+    assert!(requests.iter().any(|r| r.url.path().ends_with("alerts_v2")));
+
+    let snapshot = snapshotter.snapshot().into_vec();
+    let mut skipped = snapshot
+        .iter()
+        .map(|(key, ..)| key.key())
+        .filter(|key| key.name() == "dfe_fetcher_window_expired_seconds")
+        .filter_map(|key| key.labels().find(|label| label.key() == "unit"))
+        .map(metrics::Label::value)
+        .collect::<Vec<_>>();
+    skipped.sort_unstable();
+    assert_eq!(
+        skipped,
+        [
+            "audit_log.audit_azureactivedirectory",
+            "audit_log.audit_exchange",
+            "audit_log.audit_general",
+            "audit_log.audit_sharepoint",
+            "audit_log.dlp_all",
+        ]
+    );
 }

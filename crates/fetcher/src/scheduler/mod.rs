@@ -317,14 +317,11 @@ impl Scheduler {
                 // Read the cursor to compute each unit's window. Lowering
                 // `default_window_hours` mid-freeze narrows a retry -- raising
                 // it does not widen it.
-                let units = || {
-                    let windowed = driver.units().iter().filter(|unit| !unit.is_dump());
-                    windowed.map(|unit| &unit.name)
-                };
+                let units = || driver.units().iter().filter(|unit| !unit.is_dump());
                 let Ok(cursor) = read_cursor(
                     cursor_store.as_deref(),
                     &cursor_key,
-                    units().map(|unit| &**unit),
+                    units().map(|unit| &*unit.name),
                     max_span,
                     config.cursor.on_missing_cursor,
                     &metrics,
@@ -344,12 +341,13 @@ impl Scheduler {
                     now: Utc::now(),
                     max_span,
                     delay: driver.window_delay(),
-                    retention: driver.window_retention(),
                 };
                 let windows: BTreeMap<Arc<str>, UnitWindow> = units()
                     .map(|unit| {
-                        let window = bounds.plan(cursor.as_ref(), unit, failed.get(unit));
-                        (Arc::clone(unit), window)
+                        let retention = driver.window_retention(unit);
+                        let last = failed.get(&unit.name);
+                        let window = bounds.plan(cursor.as_ref(), &unit.name, retention, last);
+                        (Arc::clone(&unit.name), window)
                     })
                     .collect();
 
@@ -436,7 +434,7 @@ impl Scheduler {
                 }
                 let (end, ahead) = positions::split(positions).unwrap_or_else(|| {
                     // A source of dumps alone has no window to hold it back.
-                    let tick = bounds.plan(cursor.as_ref(), "", None);
+                    let tick = bounds.plan(cursor.as_ref(), "", None, None);
                     (tick.window.end, BTreeMap::new())
                 });
                 if moved || outcome.error.is_none() {
@@ -1381,9 +1379,10 @@ mod tests {
             now: Utc::now(),
             max_span,
             delay: Duration::ZERO,
-            retention: None,
         };
-        Ok(bounds.plan(cursor.as_ref(), "unit", failed.as_ref()).window)
+        Ok(bounds
+            .plan(cursor.as_ref(), "unit", None, failed.as_ref())
+            .window)
     }
 
     /// The window a tick builds under the default `lookback` cold start.

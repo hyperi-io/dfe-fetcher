@@ -29,8 +29,6 @@ pub(super) struct Bounds {
     pub(super) max_span: Duration,
     /// How far behind `now` the provider publishes.
     pub(super) delay: std::time::Duration,
-    /// How far back the provider still serves, when it documents a limit.
-    pub(super) retention: Option<std::time::Duration>,
 }
 
 /// One unit's window for one tick.
@@ -52,12 +50,15 @@ impl UnitWindow {
 
 impl Bounds {
     /// The window of `unit`, resuming from `cursor`. With no cursor it is the
-    /// lookback. `failed` is the unit's window on the last tick when it failed:
-    /// the retry is no wider, and with no cursor it starts where that one did.
+    /// lookback. `retention` is how far back the provider still serves the unit,
+    /// when it documents a limit. `failed` is the unit's window on the last tick
+    /// when it failed: the retry is no wider, and with no cursor it starts where
+    /// that one did.
     pub(super) fn plan(
         &self,
         cursor: Option<&CursorValue>,
         unit: &str,
+        retention: Option<std::time::Duration>,
         failed: Option<&UnitWindow>,
     ) -> UnitWindow {
         let position = match (cursor, failed) {
@@ -68,8 +69,7 @@ impl Bounds {
         let span = failed.map_or(self.max_span, |f| {
             (f.window.end - f.window.start).min(self.max_span)
         });
-        let served = self
-            .retention
+        let served = retention
             .and_then(|r| Duration::from_std(r).ok())
             .and_then(|r| self.now.checked_sub_signed(r));
         let start = served.map_or(position, |oldest| position.max(oldest));
@@ -187,7 +187,7 @@ mod tests {
         fn units(&self) -> &[UnitSpec] {
             &self.units
         }
-        fn window_retention(&self) -> Option<StdDuration> {
+        fn window_retention(&self, _unit: &UnitSpec) -> Option<StdDuration> {
             self.retention
         }
         fn rows<'a>(&'a self, tick: TickCtx<'a>) -> RowStream<'a> {
@@ -489,11 +489,11 @@ mod tests {
             now,
             max_span: Duration::hours(1),
             delay: std::time::Duration::ZERO,
-            retention: Some(std::time::Duration::from_hours(168)),
         };
+        let retention = Some(std::time::Duration::from_hours(168));
         for (age_days, expired_days) in [(10, 3), (7, 0), (1, 0)] {
             let position = now - Duration::days(age_days);
-            let planned = bounds.plan(Some(&cursor(position, &[])), "u", None);
+            let planned = bounds.plan(Some(&cursor(position, &[])), "u", retention, None);
             assert_eq!(planned.position, position);
             assert_eq!(planned.expired(), Duration::days(expired_days));
             assert_eq!(
