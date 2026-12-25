@@ -22,9 +22,10 @@
 //! The receiver is built armed, so with `acknowledgements.enabled` (the
 //! default) a push is answered only once its events are emitted: `OK` when
 //! the outputs took them or the DLQ confirmed them, `UNAVAILABLE` otherwise,
-//! which Vector's sink retries. At shutdown the receiver refuses new pushes
-//! and delivers what it has queued before the outputs close. While the
-//! fetcher's memory-pressure latch holds, pushes are refused `UNAVAILABLE`.
+//! which Vector's sink retries. When told to stop, by shutdown or by a reload
+//! that rebuilds the extractor, a listener closes at once and its receiver
+//! delivers what it has queued. While the fetcher's memory-pressure latch
+//! holds, pushes are refused `UNAVAILABLE`.
 //!
 //! ## Topics
 //!
@@ -132,13 +133,8 @@ fn inline_config_file(dir: &Path, index: usize, config: &str) -> PathBuf {
     dir.join(format!("instance-{index}.{extension}"))
 }
 
-/// How long [`VectorManager::stop`] and [`VectorManager::join`] wait for each
-/// task.
+/// How long [`VectorManager::stop`] and [`VectorManager::join`] each wait.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Pause before a container that is still up is asked to stop again: the
-/// runtime finds nothing to stop until it has created the container.
-const STOP_AGAIN: Duration = Duration::from_secs(1);
 
 /// Forward a managed instance's stderr to the fetcher's log until it closes,
 /// then log how the runtime client exited, and return whether it succeeded.
@@ -187,6 +183,8 @@ impl ManagedContainer {
             .args(&self.args)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
+            // An aborted supervisor takes its client with it.
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| {
                 Error::Source(format!(
@@ -238,12 +236,7 @@ impl ManagedContainer {
     async fn until_exit(&self, child: Child) -> bool {
         let stop = async {
             self.stopping.cancelled().await;
-            loop {
-                if let Err(e) = runtime::stop(&self.runtime, &self.container).await {
-                    warn!(container = %self.container, error = %e, "Could not run the container runtime to stop Vector");
-                }
-                tokio::time::sleep(STOP_AGAIN).await;
-            }
+            runtime::keep_stopping(&self.runtime, &self.container).await
         };
         tokio::select! {
             succeeded = forward_output(&self.name, child) => succeeded,
@@ -293,6 +286,16 @@ fn source_from_topic<'a>(topic: &'a str, suffix: &str) -> &'a str {
     topic.strip_suffix(suffix).unwrap_or(topic)
 }
 
+/// Close `transport` once `shutdown` is cancelled, which frees its port
+/// whatever its receiver is still delivering.
+async fn close_on(transport: Arc<GrpcTransport>, shutdown: CancellationToken) {
+    shutdown.cancelled().await;
+    info!("Vector listener closing: refusing new pushes, delivering what is queued");
+    if let Err(e) = transport.close().await {
+        warn!(error = %e, "Error closing Vector transport");
+    }
+}
+
 /// The receive loop: each block the gRPC server queued is emitted, then its
 /// pushes are answered from the outcome.
 struct VectorReceiver {
@@ -303,48 +306,20 @@ struct VectorReceiver {
 }
 
 impl VectorReceiver {
-    /// Deliver blocks until shutdown, then refuse new pushes and deliver what
-    /// is already queued.
-    async fn run(self, transport: GrpcTransport, shutdown: CancellationToken) {
+    /// Deliver blocks until the transport is closed and everything it queued
+    /// is delivered.
+    async fn run(self, transport: Arc<GrpcTransport>) {
         loop {
-            let received = tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                received = transport.recv(RECV_MAX) => received,
-            };
-            match received {
+            match transport.recv(RECV_MAX).await {
                 Ok(batch) => self.deliver(&transport, batch).await,
-                Err(TransportError::Closed) => return,
+                Err(TransportError::Closed) => break,
                 Err(e) => {
                     warn!(error = %e, "Vector gRPC receive error");
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
         }
-
-        info!("Vector receiver shutting down: refusing new pushes, delivering what is queued");
-        if let Err(e) = transport.close().await {
-            warn!(error = %e, "Error closing Vector transport");
-        }
-        let mut drained: u64 = 0;
-        loop {
-            match transport.recv(RECV_MAX).await {
-                // A push that reserved room before the close may still land, so
-                // only Closed ends the drain, and each empty receive waits out
-                // the server's receive timeout rather than spinning.
-                Ok(batch) if batch.records.is_empty() && batch.commit_tokens.is_empty() => {}
-                Ok(batch) => {
-                    drained += batch.records.len() as u64;
-                    self.deliver(&transport, batch).await;
-                }
-                Err(TransportError::Closed) => break,
-                Err(e) => {
-                    warn!(error = %e, "Vector gRPC receive error while draining");
-                    break;
-                }
-            }
-        }
-        info!(records = drained, "Vector receiver drained");
+        info!("Vector receiver drained");
     }
 
     /// Emit one received block and answer its pushes from the outcome.
@@ -454,8 +429,8 @@ pub struct VectorManager {
     /// The private directory holding the managed instances' inline configs,
     /// removed at stop.
     config_dir: Mutex<Option<tempfile::TempDir>>,
-    /// The receive loops, for [`VectorManager::join`].
-    receivers: Mutex<Vec<JoinHandle<()>>>,
+    /// What closes each listener, for [`VectorManager::join`].
+    listeners: Mutex<Vec<JoinHandle<()>>>,
     /// The managed instances' supervisors, for [`VectorManager::stop`].
     supervisors: Mutex<Vec<JoinHandle<()>>>,
     /// Tells every supervisor to stop its container for good.
@@ -479,7 +454,7 @@ impl VectorManager {
             pressure: None,
             runtime: "docker".to_owned(),
             config_dir: Mutex::new(None),
-            receivers: Mutex::new(Vec::new()),
+            listeners: Mutex::new(Vec::new()),
             supervisors: Mutex::new(Vec::new()),
         }
     }
@@ -577,14 +552,14 @@ impl VectorManager {
                 default_topic,
                 topic_map: topic_map.clone(),
             };
+            let transport = Arc::new(transport);
+            self.listeners.lock().push(tokio::spawn(close_on(
+                Arc::clone(&transport),
+                self.shutdown.clone(),
+            )));
             // On the intake tracker, so shutdown keeps the outputs open while
             // the receiver delivers what it has queued.
-            let task = self
-                .sink
-                .state()
-                .intake()
-                .spawn(receiver.run(transport, self.shutdown.clone()));
-            self.receivers.lock().push(task);
+            self.sink.state().intake().spawn(receiver.run(transport));
         }
         Ok(addresses)
     }
@@ -767,17 +742,21 @@ impl VectorManager {
         Ok(())
     }
 
-    /// Wait, after its token is cancelled, for the listeners to close.
+    /// Wait, after its token is cancelled, for the listeners to close. What
+    /// they queued is still delivered after that.
     pub async fn join(&self) {
-        Self::ended(&self.receivers).await;
+        Self::ended(&self.listeners).await;
     }
 
-    /// Wait up to [`JOIN_TIMEOUT`] for each of `tasks` to end.
+    /// Wait up to [`JOIN_TIMEOUT`] for all of `tasks` to end, then abort the
+    /// rest: a supervisor left running would stop its own replacement by name.
     async fn ended(tasks: &Mutex<Vec<JoinHandle<()>>>) {
-        let tasks = std::mem::take(&mut *tasks.lock());
-        for task in tasks {
-            if tokio::time::timeout(JOIN_TIMEOUT, task).await.is_err() {
-                warn!("A Vector task did not end in time");
+        let mut tasks = std::mem::take(&mut *tasks.lock());
+        let all = futures::future::join_all(tasks.iter_mut());
+        if tokio::time::timeout(JOIN_TIMEOUT, all).await.is_err() {
+            warn!("A Vector task did not end in time, so it is aborted");
+            for task in tasks {
+                task.abort();
             }
         }
     }
@@ -1508,7 +1487,14 @@ esac
             default_topic: "vector_land".into(),
             topic_map: HashMap::new(),
         };
-        tokio::time::timeout(Duration::from_secs(10), receiver.run(transport, shutdown))
+        let transport = Arc::new(transport);
+        let stopped = async {
+            tokio::join!(
+                close_on(Arc::clone(&transport), shutdown),
+                receiver.run(Arc::clone(&transport))
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(10), stopped)
             .await
             .expect("the drain ends once the queue is empty");
 
@@ -1557,7 +1543,14 @@ esac
             default_topic: "vector_land".into(),
             topic_map: HashMap::new(),
         };
-        tokio::time::timeout(Duration::from_secs(10), receiver.run(transport, shutdown))
+        let transport = Arc::new(transport);
+        let stopped = async {
+            tokio::join!(
+                close_on(Arc::clone(&transport), shutdown),
+                receiver.run(Arc::clone(&transport))
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(10), stopped)
             .await
             .expect("the drain ends");
 

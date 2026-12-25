@@ -18,6 +18,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use scalo::backoff::Backoff;
 use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -39,13 +41,6 @@ const HOLD_BACKOFF: Backoff = Backoff::new(Duration::from_secs(1), Duration::fro
 /// Least time between two warnings that a line is still held.
 const HOLD_WARN_EVERY_MS: u64 = 60_000;
 
-/// What ended one read of the container's stdout.
-enum Next {
-    Shutdown,
-    TimedOut,
-    Line(std::io::Result<Option<Line>>),
-}
-
 /// What one stdout pump delivered, and whether the run's timeout ended it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pumped {
@@ -66,7 +61,13 @@ pub struct ContainerExtractor {
     config: ContainerExtractorConfig,
     sink: ExtractorSink,
     metrics: Arc<Metrics>,
-    shutdown: CancellationToken,
+    /// Cancelled to stop this extractor: by a reload that changes or removes
+    /// it, or at shutdown.
+    cancel: CancellationToken,
+    /// The topic its lines go to, which a reload can change while one is held.
+    topic: watch::Receiver<String>,
+    /// The `_source_fetcher` of its records.
+    fetcher_source: String,
     /// Lines dropped since start, for the sampled drop log.
     drop_samples: AtomicU64,
     /// When a held line was last warned of, for `log_debounced`.
@@ -78,25 +79,35 @@ impl ContainerExtractor {
         config: ContainerExtractorConfig,
         pipeline: Arc<PipelineState>,
         metrics: Arc<Metrics>,
-        shutdown: CancellationToken,
+        cancel: CancellationToken,
     ) -> Self {
+        // With its sender gone the topic never changes.
+        let (_, topic) = watch::channel(config.topic.clone());
         Self {
+            fetcher_source: format!("container.{}", config.name),
             config,
             sink: ExtractorSink::new(pipeline, Arc::clone(&metrics)),
             metrics,
-            shutdown,
+            cancel,
+            topic,
             drop_samples: AtomicU64::new(0),
             held_warned_at: AtomicU64::new(0),
         }
     }
 
-    /// Deliver the container's stdout, a JSON record per line, until it
-    /// closes, shutdown comes, or `deadline` passes.
+    /// Deliver to the topic `topic` holds in place of the config's, so a line
+    /// held when a reload renames the topic goes to the new one.
+    #[must_use]
+    pub fn with_topic(mut self, topic: watch::Receiver<String>) -> Self {
+        self.topic = topic;
+        self
+    }
+
+    /// Deliver the container's stdout, a JSON record per line, until it closes.
     ///
-    /// On shutdown the container is stopped while its stdout is still read, so
-    /// what it writes on the way out is delivered before the outputs close. At
-    /// `deadline` the container is killed, and what it wrote before the kill
-    /// is still delivered.
+    /// When told to stop, or at `deadline`, the container is stopped or killed
+    /// at once, even while a line is held, and what it wrote before it went is
+    /// still delivered.
     async fn pump_stdout(
         &self,
         stdout: ChildStdout,
@@ -106,71 +117,62 @@ impl ContainerExtractor {
         let max_line = self.sink.state().config().oversize.max_record_bytes;
         let mut lines = BoundedLines::new(stdout, max_line);
         let mut delivered = 0;
-        loop {
-            let next = tokio::select! {
+        let closed = CancellationToken::new();
+        let gone = CancellationToken::new();
+
+        let end_early = async {
+            let timed_out = tokio::select! {
                 biased;
-                () = self.shutdown.cancelled() => Next::Shutdown,
-                () = until(deadline) => Next::TimedOut,
-                line = lines.next_line() => Next::Line(line),
-            };
-            match next {
-                Next::Shutdown => {
+                () = closed.cancelled() => return false,
+                () = self.cancel.cancelled() => {
                     info!(
                         name = %self.config.name,
-                        "Shutdown: stopping the container and delivering what it still writes"
+                        "Stopping the container and delivering what it still writes"
                     );
-                    let ((), ()) = tokio::join!(
-                        self.stop_container(),
-                        self.drain_stdout(&mut lines, &mut delivered)
-                    );
-                    return Pumped {
-                        delivered,
-                        timed_out: false,
-                    };
+                    self.stop_container(child).await;
+                    false
                 }
-                Next::TimedOut => {
+                () = until(deadline) => {
                     self.kill_container(child).await;
-                    // Bounded: a pipe some other process still holds open never closes.
-                    let _ = tokio::time::timeout(
-                        STOP_GRACE,
-                        self.drain_stdout(&mut lines, &mut delivered),
-                    )
-                    .await;
-                    return Pumped {
-                        delivered,
-                        timed_out: true,
-                    };
+                    true
                 }
-                Next::Line(Ok(Some(line))) => {
-                    if self.deliver_counted(&line).await {
-                        delivered += 1;
+            };
+            gone.cancel();
+            timed_out
+        };
+        let deliver = async {
+            loop {
+                let line = tokio::select! {
+                    biased;
+                    line = lines.next_line() => line,
+                    // A pipe some other process still holds open never closes.
+                    () = async {
+                        gone.cancelled().await;
+                        tokio::time::sleep(STOP_GRACE).await;
+                    } => break,
+                };
+                match line {
+                    Ok(Some(line)) => {
+                        if self.deliver_counted(&line).await {
+                            delivered += 1;
+                        }
+                    }
+                    Ok(None) => {
+                        debug!(name = %self.config.name, "Container stdout closed");
+                        break;
+                    }
+                    Err(e) => {
+                        error!(name = %self.config.name, error = %e, "Error reading container stdout");
+                        break;
                     }
                 }
-                Next::Line(Ok(None)) => {
-                    debug!(name = %self.config.name, "Container stdout closed");
-                    return Pumped {
-                        delivered,
-                        timed_out: false,
-                    };
-                }
-                Next::Line(Err(e)) => {
-                    error!(name = %self.config.name, error = %e, "Error reading container stdout");
-                    return Pumped {
-                        delivered,
-                        timed_out: false,
-                    };
-                }
             }
-        }
-    }
-
-    /// Deliver every line left on stdout, until it closes, counting each one
-    /// delivered into `delivered`.
-    async fn drain_stdout(&self, lines: &mut BoundedLines<ChildStdout>, delivered: &mut u64) {
-        while let Ok(Some(line)) = lines.next_line().await {
-            if self.deliver_counted(&line).await {
-                *delivered += 1;
-            }
+            closed.cancel();
+        };
+        let (timed_out, ()) = tokio::join!(end_early, deliver);
+        Pumped {
+            delivered,
+            timed_out,
         }
     }
 
@@ -200,12 +202,12 @@ impl ContainerExtractor {
     /// held and retried with a growing pause rather than dropped. Nothing
     /// reads the container's stdout meanwhile, so the container blocks on its
     /// own writes until the outputs recover. Only a failure no retry can clear
-    /// (no output configured) drops the line, and at shutdown the emitter
-    /// re-sends a held line for up to 6 s before it is dropped. Either way it
-    /// is counted.
+    /// (no output configured) drops the line, and at the process's shutdown the
+    /// emitter re-sends a held line for up to 6 s before it is dropped. Either
+    /// way it is counted.
     async fn deliver_counted(&self, line: &Line) -> bool {
         let line = match line {
-            Line::Whole(bytes) => bytes.trim_ascii(),
+            Line::Whole(bytes) => bytes.slice_ref(bytes.trim_ascii()),
             Line::TooLong => {
                 self.refuse_long_line();
                 return false;
@@ -214,10 +216,11 @@ impl ContainerExtractor {
         if line.is_empty() {
             return false;
         }
+        let shutdown = self.sink.state().shutdown();
         let mut failures: u32 = 0;
         let mut held = false;
         loop {
-            let e = match self.deliver_line(Bytes::copy_from_slice(line)).await {
+            let e = match self.deliver_line(&line).await {
                 Ok(()) => {
                     self.metrics.add_extractor_records(1);
                     if held {
@@ -228,7 +231,7 @@ impl ContainerExtractor {
                 Err(e) => e,
             };
             let permanent = matches!(e, Error::Config(_));
-            if permanent || self.shutdown.is_cancelled() {
+            if permanent || shutdown.is_cancelled() {
                 self.metrics.add_extractor_records_failed(
                     "container",
                     ExtractorFailure::Dropped,
@@ -256,7 +259,7 @@ impl ContainerExtractor {
             }
             held = true;
             tokio::select! {
-                () = self.shutdown.cancelled() => {}
+                () = shutdown.cancelled() => {}
                 () = tokio::time::sleep(pause) => {}
             }
         }
@@ -277,21 +280,32 @@ impl ContainerExtractor {
         }
     }
 
-    /// Stop the container, giving it 10 s to exit.
-    async fn stop_container(&self) {
-        let container_name = self.container_name();
-        if let Err(e) = runtime::stop(self.runtime_cmd(), &container_name).await {
-            warn!(name = %self.config.name, error = %e, "Could not run the container runtime to stop the container");
+    /// Stop the container until `child`, the client running it, has exited.
+    async fn stop_container(&self, child: &mut Child) {
+        let container = self.container_name();
+        tokio::select! {
+            biased;
+            _ = child.wait() => {}
+            never = runtime::keep_stopping(self.runtime_cmd(), &container) => never,
         }
     }
 
-    /// Deliver one stdout line as a record on the extractor's topic.
-    async fn deliver_line(&self, line: Bytes) -> Result<()> {
-        let topic = format!("{}{}", self.config.topic, self.sink.state().topic_suffix());
-        let fetcher_source = format!("container.{}", self.config.name);
-        self.sink
-            .deliver(&self.config.topic, &fetcher_source, &topic, line)
-            .await
+    /// Deliver one stdout line as a record on the extractor's topic. A send
+    /// still waiting when a reload renames the topic is made again to the new
+    /// one.
+    async fn deliver_line(&self, line: &Bytes) -> Result<()> {
+        let mut topics = self.topic.clone();
+        loop {
+            let source = topics.borrow_and_update().clone();
+            let topic = format!("{source}{}", self.sink.state().topic_suffix());
+            tokio::select! {
+                biased;
+                sent = self.sink.deliver(&source, &self.fetcher_source, &topic, line.clone()) => {
+                    return sent;
+                }
+                Ok(()) = topics.changed() => {}
+            }
+        }
     }
 
     /// Stdout is piped only when the extractor reads it: a pipe nobody drains
@@ -433,13 +447,18 @@ impl ContainerExtractor {
         }
     }
 
-    async fn run_scheduled(&self) -> Result<()> {
-        self.pull_image().await?;
-        let mut command = self.run_command().await?;
-
-        debug!(name = %self.config.name, "Running scheduled container extraction");
-
-        let mut child = command
+    /// Pull the image and run the container, or return `None` when told to stop
+    /// before it is run.
+    async fn launch(&self) -> Result<Option<Child>> {
+        let prepare = async {
+            self.pull_image().await?;
+            self.run_command().await
+        };
+        let Some(command) = self.cancel.run_until_cancelled(prepare).await else {
+            info!(name = %self.config.name, "Told to stop before the container ran");
+            return Ok(None);
+        };
+        let mut child = command?
             .stdout(self.stdout_pipe())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -449,8 +468,47 @@ impl ContainerExtractor {
                     self.config.name
                 ))
             })?;
-
         Self::spawn_stderr_logger(&mut child, self.config.name.clone());
+        Ok(Some(child))
+    }
+
+    /// The container's own exit, or `None` once told to stop or `deadline`
+    /// passes.
+    async fn exit(
+        &self,
+        child: &mut Child,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<std::io::Result<std::process::ExitStatus>> {
+        tokio::select! {
+            biased;
+            status = child.wait() => Some(status),
+            () = self.cancel.cancelled() => None,
+            () = until(deadline) => None,
+        }
+    }
+
+    /// The outcome of a run that ended with `status`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Source`] on a non-zero exit, the runtime's own included, unless
+    /// the extractor was told to stop.
+    fn exited(&self, status: std::io::Result<std::process::ExitStatus>) -> Result<()> {
+        let status = status.map_err(|e| Error::Source(format!("container wait failed: {e}")))?;
+        if status.success() || self.cancel.is_cancelled() {
+            return Ok(());
+        }
+        Err(Error::Source(format!(
+            "container '{}' exited with a failure: {status}",
+            self.config.name
+        )))
+    }
+
+    async fn run_scheduled(&self) -> Result<()> {
+        let Some(mut child) = self.launch().await? else {
+            return Ok(());
+        };
+        debug!(name = %self.config.name, "Running scheduled container extraction");
 
         // One deadline for the whole run, stdout included: a container that
         // keeps its stdout open is still killed on time.
@@ -461,9 +519,7 @@ impl ContainerExtractor {
             .map(|t| tokio::time::Instant::now() + Duration::from_secs(t));
 
         let mut timed_out = false;
-        if self.config.communication == Communication::Stdout
-            && let Some(stdout) = child.stdout.take()
-        {
+        if let Some(stdout) = child.stdout.take() {
             let pumped = self.pump_stdout(stdout, &mut child, deadline).await;
             timed_out = pumped.timed_out;
             if pumped.delivered > 0 {
@@ -472,33 +528,14 @@ impl ContainerExtractor {
         }
 
         if !timed_out {
-            let exited = tokio::select! {
-                biased;
-                () = self.shutdown.cancelled() => None,
-                exited = async {
-                    match deadline {
-                        Some(deadline) => tokio::time::timeout_at(deadline, child.wait()).await.ok(),
-                        None => Some(child.wait().await),
-                    }
-                } => Some(exited),
-            };
-            match exited {
-                None => {
-                    info!(name = %self.config.name, "Shutdown signal, stopping container");
-                    self.stop_container().await;
-                    let _ = child.wait().await;
-                    return Ok(());
-                }
-                Some(Some(exited)) => {
-                    let status =
-                        exited.map_err(|e| Error::Source(format!("container wait failed: {e}")))?;
-                    if !status.success() {
-                        warn!(name = %self.config.name, exit_code = status.code().unwrap_or(-1), "Container exited with non-zero status");
-                    }
-                    return Ok(());
-                }
-                Some(None) => self.kill_container(&mut child).await,
+            if let Some(status) = self.exit(&mut child, deadline).await {
+                return self.exited(status);
             }
+            if self.cancel.is_cancelled() {
+                self.stop_container(&mut child).await;
+                return Ok(());
+            }
+            self.kill_container(&mut child).await;
         }
 
         let _ = child.wait().await;
@@ -510,54 +547,33 @@ impl ContainerExtractor {
     }
 
     async fn run_continuous(&self) -> Result<()> {
-        self.pull_image().await?;
-        let mut command = self.run_command().await?;
+        let Some(mut child) = self.launch().await? else {
+            return Ok(());
+        };
+        info!(name = %self.config.name, "Started continuous container extractor");
 
-        info!(name = %self.config.name, "Starting continuous container extractor");
-
-        let mut child = command
-            .stdout(self.stdout_pipe())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                Error::Source(format!(
-                    "failed to spawn container '{}': {e}",
-                    self.config.name
-                ))
-            })?;
-
-        Self::spawn_stderr_logger(&mut child, self.config.name.clone());
-
-        if self.config.communication == Communication::Stdout {
-            if let Some(stdout) = child.stdout.take() {
-                self.pump_stdout(stdout, &mut child, None).await;
-            }
-        } else {
-            tokio::select! {
-                biased;
-                () = self.shutdown.cancelled() => {
-                    info!(name = %self.config.name, "Shutdown signal, stopping container");
-                }
-                status = child.wait() => {
-                    match status {
-                        Ok(s) if !s.success() => { warn!(name = %self.config.name, exit_code = s.code().unwrap_or(-1), "Container exited with error"); }
-                        Ok(_) => { info!(name = %self.config.name, "Container exited normally"); }
-                        Err(e) => { error!(name = %self.config.name, error = %e, "Failed to wait for container"); }
-                    }
-                }
-            }
+        let mut deadline = None;
+        if let Some(stdout) = child.stdout.take() {
+            self.pump_stdout(stdout, &mut child, None).await;
+            // A container that closed its stdout has nothing left to deliver.
+            deadline = Some(tokio::time::Instant::now() + STOP_GRACE);
         }
-
-        self.stop_container().await;
+        if let Some(status) = self.exit(&mut child, deadline).await {
+            return self.exited(status);
+        }
+        self.stop_container(&mut child).await;
         Ok(())
     }
 
     /// Run the extractor on the pipeline's intake tracker, so shutdown keeps
     /// the outputs open while it delivers what its container still writes.
-    pub fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let is_scheduled = self.config.mode == ContainerMode::Scheduled;
-        let interval_secs = self.config.interval_secs.unwrap_or(300);
-        let name = self.config.name.clone();
+    pub fn spawn(self: Arc<Self>) -> JoinHandle<()> {
+        self.spawn_after(None)
+    }
+
+    /// [`ContainerExtractor::spawn`] once `before`, the extractor this one
+    /// replaces, has ended: they share the container's name.
+    pub fn spawn_after(self: Arc<Self>, before: Option<JoinHandle<()>>) -> JoinHandle<()> {
         let intake = self.sink.state().intake().clone();
         // A pipe holds no acknowledgement. A container posting to the ingest
         // listener gets that intake's guarantee instead.
@@ -566,89 +582,101 @@ impl ContainerExtractor {
         }
 
         intake.spawn(async move {
-            if is_scheduled {
-                let mut interval =
-                    tokio::time::interval(std::time::Duration::from_secs(interval_secs));
-                interval.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = interval.tick() => {
-                            match self.run_scheduled().await {
-                                Ok(()) => self.metrics.inc_extractor_run_for(&name, "success"),
-                                Err(e) => {
-                                    self.metrics.inc_extractor_run_for(&name, "error");
-                                    error!(name = %name, error = %e, "Scheduled extraction failed");
-                                }
-                            }
-                        }
-                        _ = self.shutdown.cancelled() => {
-                            info!(name = %name, "Scheduled extractor shutting down");
-                            break;
-                        }
-                    }
-                }
-            } else {
-                let mut restarts = Restarts::new(
-                    self.config.max_restart_backoff_secs,
-                    self.config.stable_after_secs,
-                );
-                let mut attempt = 0u32;
-                loop {
-                    let start = std::time::Instant::now();
+            if let Some(before) = before
+                && let Err(e) = before.await
+            {
+                error!(name = %self.config.name, error = %e, "The replaced container extractor failed");
+            }
+            match self.config.mode {
+                ContainerMode::Scheduled => self.run_on_schedule().await,
+                ContainerMode::Continuous => self.keep_running().await,
+            }
+            info!(name = %self.config.name, "Container extractor ended");
+        })
+    }
 
-                    match self.run_continuous().await {
-                        Ok(()) => {
-                            self.metrics.inc_extractor_run_for(&name, "success");
-                            info!(name = %name, "Continuous extractor exited normally");
-                        }
-                        Err(e) => {
-                            self.metrics.inc_extractor_run_for(&name, "error");
-                            error!(name = %name, error = %e, attempt, "Continuous extractor failed");
-                        }
-                    }
-                    if self.shutdown.is_cancelled() {
-                        break;
-                    }
-
-                    let backoff;
-                    (attempt, backoff) = restarts.next(start.elapsed());
-
-                    // Check restart limit (0 = unlimited)
-                    if self.config.max_restart_attempts > 0
-                        && attempt > self.config.max_restart_attempts
-                    {
-                        error!(
-                            name = %name,
-                            attempts = attempt,
-                            "Restart attempts exhausted, stopping container extractor"
-                        );
-                        self.metrics.inc_extractor_restart_exhausted();
-                        break;
-                    }
-
-                    info!(
-                        name = %name,
-                        backoff_secs = backoff.as_secs(),
-                        attempt,
-                        "Restarting container after backoff"
-                    );
-
-                    tokio::select! {
-                        _ = tokio::time::sleep(backoff) => {}
-                        _ = self.shutdown.cancelled() => {
-                            info!(name = %name, "Shutdown during restart backoff");
-                            break;
-                        }
-                    }
+    /// Run the container once an interval until told to stop.
+    async fn run_on_schedule(&self) {
+        let name = &self.config.name;
+        let every = Duration::from_secs(self.config.interval_secs.unwrap_or(300));
+        let mut interval = tokio::time::interval(every);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return,
+                _ = interval.tick() => {}
+            }
+            match self.run_scheduled().await {
+                Ok(()) if self.cancel.is_cancelled() => return,
+                Ok(()) => self.metrics.inc_extractor_run_for(name, "success"),
+                Err(e) => {
+                    self.metrics.inc_extractor_run_for(name, "error");
+                    error!(name = %name, error = %e, "Scheduled extraction failed");
                 }
             }
-        })
+        }
+    }
+
+    /// Run the container again each time it ends, until told to stop or out of
+    /// restart attempts.
+    async fn keep_running(&self) {
+        let name = &self.config.name;
+        let mut restarts = Restarts::new(
+            self.config.max_restart_backoff_secs,
+            self.config.stable_after_secs,
+        );
+        let mut attempt = 0u32;
+        while !self.cancel.is_cancelled() {
+            let start = std::time::Instant::now();
+
+            match self.run_continuous().await {
+                Ok(()) => {
+                    self.metrics.inc_extractor_run_for(name, "success");
+                    info!(name = %name, "Continuous extractor exited normally");
+                }
+                Err(e) => {
+                    self.metrics.inc_extractor_run_for(name, "error");
+                    error!(name = %name, error = %e, attempt, "Continuous extractor failed");
+                }
+            }
+            if self.cancel.is_cancelled() {
+                return;
+            }
+
+            let backoff;
+            (attempt, backoff) = restarts.next(start.elapsed());
+
+            // Check restart limit (0 = unlimited)
+            if self.config.max_restart_attempts > 0 && attempt > self.config.max_restart_attempts {
+                error!(
+                    name = %name,
+                    attempts = attempt,
+                    "Restart attempts exhausted, stopping container extractor"
+                );
+                self.metrics.inc_extractor_restart_exhausted();
+                return;
+            }
+
+            info!(
+                name = %name,
+                backoff_secs = backoff.as_secs(),
+                attempt,
+                "Restarting container after backoff"
+            );
+
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return,
+                () = tokio::time::sleep(backoff) => {}
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
 
     use super::*;
 
@@ -725,7 +753,7 @@ mod tests {
         let config = ContainerExtractorConfig {
             name: "test".to_string(),
             image: "alpine:latest".to_string(),
-            env: HashMap::from([
+            env: BTreeMap::from([
                 ("API_TOKEN".to_string(), "literal-secret".to_string()),
                 (
                     "DB_PASSWORD".to_string(),
@@ -791,7 +819,7 @@ mod tests {
             runtime: Some(runtime),
             pull_policy: PullPolicy::Never,
             timeout_secs: Some(10),
-            env: HashMap::from([(
+            env: BTreeMap::from([(
                 "API_TOKEN".to_string(),
                 "env:DFE_FETCHER_TEST_CONTAINER_TOKEN".to_string(),
             )]),
@@ -845,7 +873,7 @@ mod tests {
             image: "unused".to_string(),
             runtime: Some(runtime),
             pull_policy: PullPolicy::Never,
-            env: HashMap::from([(
+            env: BTreeMap::from([(
                 "API_TOKEN".to_string(),
                 "env:DFE_FETCHER_TEST_CONTAINER_TOKEN_NEVER_SET".to_string(),
             )]),
@@ -860,65 +888,151 @@ mod tests {
         assert!(!started.exists(), "no container was started");
     }
 
-    /// Shutdown stops a scheduled HTTP-mode container that is still running,
-    /// rather than waiting out its run with the container left behind.
-    #[tokio::test]
-    async fn shutdown_stops_a_running_scheduled_container() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let pid = dir.path().join("pid");
-        let stopped = dir.path().join("stopped");
-        let runtime = crate::extractor::fake_runtime::write(
-            dir.path(),
-            &format!(
-                "case \"$1\" in\n  run) echo $$ > '{pid}'; exec sleep 3600 ;;\n  stop) touch '{stopped}'; kill \"$(cat '{pid}')\" ;;\nesac\n",
-                pid = pid.display(),
-                stopped = stopped.display()
-            ),
-        );
-        let shutdown = CancellationToken::new();
-        let (_, metrics) = extractor_over(None, CancellationToken::new());
+    /// An extractor of `config` over a pipeline whose only output is `output`
+    /// (or none), run under the script `runtime` in `dir`.
+    fn extractor_under(
+        dir: &std::path::Path,
+        runtime: &str,
+        output: Option<&Arc<scalo::transport::MemoryTransport>>,
+        cancel: CancellationToken,
+        config: ContainerExtractorConfig,
+    ) -> ContainerExtractor {
+        let metrics = Arc::new(Metrics::new());
         let state = Arc::new(PipelineState::for_tests(
             crate::config::SharedConfig::new(crate::config::Config::default()),
             Arc::clone(&metrics),
-            None,
+            output.map(|o| crate::output::OutputManager::memory(Arc::clone(o))),
         ));
         let config = ContainerExtractorConfig {
-            name: "long".to_string(),
+            name: "tool".to_string(),
             image: "unused".to_string(),
-            runtime: Some(runtime),
+            runtime: Some(crate::extractor::fake_runtime::write(
+                dir,
+                &format!("cd '{}'\n{runtime}", dir.display()),
+            )),
             pull_policy: PullPolicy::Never,
-            communication: Communication::Http,
-            ..default_container_config()
+            ..config
         };
-        let ext = Arc::new(ContainerExtractor::new(
-            config,
-            state,
-            metrics,
-            shutdown.clone(),
-        ));
-        let run = tokio::spawn({
-            let ext = Arc::clone(&ext);
-            async move { ext.run_scheduled().await }
-        });
+        ContainerExtractor::new(config, state, metrics, cancel)
+    }
 
+    /// Wait up to 10 s for `path` to exist.
+    async fn appears(path: &std::path::Path) {
         tokio::time::timeout(Duration::from_secs(10), async {
-            while !pid.exists() {
+            while !path.exists() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("the container starts");
-        shutdown.cancel();
-        let ended = tokio::time::timeout(Duration::from_secs(10), run)
-            .await
-            .expect("the run ends on shutdown, not after an hour")
-            .expect("joined");
+        .unwrap_or_else(|_| panic!("{} does not appear", path.display()));
+    }
 
-        assert!(ended.is_ok(), "{ended:?}");
-        assert!(
-            stopped.exists(),
-            "the runtime was told to stop the container"
-        );
+    /// A container told to stop is stopped until it has gone, though the first
+    /// stop finds nothing: the runtime had not created it yet.
+    #[tokio::test]
+    async fn a_container_is_stopped_again_until_it_has_gone() {
+        let runtime = r#"case "$1" in
+  run) echo $$ > pid; exec sleep 3600 ;;
+  stop) if [ -f missed ]; then kill "$(cat pid)"; else touch missed; fi ;;
+esac
+"#;
+        for (mode, communication) in [
+            (ContainerMode::Scheduled, Communication::Http),
+            (ContainerMode::Scheduled, Communication::Stdout),
+            (ContainerMode::Continuous, Communication::Http),
+            (ContainerMode::Continuous, Communication::Stdout),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cancel = CancellationToken::new();
+            let config = ContainerExtractorConfig {
+                mode,
+                communication,
+                ..default_container_config()
+            };
+            let ext = extractor_under(dir.path(), runtime, None, cancel.clone(), config);
+            let run = async {
+                match mode {
+                    ContainerMode::Scheduled => ext.run_scheduled().await,
+                    ContainerMode::Continuous => ext.run_continuous().await,
+                }
+            };
+            let stop = async {
+                appears(&dir.path().join("pid")).await;
+                cancel.cancel();
+            };
+
+            let both = Box::pin(async { tokio::join!(run, stop) });
+            let (ended, ()) = tokio::time::timeout(Duration::from_secs(20), both)
+                .await
+                .unwrap_or_else(|_| panic!("{mode:?} {communication:?}: the run never ends"));
+
+            ended.unwrap_or_else(|e| panic!("{mode:?} {communication:?}: {e}"));
+        }
+    }
+
+    /// A run counts as an error when the container, or the runtime itself on a
+    /// bad mount or a missing command, exits non-zero.
+    #[tokio::test]
+    async fn a_run_that_exits_non_zero_is_an_error() {
+        for (exit, failed) in [
+            ("0", false),
+            ("1", true),
+            ("125 # a bad mount", true),
+            ("127 # a missing command", true),
+        ] {
+            for communication in [Communication::Http, Communication::Stdout] {
+                let recorder = crate::metrics::recorded::Recorder::new();
+                let _recording = recorder.install();
+                let dir = tempfile::tempdir().expect("tempdir");
+                let config = ContainerExtractorConfig {
+                    mode: ContainerMode::Continuous,
+                    communication,
+                    max_restart_attempts: 1,
+                    max_restart_backoff_secs: 0,
+                    ..default_container_config()
+                };
+                let ext = extractor_under(
+                    dir.path(),
+                    &format!("[ \"$1\" != run ] || exit {exit}\n"),
+                    None,
+                    CancellationToken::new(),
+                    config,
+                );
+
+                assert_eq!(ext.run_scheduled().await.is_err(), failed, "exit {exit}");
+                ext.keep_running().await;
+
+                let status = if failed { "error" } else { "success" };
+                assert_eq!(
+                    recorder.counter("dfe_fetcher_extractor_runs_total", &[("status", status)]),
+                    Some(2),
+                    "exit {exit}: the run and its one restart"
+                );
+            }
+        }
+    }
+
+    /// A container left under the extractor's name is removed only when it has
+    /// the fetcher's label, and any other one fails the run and is left alone.
+    #[tokio::test]
+    async fn a_leftover_container_is_removed_only_with_our_label() {
+        for (label, ours) in [("dfe-fetcher", true), ("compose", false)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let leftover = dir.path().join("left.dfe-fetcher-tool");
+            std::fs::write(&leftover, format!("{label}\n")).expect("write the label");
+            let ext = extractor_under(
+                dir.path(),
+                "[ \"$1\" != run ] || touch ran\n",
+                None,
+                CancellationToken::new(),
+                default_container_config(),
+            );
+
+            assert_eq!(ext.run_scheduled().await.is_ok(), ours, "label {label}");
+
+            assert_eq!(leftover.exists(), !ours, "label {label}");
+            assert_eq!(dir.path().join("ran").exists(), ours, "label {label}");
+        }
     }
 
     /// A stdout line within the bound.
@@ -972,7 +1086,10 @@ mod tests {
             TransportSender::send(&*output, "filler", Bytes::from_static(b"{}")).await,
             scalo::transport::SendResult::Ok
         ));
-        let (ext, _metrics) = extractor_over(Some(&output), CancellationToken::new());
+        // Told to stop, as a reload that replaces the extractor does.
+        let replaced = CancellationToken::new();
+        replaced.cancel();
+        let (ext, _metrics) = extractor_over(Some(&output), replaced.clone());
         let ext = Arc::new(ext);
         let held = tokio::spawn({
             let ext = Arc::clone(&ext);
@@ -998,9 +1115,27 @@ mod tests {
         let row: serde_json::Value =
             serde_json::from_slice(&batch.records[0].payload).expect("json");
         assert_eq!(row["n"], 1);
+
+        // A send that fails outright is held too, until the process shuts down.
+        scalo::transport::TransportBase::close(&*output)
+            .await
+            .expect("close");
+        let failing = tokio::spawn({
+            let ext = Arc::clone(&ext);
+            async move { ext.deliver_counted(&whole(r#"{"n":2}"#)).await }
+        });
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        assert!(!failing.is_finished(), "held while the process lives");
         assert_eq!(
             recorder.counter("dfe_fetcher_extractor_records_failed_total", &[]),
             None
+        );
+        ext.sink.state().shutdown().cancel();
+        assert!(!failing.await.expect("joined"));
+        assert_eq!(
+            recorder.counter("dfe_fetcher_extractor_records_failed_total", &[]),
+            Some(1),
+            "dropped at shutdown, and counted"
         );
     }
 
@@ -1169,63 +1304,61 @@ mod tests {
             .expect("the run exits before its timeout");
     }
 
-    /// A container runtime stand-in: `run` writes one line and keeps stdout
-    /// open, `kill` records the container it was asked to kill in `killed`.
-    fn fake_runtime(dir: &std::path::Path, killed: &std::path::Path) -> String {
-        crate::extractor::fake_runtime::write(
-            dir,
-            &format!(
-                "case \"$1\" in\n  run) echo '{{\"n\":1}}'; exec sleep 30 ;;\n  kill) echo \"$2\" >> '{}' ;;\nesac\n",
-                killed.display()
-            ),
-        )
-    }
-
-    /// A scheduled container that keeps stdout open is still stopped at its
-    /// timeout: the container is killed, the run fails as timed out, and the
-    /// line it wrote first is delivered.
+    /// A scheduled container that keeps stdout open is killed at its timeout,
+    /// even while an output outage holds the line it wrote. The run fails as
+    /// timed out, and the line is delivered once the output takes it.
     #[tokio::test]
     async fn a_scheduled_container_holding_stdout_open_is_killed_at_its_timeout() {
-        let output = Arc::new(
-            scalo::transport::MemoryTransport::new(&scalo::transport::MemoryConfig::default())
+        use scalo::transport::{MemoryConfig, MemoryTransport, TransportReceiver, TransportSender};
+
+        for stalled in [false, true] {
+            let output = Arc::new(
+                MemoryTransport::new(&MemoryConfig {
+                    buffer_size: 1,
+                    ..MemoryConfig::default()
+                })
                 .expect("memory transport"),
-        );
-        let (_, metrics) = extractor_over(None, CancellationToken::new());
-        let state = Arc::new(PipelineState::for_tests(
-            crate::config::SharedConfig::new(crate::config::Config::default()),
-            Arc::clone(&metrics),
-            Some(crate::output::OutputManager::memory(Arc::clone(&output))),
-        ));
-        let dir = tempfile::tempdir().expect("tempdir");
-        let killed = dir.path().join("killed");
-        let config = ContainerExtractorConfig {
-            name: "stuck".to_string(),
-            image: "unused".to_string(),
-            runtime: Some(fake_runtime(dir.path(), &killed)),
-            pull_policy: PullPolicy::Never,
-            timeout_secs: Some(1),
-            ..default_container_config()
-        };
-        let ext = ContainerExtractor::new(config, state, metrics, CancellationToken::new());
+            );
+            if stalled {
+                TransportSender::send(&*output, "filler", Bytes::from_static(b"{}")).await;
+            }
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = ContainerExtractorConfig {
+                timeout_secs: Some(1),
+                ..default_container_config()
+            };
+            let ext = extractor_under(
+                dir.path(),
+                "case \"$1\" in\n  run) echo '{\"n\":1}'; exec sleep 30 ;;\n  kill) echo \"$2\" > killed ;;\nesac\n",
+                Some(&output),
+                CancellationToken::new(),
+                config,
+            );
+            let started = std::time::Instant::now();
+            let recover = async {
+                appears(&dir.path().join("killed")).await;
+                if stalled {
+                    output.recv(1).await.expect("recv");
+                }
+            };
 
-        let started = std::time::Instant::now();
-        let err = tokio::time::timeout(Duration::from_secs(15), ext.run_scheduled())
-            .await
-            .expect("the run ends at its timeout, not when stdout closes")
-            .expect_err("a timed-out run fails");
+            let both = async { tokio::join!(ext.run_scheduled(), recover) };
+            let (run, ()) = tokio::time::timeout(Duration::from_secs(15), both)
+                .await
+                .expect("the run ends at its timeout, not when stdout closes");
 
-        assert!(err.to_string().contains("timed out"), "{err}");
-        assert!(started.elapsed() >= Duration::from_secs(1));
-        assert_eq!(
-            std::fs::read_to_string(&killed)
-                .expect("the container was killed")
-                .trim(),
-            "dfe-fetcher-stuck"
-        );
-        let batch = scalo::transport::TransportReceiver::recv(&*output, 10)
-            .await
-            .expect("recv");
-        assert_eq!(batch.records.len(), 1, "the line written before the kill");
+            let err = run.expect_err("a timed-out run fails");
+            assert!(err.to_string().contains("timed out"), "{err}");
+            assert!(started.elapsed() >= Duration::from_secs(1));
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("killed"))
+                    .expect("the container was killed")
+                    .trim(),
+                "dfe-fetcher-tool"
+            );
+            let batch = output.recv(10).await.expect("recv");
+            assert_eq!(batch.records.len(), 1, "the line written before the kill");
+        }
     }
 
     fn default_container_config() -> ContainerExtractorConfig {
@@ -1237,7 +1370,7 @@ mod tests {
             communication: Communication::Stdout,
             topic: "test".to_string(),
             interval_secs: None,
-            env: HashMap::new(),
+            env: BTreeMap::new(),
             volumes: vec![],
             network: None,
             memory_limit: None,

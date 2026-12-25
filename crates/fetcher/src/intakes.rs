@@ -9,11 +9,12 @@
 //! The ingest listener, the container extractors and the Vector extractor,
 //! each started, stopped or rebuilt when a reload changes its section.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use scalo::governor::UnifiedPressure;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -41,6 +42,19 @@ struct Running<T> {
 
 type IngestServer = JoinHandle<anyhow::Result<()>>;
 
+/// The extractors of one container name: the running one, and behind it any it
+/// replaced that still holds a line.
+struct ContainerSlot {
+    /// `None` once the config no longer names it.
+    fingerprint: Option<u64>,
+    cancel: CancellationToken,
+    /// Where all of them deliver, so a line held for a topic a reload corrects
+    /// goes to the corrected one.
+    topic: watch::Sender<String>,
+    /// Ends once every one of them has.
+    task: JoinHandle<()>,
+}
+
 /// The listeners and extractors running now.
 pub struct Intakes {
     pipeline: Arc<PipelineState>,
@@ -49,7 +63,7 @@ pub struct Intakes {
     shutdown: CancellationToken,
     /// `None` in `task` while the listener is disabled.
     ingest: Option<Running<Option<IngestServer>>>,
-    containers: BTreeMap<String, Running<JoinHandle<()>>>,
+    containers: BTreeMap<String, ContainerSlot>,
     vector: Option<Running<VectorManager>>,
 }
 
@@ -82,7 +96,7 @@ impl Intakes {
     /// cannot start, which leaves an intake dead.
     pub async fn apply(&mut self, config: &Config) -> anyhow::Result<()> {
         self.apply_ingest(config).await?;
-        self.apply_containers(&config.extractors.containers).await?;
+        self.apply_containers(&config.extractors.containers)?;
         self.apply_vector(config).await
     }
 
@@ -112,63 +126,63 @@ impl Intakes {
         Ok(())
     }
 
-    async fn apply_containers(
-        &mut self,
-        configs: &[ContainerExtractorConfig],
-    ) -> anyhow::Result<()> {
-        let mut desired = Vec::with_capacity(configs.len());
-        for config in configs {
-            desired.push((config, fingerprint(config)?));
-        }
-        let kept: BTreeSet<&str> = desired
-            .iter()
-            .filter(|(config, digest)| {
-                self.containers
-                    .get(&config.name)
-                    .is_some_and(|r| r.fingerprint == *digest)
-            })
-            .map(|(config, _)| config.name.as_str())
-            .collect();
-        let stale: Vec<String> = self
-            .containers
-            .keys()
-            .filter(|name| !kept.contains(name.as_str()))
-            .cloned()
-            .collect();
-        // Every old one is gone before a new one starts: they share the
-        // container name.
-        for name in stale {
-            if let Some(running) = self.containers.remove(&name) {
+    /// Stop, start or replace each container extractor the config changed.
+    ///
+    /// Nothing is waited for: a replaced extractor can hold a line for as long
+    /// as its output refuses it, and only its own replacement waits on that.
+    fn apply_containers(&mut self, configs: &[ContainerExtractorConfig]) -> anyhow::Result<()> {
+        for (name, slot) in &mut self.containers {
+            if slot.fingerprint.is_some() && !configs.iter().any(|c| c.name == *name) {
                 info!(name = %name, "Stopping container extractor");
-                running.cancel.cancel();
-                running.task.await?;
+                slot.fingerprint = None;
+                slot.cancel.cancel();
             }
         }
-        for (config, digest) in desired {
-            if self.containers.contains_key(&config.name) {
-                continue;
-            }
+        self.containers
+            .retain(|_, slot| slot.fingerprint.is_some() || !slot.task.is_finished());
+
+        for config in configs {
+            let digest = Some(fingerprint(config)?);
+            let old = self.containers.remove(&config.name);
+            let (topic, before) = match old {
+                Some(slot) if slot.fingerprint == digest => {
+                    self.containers.insert(config.name.clone(), slot);
+                    continue;
+                }
+                Some(slot) => {
+                    slot.cancel.cancel();
+                    slot.topic.send_if_modified(|topic| {
+                        let renamed = *topic != config.topic;
+                        topic.clone_from(&config.topic);
+                        renamed
+                    });
+                    (slot.topic, Some(slot.task))
+                }
+                None => (watch::Sender::new(config.topic.clone()), None),
+            };
             info!(
                 name = %config.name,
                 image = %config.image,
                 mode = ?config.mode,
                 communication = ?config.communication,
+                replaces = before.is_some(),
                 "Starting container extractor"
             );
             let cancel = self.shutdown.child_token();
-            let task = Arc::new(ContainerExtractor::new(
+            let extractor = ContainerExtractor::new(
                 config.clone(),
                 Arc::clone(&self.pipeline),
                 Arc::clone(&self.metrics),
                 cancel.clone(),
-            ))
-            .spawn();
+            )
+            .with_topic(topic.subscribe());
             self.containers.insert(
                 config.name.clone(),
-                Running {
+                ContainerSlot {
                     fingerprint: digest,
                     cancel,
-                    task,
+                    topic,
+                    task: Arc::new(extractor).spawn_after(before),
                 },
             );
         }
@@ -227,7 +241,7 @@ impl Intakes {
             running.cancel.cancel();
             running.task.stop().await?;
             // Its listeners and containers are gone before a rebuild binds the
-            // same ports and names.
+            // same ports and names. What the listeners queued is still delivered.
             running.task.join().await;
         }
         Ok(())
@@ -240,9 +254,11 @@ impl Intakes {
     /// Returns the ingest server's own failure.
     pub async fn close(mut self) -> anyhow::Result<()> {
         let vector = self.retire_vector().await;
-        for (_, running) in std::mem::take(&mut self.containers) {
-            running.cancel.cancel();
-            running.task.await?;
+        for slot in self.containers.values() {
+            slot.cancel.cancel();
+        }
+        for (_, slot) in std::mem::take(&mut self.containers) {
+            slot.task.await?;
         }
         self.retire_ingest().await?;
         vector
@@ -323,19 +339,31 @@ mod tests {
     use std::path::Path;
 
     use scalo::config::sensitive::SensitiveString;
+    use scalo::transport::{
+        MemoryConfig, MemoryTransport, SendResult, TransportReceiver, TransportSender,
+        VectorCompatClient,
+    };
 
     use super::*;
     use crate::extractor::fake_runtime;
+    use crate::output::OutputManager;
 
-    /// `run` records the image and holds stdout until `stop` kills it. A
-    /// second stop of the same container records nothing.
+    /// `run` records the image and holds stdout until `stop` kills it, after
+    /// writing a line when the image is `line`. A second stop of the same
+    /// container records nothing, and pulling the image `slow` takes a minute.
     fn runtime(dir: &Path) -> String {
         fake_runtime::write(
             dir,
             &format!(
                 r#"cd '{dir}'
 case "$1" in
-  run) for image; do :; done; echo $$ > "pid.$4"; echo "run $4 $image" >> log; exec sleep 60 ;;
+  pull) echo "pull $2" >> log; [ "$2" != slow ] || exec sleep 60 ;;
+  run)
+    for image; do :; done
+    echo $$ > "pid.$4"
+    echo "run $4 $image" >> log
+    [ "$image" != line ] || echo '{{"n":1}}'
+    exec sleep 60 ;;
   stop) if [ -f "pid.$4" ]; then echo "stop $4" >> log; kill "$(cat "pid.$4")"; rm "pid.$4"; fi ;;
 esac
 exit 0
@@ -353,6 +381,7 @@ exit 0
             "mode": "continuous",
             "pull_policy": "never",
             "runtime": runtime,
+            "env": {"A": "1", "B": "2", "C": "3", "D": "4", "E": "5"},
         }))
         .expect("a container extractor")
     }
@@ -373,17 +402,57 @@ exit 0
     }
 
     fn intakes(config: &Config) -> (Intakes, CancellationToken) {
+        intakes_over(config, None)
+    }
+
+    fn intakes_over(
+        config: &Config,
+        output: Option<&Arc<MemoryTransport>>,
+    ) -> (Intakes, CancellationToken) {
         let metrics = Arc::new(Metrics::new());
         let pipeline = Arc::new(PipelineState::for_tests(
             SharedConfig::new(config.clone()),
             Arc::clone(&metrics),
-            None,
+            output.map(|o| OutputManager::memory(Arc::clone(o))),
         ));
         let shutdown = CancellationToken::new();
         (
             Intakes::new(pipeline, metrics, None, shutdown.clone()),
             shutdown,
         )
+    }
+
+    /// An output that refuses every record until its one slot is read.
+    async fn stalled_output() -> Arc<MemoryTransport> {
+        let output = MemoryTransport::new(&MemoryConfig {
+            buffer_size: 1,
+            ..MemoryConfig::default()
+        })
+        .expect("memory transport");
+        let filled = output
+            .send("filler", bytes::Bytes::from_static(b"{}"))
+            .await;
+        assert!(matches!(filled, SendResult::Ok));
+        Arc::new(output)
+    }
+
+    /// The topic of each of the next `count` records `output` takes.
+    async fn topics(output: &MemoryTransport, count: usize) -> Vec<String> {
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while seen.len() < count {
+                let batch = output.recv(10).await.expect("recv");
+                seen.extend(
+                    batch
+                        .records
+                        .iter()
+                        .map(|r| r.key.as_deref().unwrap_or_default().to_owned()),
+                );
+            }
+        })
+        .await
+        .expect("the output did not take enough records");
+        seen
     }
 
     fn free_address() -> String {
@@ -406,6 +475,8 @@ exit 0
         intakes.apply(&config).await.unwrap();
         assert_eq!(log(dir.path(), 1).await, ["run dfe-fetcher-a img:1"]);
 
+        // A reload reads the file again, so an unchanged extractor is a new value.
+        config.extractors.containers = vec![container("a", "img:1", &runtime)];
         intakes.apply(&config).await.unwrap();
 
         config.extractors.containers = vec![
@@ -414,10 +485,21 @@ exit 0
         ];
         intakes.apply(&config).await.unwrap();
         let mut seen = log(dir.path(), 4).await;
-        assert_eq!(seen[1], "stop dfe-fetcher-a", "the old one goes first");
-        seen.drain(..2);
+        let at = |line| seen.iter().position(|l| l == line);
+        assert!(
+            at("stop dfe-fetcher-a") < at("run dfe-fetcher-a img:2"),
+            "the old one goes first: {seen:?}"
+        );
         seen.sort();
-        assert_eq!(seen, ["run dfe-fetcher-a img:2", "run dfe-fetcher-b img:1"]);
+        assert_eq!(
+            seen,
+            [
+                "run dfe-fetcher-a img:1",
+                "run dfe-fetcher-a img:2",
+                "run dfe-fetcher-b img:1",
+                "stop dfe-fetcher-a"
+            ]
+        );
 
         config.extractors.containers = vec![container("b", "img:1", &runtime)];
         intakes.apply(&config).await.unwrap();
@@ -426,6 +508,109 @@ exit 0
         shutdown.cancel();
         intakes.close().await.unwrap();
         assert_eq!(log(dir.path(), 6).await[5], "stop dfe-fetcher-b");
+    }
+
+    /// A reload during a pull is applied without waiting the pull out, and the
+    /// container it pulled for never runs.
+    #[tokio::test]
+    async fn a_reload_during_a_pull_replaces_the_extractor_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime(dir.path());
+        let pulled = |image: &str| {
+            let mut pulled = container("a", image, &runtime);
+            pulled.pull_policy = crate::config::PullPolicy::Always;
+            vec![pulled]
+        };
+        let mut config = Config::default();
+        config.extractors.containers = pulled("slow");
+        let (mut intakes, shutdown) = intakes(&config);
+        intakes.apply(&config).await.unwrap();
+        log(dir.path(), 1).await;
+
+        config.extractors.containers = pulled("img:2");
+        intakes.apply(&config).await.unwrap();
+        assert_eq!(
+            log(dir.path(), 3).await,
+            ["pull slow", "pull img:2", "run dfe-fetcher-a img:2"]
+        );
+
+        shutdown.cancel();
+        intakes.close().await.unwrap();
+    }
+
+    /// A line held when a reload corrects its topic goes to the corrected topic,
+    /// and nothing but its own replacement waits for it.
+    #[tokio::test]
+    async fn a_held_line_survives_the_reload_that_corrects_its_topic() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime(dir.path());
+        let output = stalled_output().await;
+        let mut config = Config::default();
+        config.extractors.containers = vec![container("a", "line", &runtime)];
+        let (mut intakes, shutdown) = intakes_over(&config, Some(&output));
+        intakes.apply(&config).await.unwrap();
+        log(dir.path(), 1).await;
+
+        let mut corrected = container("a", "img:2", &runtime);
+        corrected.topic = "corrected".to_owned();
+        config.extractors.containers = vec![corrected, container("b", "img:1", &runtime)];
+        intakes.apply(&config).await.unwrap();
+        let mut seen = log(dir.path(), 3).await;
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                "run dfe-fetcher-a line",
+                "run dfe-fetcher-b img:1",
+                "stop dfe-fetcher-a"
+            ],
+            "the other extractor starts and the old container stops while the line is held"
+        );
+
+        assert_eq!(topics(&output, 2).await, ["filler", "corrected_land"]);
+        assert_eq!(log(dir.path(), 4).await[3], "run dfe-fetcher-a img:2");
+
+        shutdown.cancel();
+        intakes.close().await.unwrap();
+    }
+
+    /// Vector is rebuilt on its own port while an output refuses what the old
+    /// listener took, and that record is still delivered.
+    #[tokio::test]
+    async fn a_vector_rebuild_during_an_output_outage_keeps_its_port_and_records() {
+        let address = free_address();
+        let output = stalled_output().await;
+        let mut config = Config::default();
+        config.extractors.vector.enabled = true;
+        config.extractors.vector.grpc_bind_address = address.clone();
+        // Answered at enqueue, so no hold budget ends the held delivery.
+        config.extractors.vector.acknowledgements =
+            scalo::transport::AcknowledgementsConfig::new(false);
+        let (mut intakes, shutdown) = intakes_over(&config, Some(&output));
+        intakes.apply(&config).await.unwrap();
+        let push = async || {
+            VectorCompatClient::connect_lazy(&format!("http://{address}"))
+                .expect("client")
+                .send_events(&[serde_json::json!({"n": 1})])
+                .await
+                .expect("answered at enqueue");
+        };
+        push().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        config.extractors.vector.image = Some("changed".to_owned());
+        tokio::time::timeout(Duration::from_secs(10), intakes.apply(&config))
+            .await
+            .expect("the rebuild does not wait for the output")
+            .expect("the port is free");
+        push().await;
+
+        assert_eq!(
+            topics(&output, 3).await,
+            ["filler", "vector_land", "vector_land"]
+        );
+        shutdown.cancel();
+        intakes.close().await.unwrap();
     }
 
     #[tokio::test]

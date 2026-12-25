@@ -703,9 +703,24 @@ impl Config {
                 if instance.mode == VectorMode::Container {
                     self.extractors.vector.image_for(instance)?;
                 }
+            let mut seen = std::collections::HashSet::new();
             }
+                if !seen.insert(&instance.name) {
+                    return Err(Error::Config(format!(
+                        "duplicate Vector instance name: '{}'",
+                        instance.name
+                    )));
+                }
             for listener in self.extractors.vector.listeners()? {
                 if listener
+                    let clash = format!("vector-{}", instance.name);
+                    if self.extractors.containers.iter().any(|c| c.name == clash) {
+                        return Err(Error::Config(format!(
+                            "container extractor '{clash}' and Vector instance '{}' would run \
+                             containers of the same name, so rename one",
+                            instance.name
+                        )));
+                    }
                     .bind_address
                     .parse::<std::net::SocketAddr>()
                     .is_err()
@@ -4551,7 +4566,8 @@ pub struct ContainerExtractorConfig {
     /// `env:`, `vault:` or `file:` spec, resolved at each launch; values reach
     /// the runtime through its environment, never its argument list.
     #[serde(default)]
-    pub env: HashMap<String, String>,
+    // Ordered, so an unchanged extractor compares equal across reloads.
+    pub env: BTreeMap<String, String>,
 
     /// Volume mounts (host:container format).
     #[serde(default)]
@@ -6139,7 +6155,7 @@ mod tests {
             communication: Communication::Stdout,
             topic: "topic-a".to_string(),
             interval_secs: None,
-            env: HashMap::new(),
+            env: BTreeMap::new(),
             volumes: vec![],
             network: None,
             memory_limit: None,
@@ -6173,7 +6189,7 @@ mod tests {
             communication: Communication::Stdout,
             topic: "t".to_string(),
             interval_secs: None,
-            env: HashMap::from([("AWS_SECRET_ACCESS_KEY".to_string(), value.to_string())]),
+            env: BTreeMap::from([("AWS_SECRET_ACCESS_KEY".to_string(), value.to_string())]),
             volumes: vec![],
             network: None,
             memory_limit: None,
@@ -6230,7 +6246,7 @@ mod tests {
             communication: Communication::Stdout,
             topic: "t".to_string(),
             interval_secs: None,
-            env: HashMap::from([(key.to_string(), "value".to_string())]),
+            env: BTreeMap::from([(key.to_string(), "value".to_string())]),
             volumes: vec![],
             network: None,
             memory_limit: None,
@@ -6279,7 +6295,7 @@ mod tests {
             communication: Communication::Stdout,
             topic: String::new(), // empty
             interval_secs: None,
-            env: HashMap::new(),
+            env: BTreeMap::new(),
             volumes: vec![],
             network: None,
             memory_limit: None,
@@ -6609,6 +6625,14 @@ kafka:
     /// `report_unknown_keys`, with or without an env override, which round-trips
     /// the config through serde and drops every `#[serde(skip)]` field.
     #[test]
+        cfg.extractors.vector.instances[1] = vector_instance("syslog", Some("127.0.0.1:6001"));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate Vector instance name: 'syslog'"),
+            "{err}"
+        );
+        cfg.extractors.vector.instances[1] = vector_instance("firewall", None);
+
     fn the_loader_keeps_a_misspelt_section_through_the_env_merge() {
         let cases: &[(&str, &[(&str, &str)])] = &[
             ("no env", &[]),
@@ -6676,6 +6700,20 @@ kafka:
                     let message = e.to_string();
                     assert!(message.contains(text), "{block}: {message}");
                     assert!(
+
+        cfg.extractors.containers = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "vector-syslog",
+                "image": "img:1",
+                "topic": "t",
+            }))
+            .unwrap(),
+        ];
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("'vector-syslog' and Vector instance 'syslog'"),
+            "{err}"
+        );
                         message.contains("`autowash`") && message.contains("AUTOPARSE"),
                         "{block}: {message}"
                     );

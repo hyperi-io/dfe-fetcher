@@ -19,6 +19,10 @@ use tracing::warn;
 use super::lines::{BoundedLines, Line};
 use crate::error::{Error, Result};
 
+/// Pause before a container that is still up is asked to stop again: the
+/// runtime finds nothing to stop until it has created the container.
+const STOP_AGAIN: Duration = Duration::from_secs(1);
+
 /// Longest stderr line passed on, and a longer one is discarded to its newline.
 const STDERR_LINE_MAX: usize = 16 * 1024;
 
@@ -87,6 +91,7 @@ pub(super) async fn remove_leftover(runtime: &str, container: &str) -> Result<()
         Command::new(runtime)
             .args(args)
             .arg(container)
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| {
@@ -118,17 +123,21 @@ pub(super) async fn remove_leftover(runtime: &str, container: &str) -> Result<()
     Ok(())
 }
 
-/// Stop `container`, giving it 10 s to exit.
-///
-/// # Errors
-///
-/// The runtime could not be run.
-pub(super) async fn stop(runtime: &str, container: &str) -> std::io::Result<()> {
-    Command::new(runtime)
-        .args(["stop", "--time", "10", container])
-        .output()
-        .await
-        .map(drop)
+/// Stop `container`, giving it 10 s to exit, again and again until the caller
+/// sees its client exit and drops this.
+pub(super) async fn keep_stopping(runtime: &str, container: &str) -> ! {
+    loop {
+        // Killed with this future, so no late stop finds a replacement under the name.
+        let stopped = Command::new(runtime)
+            .args(["stop", "--time", "10", container])
+            .kill_on_drop(true)
+            .output()
+            .await;
+        if let Err(e) = stopped {
+            warn!(container = %container, error = %e, "Could not run the container runtime to stop the container");
+        }
+        tokio::time::sleep(STOP_AGAIN).await;
+    }
 }
 
 /// Give `each` every non-blank line of a runtime client's stderr until it
