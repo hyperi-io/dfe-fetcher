@@ -37,8 +37,8 @@ The source is the shipped `datadog` profile
 `sources.rest`. There is no typed `sources.datadog` block.
 
 A 408, 429 or 5xx is retried with backoff, honouring `Retry-After`. A 401 or
-403 ends the tick and is never retried, because a refusal will not resolve
-itself. A tick that fails does not advance the fetch window, so the next tick
+403 fails that unit and is never retried, because a refusal will not resolve
+itself. The other unit is still read. A tick that fails does not advance the fetch window, so the next tick
 re-fetches. Datadog returns its reason as `{"errors": ["..."]}` and the fetcher
 reports that as the tick's failure. The site's rate-limit headers
 `x-ratelimit-limit` and `x-ratelimit-remaining` surface as the
@@ -246,7 +246,7 @@ config as a literal.
      was refused. The body does not say which half. Check that the two keys
      belong to the same organisation and that `vars.api_url` is that
      organisation's site, then check the application key owner's roles.
-   - Either ends the tick, neither is retried, and the fetch window does not
+   - Either fails the tick, neither is retried, and the fetch window does not
      advance.
    - `429`: the site's rate limit. Retried with backoff. Lengthen
      `interval_secs` if it recurs.

@@ -43,11 +43,11 @@ scheduler:
 # Decision: use native source when a good Rust crate exists.
 # Otherwise, use a container extractor.
 
-# Sources -- filter is HOT-RELOADED (re-evaluated per record).
-# enabled, credentials, services, topic REQUIRE RESTART.
+# Sources -- HOT-RELOADED. A source added, removed or changed is started,
+# stopped or rebuilt, and a filter is re-read on each tick.
 sources:
   aws:
-    enabled: false              # REQUIRES RESTART
+    enabled: false
     # region may be a literal value, env:VAR_NAME, or vault:<mount>/data/<path>:<key>.
     # A vault: spec names the KV v2 mount followed by a literal `data` segment;
     # without `data` the whole path is read under the default `secret` mount.
@@ -487,7 +487,7 @@ sources:
     # filter: 'severity != "INFO"'  # hot-reloaded
 
   # ---------------------------------------------------------------------------
-  # Declarative REST sources (the source framework) -- REQUIRE RESTART
+  # Declarative REST sources (the source framework)
   # ---------------------------------------------------------------------------
   # An instance binds a PROFILE (the shape of an API: base URL template,
   # accepted auth modes, endpoints with their decoder and pager) to this
@@ -686,14 +686,14 @@ oversize:
 
 # The memory-pressure brake: when the memory guard crosses `pause_above` a
 # framework source stops polling its provider and flushes what it holds, and
-# resumes below `resume_below`.
+# resumes below `resume_below` or after `max_hold_secs`.
 self_regulation:
   enabled: true
   pause_above: 0.80
   resume_below: 0.65
 
 # =============================================================================
-# External Extractors -- ALL REQUIRE RESTART
+# External Extractors -- HOT-RELOADED: a changed one is stopped and replaced
 # =============================================================================
 # For tools that don't have good Rust crates -- wrap in containers.
 # One container per source + config. Can run N instances with different configs.
@@ -748,8 +748,8 @@ extractors:
 
     # Example: Syslog collection via Filebeat
     # - name: filebeat-syslog
-    #   image: docker.elastic.co/beats/filebeat:8.17.0    # REQUIRES RESTART
-    #   mode: continuous                                    # REQUIRES RESTART
+    #   image: docker.elastic.co/beats/filebeat:8.17.0
+    #   mode: continuous
     #   communication: http                                 # Posts to /ingest/syslog
     #   topic: syslog
     #   env:
@@ -824,9 +824,9 @@ extractors:
     #   topic: firewall
 
 # =============================================================================
-# Ingest server -- REQUIRES RESTART
+# Ingest server -- HOT-RELOADED: a change closes the listener and starts it again
 # =============================================================================
-# HTTP server binds at startup; auth token resolved once.
+# A listener that can't bind stops the process, on a reload as at startup.
 # Off by default for two reasons. The listener counts as work, so turning it on
 # holds this fetcher out of idle whether or not anything ever posts to it. And
 # `/ingest/{source}/{topic}` takes its destination from the URL, so an enabled
@@ -889,12 +889,12 @@ ingest:
 #       match_value: "refund"
 #       destination: ["orders", "orders_archive"]    # keeps the fetching _source
 
-# Kafka -- REQUIRES RESTART, topic_suffix included.
+# Kafka -- REQUIRES RESTART, all but topic_suffix.
 kafka:
   brokers:                        # REQUIRES RESTART
     - "localhost:9092"
   client_id: "dfe-fetcher"       # REQUIRES RESTART
-  topic_suffix: "_land"          # REQUIRES RESTART: the Vector extractor builds its topics once at start
+  topic_suffix: "_land"          # HOT-RELOADED
   sasl:
     enabled: false
     mechanism: "SCRAM-SHA-512"
@@ -922,7 +922,7 @@ kafka:
   #   message.max.bytes: "8388608"
 
 # =============================================================================
-# Buffer / Memory -- REQUIRES RESTART
+# Memory -- REQUIRES RESTART
 # =============================================================================
 # The memory guard, sized by the runtime. Env:
 # DFE_FETCHER_MEMORY_LIMIT_BYTES and DFE_FETCHER_MEMORY_PRESSURE_THRESHOLD.

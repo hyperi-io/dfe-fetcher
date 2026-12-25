@@ -38,12 +38,16 @@ Services (each emits source tag `salesforce.<service>`):
   then each row's `LogFile` body is downloaded and parsed from CSV to one
   record per line, with `_dfe_fetcher_event_type` / `_dfe_fetcher_log_date`
   provenance fields added. Files are listed by `CreatedDate`, 200 a tick, and
-  the next tick resumes after the last one read. A daily file that Salesforce
+  the next tick resumes after the last one read. A tick that leaves files
+  waiting logs a warning, counts one in `dfe_fetcher_pages_truncated_total`
+  and doesn't advance the fetch window, so losing the unit's checkpoint file
+  meanwhile gives duplicates and skips no file. A daily file that Salesforce
   delivers again covers the whole day with a new `CreatedDate`, so its records
   arrive twice. Every unit reads up to five minutes behind now, so a row or
-  file that becomes visible late is not passed over.
+  file visible within five minutes of its timestamp is read. One that becomes
+  visible later can be missed.
 
-The source is the shipped `salesforce` profile (`crates/fetcher/profiles/salesforce.yaml`), and the `sources.salesforce` block below maps onto an instance of it at load. The SOQL units follow `nextRecordsUrl` until the API says `done`. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a refused exchange or a 401 or 403 ends the tick, a log file that keeps failing fails the unit's tick, and a tick that fails does not advance the fetch window. An unknown service name or a missing credential is refused at load, naming `sources.salesforce`.
+The source is the shipped `salesforce` profile (`crates/fetcher/profiles/salesforce.yaml`), and the `sources.salesforce` block below maps onto an instance of it at load. The SOQL units follow `nextRecordsUrl` until the API says `done`. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a refused exchange or a 401 or 403 fails that service's part of the tick while the others are still read, a log file that keeps failing fails the unit's tick, and a tick that fails does not advance the fetch window. An unknown service name or a missing credential is refused at load, naming `sources.salesforce`.
 
 ## Prerequisites
 

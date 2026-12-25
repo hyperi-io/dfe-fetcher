@@ -28,7 +28,7 @@ units that need it:
 - `https://graph.microsoft.com/.default` - the Entra ID audit feeds.
 - `https://api.loganalytics.io/.default` - Log Analytics queries.
 
-The source is the shipped `azure` profile (`crates/fetcher/profiles/azure.yaml`), and the `sources.azure` block below maps onto an instance of it at load. The Resource Manager units page on `nextLink`, the Graph units on `@odata.nextLink`, each as the API documents. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 ends the tick with the API's `error.message`, and a tick that fails does not advance the fetch window. `activity_log` and the three Entra feeds filter on the tick's window. `defender` and `sentinel` send no time filter, so every tick lists the subscription's alerts or incidents again from the first page, up to the profile's 10 pages.
+The source is the shipped `azure` profile (`crates/fetcher/profiles/azure.yaml`), and the `sources.azure` block below maps onto an instance of it at load. The Resource Manager units page on `nextLink`, the Graph units on `@odata.nextLink`, each as the API documents. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 fails that unit's part of the tick while the others are still read, with the API's `error.message` as the reason, and a tick that fails does not advance the fetch window. `activity_log` and the three Entra feeds filter on the tick's window. `defender` and `sentinel` send no time filter, so every tick lists the subscription's alerts or incidents again from the first page, up to the profile's 10 pages.
 
 ## Prerequisites
 

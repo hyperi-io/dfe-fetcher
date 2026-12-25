@@ -198,9 +198,9 @@ What each mode guarantees its sender:
 
 - Vector: With `extractors.vector.acknowledgements.enabled` (the default), a push is answered `OK` once the outputs took its events or the DLQ confirmed them, and `UNAVAILABLE` otherwise. Vector's sink retries. A push still unanswered near its 25 s hold budget is answered `UNAVAILABLE` too, so a slow output can duplicate but not lose. Disabled, a push is answered once queued and a crash loses it. Under memory pressure a push is refused `UNAVAILABLE` before any work.
 - HTTP: With `ingest.acknowledgements.enabled` (the default), `/ingest` answers `200` once the outputs took the record or the DLQ confirmed it, and `503` otherwise, with `Retry-After` on backpressure. Disabled, it answers `200` at once and holds the record until the outputs take it. At most `accumulate.in_flight` records wait that way, and past that `/ingest` answers `503` with `Retry-After`. A crash, or a shutdown while the outputs still refuse it, loses the record.
-- stdout: A pipe can't be read twice, so a line the outputs can't take is held and sent again, every 200 ms to 5 s under backpressure and every 1 s to 30 s after a failure. The container blocks on its writes meanwhile. A line with no output to go to, or still held at shutdown, is dropped and counted.
+- stdout: A pipe can't be read twice, so a line the outputs can't take is held and sent again, every 200 ms to 5 s under backpressure and every 1 s to 30 s after a failure. The container blocks on its writes meanwhile. A reload that changes the container stops it at once, and its replacement starts when the held line is taken, on the new topic where the reload renamed it. A line with no output to go to, or still held at shutdown, is dropped and counted.
 
-At shutdown the extractors deliver what they hold for up to 20 s before the outputs close. A scheduled container's `timeout_secs` bounds the whole run, stdout included. A Vector listener that can't bind at start-up fails the process, and so does a managed Vector container that can't be spawned. The pod restarts rather than stay Ready with a dead intake.
+At shutdown the extractors deliver what they hold for up to 20 s before the outputs close. A scheduled container's `timeout_secs` bounds the whole run, stdout included. A Vector or ingest listener that can't bind fails the process, at start-up and on a reload, and so does a container runtime that can't run for managed Vector. The pod restarts rather than stay Ready with a dead intake. A managed Vector container that exits is started again and counted.
 
 ## Profile, container or Vector
 
@@ -409,7 +409,7 @@ A log file the fetcher can read is a `sources.file` tail unit, not a container. 
 
 | Metric | Healthy when |
 |---|---|
-| `dfe_fetcher_extractor_runs_total{name,status}` | `status="error"` stays flat. A rise is a run that failed to start or timed out, or a managed Vector container exiting non-zero |
+| `dfe_fetcher_extractor_runs_total{name,status}` | `status="error"` stays flat. A rise is a run that failed to start, timed out or exited non-zero, managed Vector included |
 | `dfe_fetcher_extractor_restart_exhausted_total` | Zero. Any count is a container stopped for good |
 | `dfe_fetcher_extractor_records_failed_total{extractor,outcome}` | No `dropped` outcomes |
 | `dfe_fetcher_ingest_requests_total{status}` | `status="error"` stays rare |

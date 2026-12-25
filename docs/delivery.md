@@ -118,7 +118,7 @@ flowchart LR
 
 1. A flush's records go out as concurrent sends, `accumulate.in_flight` at a time.
 2. Every record ends sent, dead-lettered or backpressured.
-3. The backpressured ones are held and sent again to the outputs that haven't taken them, until they do or the fetcher shuts down. The wait doubles from 200 ms to 5 s, and drops back to 200 ms when a pass delivers any. A timed-out delivery, a lost broker or a missing topic is backpressure too. The batch keeps its memory lease meanwhile, so it counts toward the memory brake. The ingest listener answers `503` instead ([extractors](extractors.md#scaling-and-failure)). After the shutdown signal a held batch is still sent for up to 6 s, because an intake record has no upstream copy. Then the tick ends with no checkpoint and the rows are fetched again on restart.
+3. The backpressured ones are held and sent again to the outputs that haven't taken them, until they do or the fetcher shuts down. The wait doubles from 200 ms to 5 s, and drops back to 200 ms when a pass delivers any. A timed-out delivery, a lost broker or a missing topic is backpressure too. The batch keeps its memory lease meanwhile, so it counts toward the memory brake. The ingest listener answers `503` instead, unless its acknowledgements are off ([extractors](extractors.md#scaling-and-failure)). After the shutdown signal a held batch is still sent for up to 6 s, because an intake record has no upstream copy. Then the tick ends with no checkpoint and the rows are fetched again on restart.
 4. A record the transport refuses, and would refuse again, goes to the DLQ with its payload cut at `dlq.max_payload_bytes`.
 
 A transport failure that waiting won't clear (the transport closed, authorisation refused) is not a dead letter. The tick aborts and the rows are fetched again.
@@ -146,7 +146,7 @@ A payload that opens as a JSON object and can't be stamped is refused, because s
 
 ## Scaling and failure
 
-A dead letter counts once the DLQ confirms a backend holds it: on disk for the file backend, acked by the broker for Kafka. A DLQ write that is rejected or unconfirmed aborts the tick like a transport failure, so the checkpoint never passes a record nothing holds. In the default `cascade` mode a dead letter goes to the `dfe_fetcher_dlq` topic, and to the file spool when the output has no Kafka or the broker doesn't take it.
+A dead letter counts once the DLQ confirms a backend holds it: on disk for the file backend, acked by the broker for Kafka. A DLQ write that is rejected or unconfirmed aborts the tick like a transport failure, so the checkpoint never passes a record nothing holds. In the default `cascade` mode a dead letter goes to the `dfe_fetcher_dlq` topic, and to the file spool when the output has no Kafka or the broker doesn't take it. A `dlq:` block that leaves out `kafka` sends each to `{topic}.dlq` instead.
 
 An enabled DLQ with no backend that starts logs an ERROR at startup and rejects every dead-letter write, so a refused record is fetched again. A DLQ config that doesn't parse fails startup.
 

@@ -45,7 +45,7 @@ the `sources.db` and `sources.file` blocks), see
 
 A source's maturity is the `maturity` field of its profile under `crates/fetcher/profiles/`: `alpha`, `beta` or `stable`. The fetcher logs a warning at startup for an enabled source below stable. The capability catalog (`docs/capability-catalog.yaml`) repeats the field, and `catalog_maturity_matches_source_maturity` keeps the two equal.
 
-Each guide's health check is the profile's probe, or its credential exchange where the profile has none. It runs from that source's live test where it has one, `cargo nextest run -p dfe-fetcher --test e2e --run-ignored only <source>_health_check`, never from a deployed fetcher: its `/readyz` answers from startup and memory pressure alone. In a deployment the first tick is the check: it runs one fetch interval after start and logs `unit tick complete` for each unit, or `unit tick failed` with the provider's answer.
+Each guide's health check is the profile's probe, or its credential exchange where the profile has none. For Datadog and the object store it shows only that the secrets resolve. It runs from that source's live test where it has one, `cargo nextest run -p dfe-fetcher --test e2e --run-ignored only <source>_health_check`, never from a deployed fetcher: its `/readyz` answers from startup and memory pressure alone. In a deployment the first tick is the check: it runs one fetch interval after start and logs `unit tick complete` for each unit, or `unit tick failed` with the provider's answer.
 
 ## Credentials in Kubernetes
 

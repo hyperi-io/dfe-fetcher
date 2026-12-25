@@ -37,9 +37,10 @@ of that one profile with different identities:
   unless the client carries an inventory grant. Use this path for the account
   API and for stores an API client may read, and leave the refused stores off.
 
-A refused export (401 or 403) ends the tick and is never retried: the console
+A refused export (401 or 403) fails that store and is never retried: the console
 doubles a server-side throttle delay on every refusal, so repeating the call
-lengthens the penalty.
+lengthens the penalty. Every other enabled store is still asked, so turn off
+each one the credential is refused.
 
 | Store | Row key | Export token | OAuth2 client with Inventory read |
 | --- | --- | --- | --- |
@@ -166,7 +167,7 @@ sources:
         base_url: "https://console.runzero.example/api/v1.0"
         org_id: "00000000-0000-0000-0000-000000000000"             # required with OAuth2: 400 without it
       units:
-        findings: { enabled: false }    # refused to an API client; a refusal ends the tick
+        findings: { enabled: false }    # refused to an API client, and a refusal fails the tick
         tasks: { enabled: false }
         users: { enabled: false }
         groups: { enabled: false }

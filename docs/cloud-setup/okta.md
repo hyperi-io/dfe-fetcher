@@ -115,7 +115,7 @@ sources:
     # filter: 'eventType != "user.session.access_token"'   # CEL, hot-reloaded
 ```
 
-For an access token someone else mints, set `use_ssws_header: false` and supply it as `token` (preferably via `credential_secret`). The fetcher reads that token once and holds it for the life of the source, so a token that expires is not replaced until a restart. The service app below renews its token itself.
+For an access token someone else mints, set `use_ssws_header: false` and supply it as `token` (preferably via `credential_secret`). The fetcher reads that token once and holds it for the life of the source, so a token that expires is not replaced until the block's settings change or the fetcher restarts. The service app below renews its token itself.
 
 For the service app, configure the same profile as a `sources.rest` instance so
 the fetcher can hold the key and mint the token itself:

@@ -15,7 +15,7 @@ audit data from Google Cloud Platform (read-only, pull-mode).
 
 dfe-fetcher polls Google Cloud REST APIs on a schedule and hands each record to the DFE pipeline over Kafka or gRPC. It authenticates with a service account: it signs an RS256 JWT with the service account's private key and exchanges it for a short-lived OAuth2 access token (scope `https://www.googleapis.com/auth/cloud-platform`), cached and minted again shortly before it expires. When running on GCE/GKE with no key configured it reads a token from the metadata server (workload identity), or it sends a pre-minted access token supplied as `credential_secret`. dfe-fetcher never writes, modifies, or deletes resources.
 
-The source is the shipped `gcp` profile (`crates/fetcher/profiles/gcp.yaml`), and the `sources.gcp` block below maps onto an instance of it at load. Each Cloud Logging unit sends its documented filter clause ANDed with the tick's window and pages on `nextPageToken`. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 ends the tick with the API's `error.message`, and a tick that fails does not advance the fetch window.
+The source is the shipped `gcp` profile (`crates/fetcher/profiles/gcp.yaml`), and the `sources.gcp` block below maps onto an instance of it at load. Each Cloud Logging unit sends its documented filter clause ANDed with the tick's window and pages on `nextPageToken`. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 fails that unit's part of the tick while the others are still read, with the API's `error.message` as the reason, and a tick that fails does not advance the fetch window.
 
 The GCP source exposes these services (each emits its source tag
 `gcp.<service>` and tracks its cursor):

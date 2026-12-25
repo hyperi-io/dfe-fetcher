@@ -32,7 +32,7 @@ account and the Admin SDK API enablement are in **Google Cloud**, and the
 domain-wide-delegation scope grant is in the **Workspace Admin console**. The
 Admin console step is human-only - there is no IaC path for it.
 
-The source is the shipped `google_workspace` profile (`crates/fetcher/profiles/google_workspace.yaml`), and the `sources.google_workspace` block below maps onto an instance of it at load, one unit per configured application. The token is cached, minted again shortly before it expires, and shared by every unit. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 ends the tick with the API's `error.message`, and a tick that fails does not advance the fetch window.
+The source is the shipped `google_workspace` profile (`crates/fetcher/profiles/google_workspace.yaml`), and the `sources.google_workspace` block below maps onto an instance of it at load, one unit per configured application. The token is cached, minted again shortly before it expires, and shared by every unit. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 fails that unit's part of the tick while the others are still read, with the API's `error.message` as the reason, and a tick that fails does not advance the fetch window.
 
 dfe-fetcher never writes, modifies, or deletes anything.
 

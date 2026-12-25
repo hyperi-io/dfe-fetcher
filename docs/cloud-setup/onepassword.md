@@ -25,8 +25,9 @@ The source is the shipped `onepassword` profile
 below maps onto an instance of it at load. The first call of a tick has
 the window and the `limit`, every later call has the returned `cursor`
 alone, and `has_more: false` ends the sequence. A 429 or 5xx is retried with
-backoff (honouring `Retry-After`), a 401 or 403 ends the tick, and a tick that
-fails does not advance the fetch window. A missing token or an unknown
+backoff (honouring `Retry-After`), a 401 or 403 fails that service's part of the
+tick while the others are still read, and a tick that fails does not advance the
+fetch window. A missing token or an unknown
 service name is refused at load, naming `sources.onepassword`.
 
 ## Prerequisites

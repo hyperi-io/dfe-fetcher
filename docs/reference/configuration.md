@@ -157,7 +157,7 @@ tls:
   exception: { name: old-clickhouse, reason: "our 25.3 cluster", groups: [secp256r1] }
 ```
 
-`SSL_CERT_FILE` or `SSL_CERT_DIR` in the environment replaces the OS roots and drops the default too. A store on a public CA then needs the public roots in that file or directory, and an exception naming the default's additions. An `info` line at the first such client names the variable. A `SSL_CERT_FILE` that is set but empty fails the client build, so unset it instead.
+`SSL_CERT_FILE` or `SSL_CERT_DIR` in the environment replaces the OS roots and drops the default too. A store on a public CA then needs the public roots in that file or directory, and an exception naming the default's additions. An `info` line at the first such client names the variable. A `SSL_CERT_FILE` that is set but empty leaves no OS roots, so unset it instead: a client with no `ca_paths` then fails to build, and one with them trusts those alone.
 
 A `tls` section no client can be built from fails the load. So does one beside an `http://` URL, written as a literal or read from `env:`. A `vault:` or `file:` URL is checked at the first tick.
 
@@ -192,9 +192,9 @@ The file is polled for a change every 5 s, or every `config_reload_secs` where t
 
 Each source reads its filter, the routes, the topic suffix, the org, `unwrap_nested_json`, its batch bounds, the oversize policy and the memory brake once per tick. The scheduler re-reads the interval, the jitter and the `cursor` window settings. A reload that adds, removes or changes a source starts, stops or rebuilds that source as a restart would, its `env:` and `vault:` specs resolved first.
 
-A reload that changes `ingest` closes the listener and starts it again. One that adds, removes or changes a container extractor starts, stops or replaces that container, and one that changes `extractors.vector` or the topic suffix rebuilds the Vector extractor. A listener or a managed Vector container that cannot start on a reload stops the process, as at startup.
+A reload that changes `ingest` closes the listener and starts it again. One that adds, removes or changes a container extractor starts, stops or replaces that container, and one that changes `extractors.vector` or the topic suffix rebuilds the Vector extractor. A listener that cannot bind on a reload stops the process, as at startup, and so does a container runtime that cannot run for managed Vector.
 
-The outputs, the DLQ, the memory guard, the cursor store, `scheduler.max_concurrent_fetches` and the instance id are built once, so a change to them needs a restart. On Kubernetes the chart rolls the pod for any config edit outside the deployment contract's `hot_paths` (`crates/fetcher/src/deployment.rs`), so there most edits restart the pod whatever the process could have reloaded.
+The outputs, the DLQ, the memory guard, the cursor store, `scheduler.max_concurrent_fetches`, `config_reload_secs` and the instance id are read once, so a change to them needs a restart. On Kubernetes the chart rolls the pod for any config edit outside the deployment contract's `hot_paths` (`crates/fetcher/src/deployment.rs`), so there most edits restart the pod whatever the process could have reloaded.
 
 ## Memory
 
