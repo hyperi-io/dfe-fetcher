@@ -15,7 +15,9 @@ operational data from AWS.
 
 dfe-fetcher polls AWS service APIs on an interval and hands each record to the DFE pipeline over Kafka or gRPC. It supports these AWS services: CloudTrail (management-event audit trail), GuardDuty (threat-detection findings), SecurityHub (aggregated security findings), Config (resource configuration through `SelectResourceConfig`), CloudWatch Logs (log events), CloudWatch Metrics (monitoring data, emitted as JSON or OTLP), Inspector (Inspector v2 vulnerability findings), and Health (AWS Health events). All access is read-only: dfe-fetcher never writes, modifies, or deletes resources. Requests are direct AWS REST/JSON API calls signed with SigV4, not the AWS SDK. Authentication is a static access key pair, inline or from a secrets manager, which may assume a role (see Cross-Account Access).
 
-The source is the shipped `aws` profile (`crates/fetcher/profiles/aws.yaml`), and the `sources.aws` block below maps onto an instance of it at load. Every unit is a separate AWS service, signed for that service in the configured region (Health is region-locked to `us-east-1`), and every list pages on the token the API documents. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 fails that unit's part of the tick while the others are still read, and a tick that fails does not advance the fetch window. The health check is STS `GetCallerIdentity`, the one call every key may make.
+The source is the shipped `aws` profile (`crates/fetcher/profiles/aws.yaml`) and the `sources.aws` block below maps onto an instance of it at load. Every unit is a separate AWS service signed for that service in the configured region (Health is region-locked to `us-east-1`). Every list pages on the token the API documents.
+
+A 429 or 5xx is retried with backoff (honouring `Retry-After`). A call the key has no permission for is not retried inside the tick and holds back that service alone. It asks for the same window next tick while the others read on. The health check is STS `GetCallerIdentity` (the one call every key may make).
 
 A CloudTrail row is the event itself (`eventName`, `eventTime`, `userIdentity` at the top), the format CloudTrail delivers to S3. `LookupEvents` wraps each event as a JSON string beside its lookup fields, and the fetcher lifts the event out of it. A record with a `CloudTrailEvent` that is not a JSON object lands as the lookup record with the reason under `_dfe_fetcher_parse_error`, so one bad record neither fails the tick nor is lost. A `filter` on this unit therefore names event fields (`eventName`), not lookup fields (`EventName`).
 
@@ -23,7 +25,7 @@ A CloudTrail row is the event itself (`eventName`, `eventTime`, `userIdentity` a
 
 - An AWS account with the services you intend to fetch enabled
   (GuardDuty, SecurityHub, Config recording, and Inspector v2 must be turned
-  on tenant-side or their APIs return empty or refuse).
+  on tenant-side or their APIs return empty or reject).
 - An IAM user (or role) for dfe-fetcher, plus permission to create it.
 - AWS CLI v2 authenticated (SSO or a profile) if using the manual or OpenTofu
   paths.
@@ -51,7 +53,7 @@ permission.
 | Inspector | `inspector2:ListFindings` (or managed policy `AmazonInspector2ReadOnlyAccess`) | Inspector v2, which returns empty unless enabled tenant-side |
 | Health | `health:DescribeEvents` | Needs Business / Enterprise On-Ramp / Enterprise Support tier |
 
-The least-privilege policy for every service:
+<details><summary>The least-privilege policy for every service</summary>
 
 ```json
 {
@@ -127,6 +129,8 @@ The least-privilege policy for every service:
   ]
 }
 ```
+
+</details>
 
 ## Source-Side Setup
 
@@ -220,7 +224,7 @@ Valid `name` values are `cloudtrail`, `guardduty`, `securityhub`, `config`,
 key, an unknown service, `cloudwatch_logs` without `log_group_name`,
 `cloudwatch_metrics` without `namespaces`, or a `securityhub`
 `workflow_status` other than `NEW`, `NOTIFIED`, `RESOLVED` or `SUPPRESSED` is
-refused at load, naming `sources.aws`.
+rejected at load, naming `sources.aws`.
 
 ### Config File
 
@@ -334,7 +338,7 @@ The vault secret must be JSON with these keys (PascalCase `AccessKeyId` /
      granted, or AWS Config is not recording in the account.
    - `SubscriptionRequiredException` on Health: account is below Business
      support tier.
-   - ``sources.aws: `cloudwatch_logs log_group_name` is required`` or ``sources.aws: `cloudwatch_metrics` needs `namespaces` in its config``: the per-service `config` block is missing a required key, and the config is refused at load.
+   - ``sources.aws: `cloudwatch_logs log_group_name` is required`` or ``sources.aws: `cloudwatch_metrics` needs `namespaces` in its config``: the per-service `config` block is missing a required key, and the config is rejected at load.
 
 ## Cost
 

@@ -137,14 +137,14 @@ config:
 ---
 sequenceDiagram
     accTitle: L4 Detail -- One tick
-    accDescr: The scheduler runs a tick for a window. For each unit the driver loads its checkpoint, pulls rows from the reader, emits each full batch and waits for the acknowledgement, acknowledges queue marks to the reader and commits the unit checkpoint. The driver returns a tick report and the scheduler commits the window cursor.
+    accDescr: The scheduler runs a tick with a window for each unit. For each unit the driver loads its checkpoint, pulls rows from the reader, emits each full batch and waits for the acknowledgement, acknowledges queue marks to the reader and commits the unit checkpoint. The driver returns the units it read and the scheduler commits how far each unit has read.
     autonumber
     participant scheduler as Scheduler
     participant driver as Driver
     participant reader as Reader
     participant emitter as Emitter
     participant cursor as Cursor store
-    scheduler->>driver: Run tick for the window
+    scheduler->>driver: Run tick, a window a unit
     loop each unit
         driver->>cursor: Load unit checkpoint
         driver->>reader: Pull rows
@@ -154,11 +154,11 @@ sequenceDiagram
         driver->>reader: Ack queue marks
         driver->>cursor: Commit unit checkpoint
     end
-    driver-->>scheduler: Tick report
-    scheduler->>cursor: Commit window cursor
+    driver-->>scheduler: Units read
+    scheduler->>cursor: Commit unit positions
 ```
 
-*Figure 2. L4 Detail -- One tick. Row and its mark, Acked and Tick report are answers to the call before them.* Up: [L4 Detail -- Source framework](internals.md).
+*Figure 2. L4 Detail -- One tick. Row and its mark, Acked and Units read are answers to the call before them.* Up: [L4 Detail -- Source framework](internals.md).
 
 A unit is one endpoint, store, subscription or prefix. Its rows are the events inside the scheduler's window, or the whole store as a dump. The driver pulls them lazily.
 
@@ -172,7 +172,7 @@ A dump scoped per tick opens its snapshot before the first row, so an empty stor
 
 | Reader and unit | Checkpoint mark | Lands on |
 |---|---|---|
-| REST, incremental | The scheduler's window cursor. A manifest unit marks each item | `<topic>` |
+| REST, incremental | The unit's position in the scheduler's cursor. A manifest unit marks each item | `<topic>` |
 | REST, dump | None | `<topic>-<unit>` |
 | REST, queue | Ack id per row | `<topic>` |
 | DB dump | None | `<topic>-<unit>` |
@@ -192,11 +192,15 @@ A dump's rows travel as a `begin` frame, a frame per row and an `end` frame with
 
 `scheduler.max_concurrent_fetches` caps the ticks in flight across every connection. A fetcher never scales out, because two replicas would fetch the same windows.
 
-When the memory guard crosses `self_regulation.pause_above`, a source stops polling and flushes what it holds, so the provider keeps the backlog. A hold lasts at most `self_regulation.max_hold_secs`, then the source polls on and logs a warning. No tick starts while the guard is past `memory.pressure_threshold`, and that wait has no limit. Database engines stream in bounded blocks, each leased on the memory guard.
+When the memory guard crosses `self_regulation.pause_above`, a source stops polling and flushes what it holds, so the provider keeps the backlog. A hold lasts at most `self_regulation.max_hold_secs`, then the source polls on and logs a warning. No tick starts while the guard is past `memory.pressure_threshold` and that wait has no limit. Database engines stream in bounded blocks, each leased on the memory guard.
 
 A DB tail reads pages of `limit` rows within one tick and stops at the first short page or at `max_pages_per_tick`. One query a tick would cap a table at `limit / interval` rows a second, and a faster table would fall behind with no signal.
 
-A tick that fails commits nothing more and fetches again next time. A tick with no window cursor is a cold start. `cursor.on_missing_cursor: lookback` (the default) fetches the last `default_window_hours`, so a lost cursor skips anything older. `refuse` fetches nothing until a cursor exists, so a new source never starts unaided. A cursor read that fails is refused under either setting and tried again next tick. A unit checkpoint that can't be read logs `checkpoint read failed; starting the unit over` and the unit starts from empty.
+Each windowed unit has a separate position in the source's cursor. It moves to the end of its window once the unit has read the whole window and every row is acknowledged. A unit that fails, is stopped or stops at a cap stays where it was and asks for the same window next tick, while the source's other units read on.
+
+The cursor's `last_fetch_end` is the oldest position and `units` names the units past it. A unit added to a source starts at the oldest position. A unit that leaves the profile or the config leaves the cursor. Where a profile sets `window.retention`, a unit further behind than that skips to it, logs one warning when it next reads and records the gap in `dfe_fetcher_window_expired_seconds`.
+
+A source with no cursor is a cold start. `cursor.on_missing_cursor: lookback` (the default) fetches the last `default_window_hours`, so a lost cursor skips anything older. `refuse` fetches nothing until a cursor exists, so a new source never starts unaided. A cursor read that fails is refused under either setting and tried again next tick. A unit checkpoint that can't be read logs `checkpoint read failed; starting the unit over` and the unit starts from empty.
 
 A cursor directory with no volume behind it loses every cursor on a restart. The chart mounts a persistent 1 GiB volume for it.
 
@@ -205,7 +209,8 @@ A cursor directory with no volume behind it loses every cursor on a restart. The
 | Metric | Healthy when |
 |---|---|
 | `dfe_fetcher_fetches_total{source,status}` | Errors stay a small share of successes |
-| `dfe_fetcher_cursor_age_seconds` | Stays near the source's interval |
+| `dfe_fetcher_cursor_age_seconds` | Stays near the source's interval. It is the age of the unit furthest behind, so a rise is a unit the provider keeps rejecting |
+| `dfe_fetcher_window_expired_seconds{source,unit}` | No samples. Each one is a span of records the provider no longer served |
 | `dfe_fetcher_cursor_cold_start_total{source}` | Counts once per new source, never after a restart |
 | `dfe_fetcher_fetch_pressure_ratio` | Below 1. At 1 every fetch slot is busy |
 | `dfe_fetcher_tail_pages_full_total` | Rises rarely. A steady rise means a tail is falling behind |

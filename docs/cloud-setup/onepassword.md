@@ -20,15 +20,9 @@ poll-only - there are no outbound webhooks. dfe-fetcher authenticates with a
 single bearer JSON Web Token (JWT) issued from the 1Password admin console
 and POSTs a time-window / cursor body to each `/api/v2/*` endpoint.
 
-The source is the shipped `onepassword` profile
-(`crates/fetcher/profiles/onepassword.yaml`), and the `sources.onepassword` block
-below maps onto an instance of it at load. The first call of a tick has
-the window and the `limit`, every later call has the returned `cursor`
-alone, and `has_more: false` ends the sequence. A 429 or 5xx is retried with
-backoff (honouring `Retry-After`), a 401 or 403 fails that service's part of the
-tick while the others are still read, and a tick that fails does not advance the
-fetch window. A missing token or an unknown
-service name is refused at load, naming `sources.onepassword`.
+The source is the shipped `onepassword` profile (`crates/fetcher/profiles/onepassword.yaml`) and the `sources.onepassword` block below maps onto an instance of it at load. The first call of a tick has the window and the `limit`. Every later call has the returned `cursor` alone and `has_more: false` ends the sequence. A missing token or an unknown service name is rejected at load, naming `sources.onepassword`.
+
+A 429 or 5xx is retried with backoff (honouring `Retry-After`). A 401 or 403 is not retried inside the tick and holds back that service alone. It asks for the same window next tick while the others read on.
 
 ## Prerequisites
 
@@ -53,7 +47,7 @@ needs a single token that can read all three streams it polls.
 The token is **read-only** by design - the Events API exposes no write
 operations. When issuing the token, select (do not deselect) all three event
 features above. To change which event types a token can read, you must issue
-another token. You cannot edit an existing one.
+another token. You can't edit an existing one.
 
 ## Source-Side Setup
 
@@ -148,8 +142,7 @@ the bearer JWT string. The one configurable service-side key is `limit`
 
 ## Verification
 
-The profile's probe calls `/api/auth/introspect` with the token (this does
-not consume any per-endpoint event budget) and is healthy on a 2xx.
+The profile's probe calls `/api/auth/introspect` with the token (this doesn't consume any per-endpoint event budget) and is healthy on a 2xx.
 
 Smoke tests against a live 1Password account live in `crates/fetcher/tests/e2e/smoke_remote.rs` and are `#[ignore]`d by default. They read `ONEPASSWORD_EVENTS_TOKEN` (required) and `ONEPASSWORD_API_BASE` (optional regional override) from the environment, with `.env-cloud` and then `.env` at the repo root loaded over it:
 

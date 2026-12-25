@@ -15,7 +15,9 @@ audit data from Google Cloud Platform (read-only, pull-mode).
 
 dfe-fetcher polls Google Cloud REST APIs on a schedule and hands each record to the DFE pipeline over Kafka or gRPC. It authenticates with a service account: it signs an RS256 JWT with the service account's private key and exchanges it for a short-lived OAuth2 access token (scope `https://www.googleapis.com/auth/cloud-platform`), cached and minted again shortly before it expires. When running on GCE/GKE with no key configured it reads a token from the metadata server (workload identity), or it sends a pre-minted access token supplied as `credential_secret`. dfe-fetcher never writes, modifies, or deletes resources.
 
-The source is the shipped `gcp` profile (`crates/fetcher/profiles/gcp.yaml`), and the `sources.gcp` block below maps onto an instance of it at load. Each Cloud Logging unit sends its documented filter clause ANDed with the tick's window and pages on `nextPageToken`. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 fails that unit's part of the tick while the others are still read, with the API's `error.message` as the reason, and a tick that fails does not advance the fetch window.
+The source is the shipped `gcp` profile (`crates/fetcher/profiles/gcp.yaml`) and the `sources.gcp` block below maps onto an instance of it at load. Each Cloud Logging unit sends its documented filter clause ANDed with its window and pages on `nextPageToken`.
+
+A 429 or 5xx is retried with backoff (honouring `Retry-After`). A 401 or 403 is not retried inside the tick and holds back that service alone, with the API's `error.message` as the reason. It asks for the same window next tick while the others read on.
 
 The GCP source exposes these services (each emits its source tag
 `gcp.<service>` and tracks its cursor):
@@ -63,7 +65,7 @@ Notes:
   granting it alone covers every logging-backed service. If you do not fetch
   `data_access` or `storage_access`, `roles/logging.viewer` is sufficient.
 - SCC findings require **organisation-level** access. An `scc` service
-  without `organization_id` in its config is refused at load, naming
+  without `organization_id` in its config is rejected at load, naming
   `sources.gcp`.
 
 If the predefined logging roles are too broad, a custom role needs at least:
@@ -211,7 +213,7 @@ Recognised top-level fields: `enabled`, `project_id`, `service_account_key`,
 `credential_secret`, `interval_secs`, `services`, `connections`, `topic`,
 `filter`, `api_url_override`, `token_url_override`. No others exist. A Cloud
 Logging unit without `project_id`, `scc` without `organization_id`, or an
-unknown service name is refused at load. `api_url_override` points both the
+unknown service name is rejected at load. `api_url_override` points both the
 Logging and the Security Command Center hosts at one URL.
 
 ### Environment Variables
@@ -277,7 +279,7 @@ For multiple projects, run one dfe-fetcher per project with a distinct `instance
 3. **Common failures.**
    - `403`/empty on `data_access` or `storage_access`: missing
      `roles/logging.privateLogViewer`, or Data Access audit logs not enabled.
-   - The config is refused naming `scc` and `organization_id`: add
+   - The config is rejected naming `scc` and `organization_id`: add
      `organization_id` to the `scc` service config.
    - Token exchange error: bad key file path, malformed JSON key, or clock skew
      (the JWT `exp` is `now + 3600s`).

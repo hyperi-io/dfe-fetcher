@@ -19,13 +19,6 @@ the connection form, what a tail needs of its key, and what the tail commits.
 The grammar every row shares (`stores`, `batch`, `filter`, `accumulate`) is
 annotated in `config.example.yaml`. The code is `crates/db/src/`.
 
-- [What the image ships](#what-the-image-ships)
-- [The matrix](#the-matrix)
-- [Authentication](#authentication)
-- [Dialect notes](#dialect-notes)
-- [What the tail commits](#what-the-tail-commits)
-- [What is proven where](#what-is-proven-where)
-
 ## What the image ships
 
 The release binary is built with `db-odbc`, `db-clickhouse`, `db-mongodb` and
@@ -66,21 +59,39 @@ USER 1000
 
 ## The matrix
 
-| Engine | `engine` / `dialect` | Driver | Licence | In the image | Connection form | Tail key | Checkpoint |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| PostgreSQL, and the PostgreSQL wire (Redshift, CockroachDB, Cloud SQL, RDS) | `odbc` / `postgres` | psqlodbc (`odbc-postgresql`, `PostgreSQL Unicode`) | LGPL-2.1 | Shipped | `Driver={PostgreSQL Unicode};Server=..;Port=..;Database=..;Uid=..;Pwd=..;UseDeclareFetch=1;BoolsAsChar=0` -- `UseDeclareFetch=1` is required or the driver buffers the whole result set. `BoolsAsChar=0` makes booleans JSON booleans | NOT NULL columns of the query's result. A plain name folds to lower case, `"Name"` keeps its case | Key tuple of the last acknowledged row |
-| MariaDB, MySQL, and their managed forms | `odbc` / `mysql` | MariaDB Connector/ODBC (`odbc-mariadb`, `MariaDB Unicode`). Works against MySQL servers | LGPL-2.1 (MySQL Connector/ODBC is GPL and cannot ship) | Shipped | `Driver={MariaDB Unicode};Server=..;Port=..;Database=..;User=..;Password=..;NO_CACHE=1;FORWARDONLY=1` -- both knobs required or the driver buffers the result set | NOT NULL columns. Names keep their case, `` `name` `` delimits | Key tuple of the last acknowledged row |
-| ClickHouse, ClickHouse Cloud | `clickhouse` | The official HTTP client crate plus `dfe-clickhouse` (pure Rust) | MIT OR Apache-2.0 (`clickhouse`), Apache-2.0 (`dfe-clickhouse`) | Nothing to install | `http[s]://user:password@host:8123/database` | NOT NULL columns of the query's result. Their types are read from `DESCRIBE (query)` at the first tail and bound as `{k<i>:Type}` placeholders | Key tuple of the last acknowledged row |
-| SQL Server, Azure SQL, Synapse | `odbc` / `mssql` | Microsoft ODBC Driver 18 (`msodbcsql18`) from packages.microsoft.com | Microsoft EULA, click-through, redistributable under its terms | Operator driver layer, and refused at load until `odbc.mssql.accept_eula: true` | `Driver={ODBC Driver 18 for SQL Server};Server=host,1433;Database=..;Uid=..;Pwd=..;Encrypt=yes` | NOT NULL columns. Names keep their case, `[name]` delimits | Key tuple of the last acknowledged row |
-| Oracle, Autonomous, RDS Oracle | `odbc` / `oracle` | Oracle Instant Client ODBC | OTN licence, click-through | Operator driver layer | `Driver={Oracle ODBC driver};DBQ=host:1521/service;UID=..;PWD=..` | NOT NULL columns. A plain name folds to UPPER case, `"Name"` keeps its case. 12c Release 1 or later | Key tuple of the last acknowledged row |
-| SQLite | `odbc` / `sqlite` | sqliteodbc (`libsqliteodbc`, `SQLite3`) | Permissive (the driver's BSD-style licence) | Shipped | `Driver={SQLite3};Database=/path/to/file.db` | NOT NULL columns. Names keep their case | Key tuple of the last acknowledged row |
-| Snowflake | `odbc` / `snowflake` | Snowflake ODBC driver | Snowflake client licence, click-through | Operator driver layer | `Driver={SnowflakeDSIIDriver};Server=<account>.snowflakecomputing.com;Database=..;Schema=..;Warehouse=..;Uid=..;Pwd=..` | NOT NULL columns. A plain name folds to UPPER case, `"Name"` keeps its case | Key tuple of the last acknowledged row |
-| Databricks | `odbc` / `databricks` | Simba Spark ODBC (Databricks-distributed) | Proprietary, click-through | Operator driver layer | `Driver={Simba Spark ODBC Driver};Host=..;Port=443;HTTPPath=..;SSL=1;ThriftTransport=2;AuthMech=3;UID=token;PWD=<token>` | NOT NULL columns. Names keep their case, `` `name` `` delimits | Key tuple of the last acknowledged row |
-| BigQuery | `odbc` / `bigquery` | Simba Google BigQuery ODBC Connector (Google-distributed) | Proprietary, click-through | Operator driver layer | `Driver={Simba Google BigQuery ODBC Connector};Catalog=<project>;OAuthMechanism=0;Email=<service account>;KeyFilePath=<key.json>` | NOT NULL columns. Names keep their case, `` `name` `` delimits | Key tuple of the last acknowledged row |
-| Redshift with Amazon's driver | `odbc` / `postgres` | Amazon Redshift ODBC driver, or psqlodbc over the PostgreSQL wire | Apache-2.0 (Amazon's), LGPL-2.1 (psqlodbc) | Operator driver layer (Amazon's), shipped (psqlodbc) | As PostgreSQL, with Amazon's driver name when used | As PostgreSQL | Key tuple of the last acknowledged row |
-| MongoDB, Atlas, and the MongoDB wire (DocumentDB, Cosmos DB for MongoDB) | `mongodb` | The official `mongodb` crate and `bson` (pure Rust) | Apache-2.0 (driver), MIT (bson) | Nothing to install | `mongodb://user:password@host:27017/?authSource=admin`, or `mongodb+srv://...` for Atlas | Change stream (the default): none, the server orders events, but the deployment must be a replica set. Keyset: `_id` | Change stream: the resume token of the last acknowledged event. Keyset: the `_id` of the last acknowledged document |
-| SAP HANA, HANA Cloud, HANA Express | `hana` | `hdbconnect_async` 0.33 (pure Rust, TLS through rustls). SAP's ODBC driver is not used | MIT OR Apache-2.0 | Nothing to install | `hdbsqls://user:password@host:443?use_mozillas_root_certificates` for HANA Cloud, `hdbsql://user:password@host:39017` plain. Percent-encode `@ : / ? # %` in the user name and password | `NOT NULL` columns of the query's result, and a nullable one is refused at the first tail. `SYS.AUDIT_LOG` has no `NOT NULL` column and no unique id, so `config.example.yaml` coalesces its keys and ends them in a hash. A plain name folds to UPPER case, `"Name"` keeps its case | Key tuple of the last acknowledged row |
-| DynamoDB, Cosmos DB SQL API, Elasticsearch, OpenSearch | not a `sources.db` engine | -- | -- | -- | A REST profile under `sources.rest` (see `docs/reference/profile-grammar.md`) | -- | -- |
+| Engine | `engine` / `dialect` | Driver | Licence | In the image |
+| --- | --- | --- | --- | --- |
+| PostgreSQL, and the PostgreSQL wire (Redshift, CockroachDB, Cloud SQL, RDS) | `odbc` / `postgres` | psqlodbc (`odbc-postgresql`, `PostgreSQL Unicode`) | LGPL-2.1 | Shipped |
+| MariaDB, MySQL, and their managed forms | `odbc` / `mysql` | MariaDB Connector/ODBC (`odbc-mariadb`, `MariaDB Unicode`). Works against MySQL servers | LGPL-2.1 (MySQL Connector/ODBC is GPL and cannot ship) | Shipped |
+| ClickHouse, ClickHouse Cloud | `clickhouse` | The official HTTP client crate plus `dfe-clickhouse` (pure Rust) | MIT OR Apache-2.0 (`clickhouse`), Apache-2.0 (`dfe-clickhouse`) | Nothing to install |
+| SQL Server, Azure SQL, Synapse | `odbc` / `mssql` | Microsoft ODBC Driver 18 (`msodbcsql18`) from packages.microsoft.com | Microsoft EULA, click-through, redistributable under its terms | Operator driver layer, and refused at load until `odbc.mssql.accept_eula: true` |
+| Oracle, Autonomous, RDS Oracle | `odbc` / `oracle` | Oracle Instant Client ODBC | OTN licence, click-through | Operator driver layer |
+| SQLite | `odbc` / `sqlite` | sqliteodbc (`libsqliteodbc`, `SQLite3`) | Permissive (the driver's BSD-style licence) | Shipped |
+| Snowflake | `odbc` / `snowflake` | Snowflake ODBC driver | Snowflake client licence, click-through | Operator driver layer |
+| Databricks | `odbc` / `databricks` | Simba Spark ODBC (Databricks-distributed) | Proprietary, click-through | Operator driver layer |
+| BigQuery | `odbc` / `bigquery` | Simba Google BigQuery ODBC Connector (Google-distributed) | Proprietary, click-through | Operator driver layer |
+| Redshift with Amazon's driver | `odbc` / `postgres` | Amazon Redshift ODBC driver, or psqlodbc over the PostgreSQL wire | Apache-2.0 (Amazon's), LGPL-2.1 (psqlodbc) | Operator driver layer (Amazon's), shipped (psqlodbc) |
+| MongoDB, Atlas, and the MongoDB wire (DocumentDB, Cosmos DB for MongoDB) | `mongodb` | The official `mongodb` crate and `bson` (pure Rust) | Apache-2.0 (driver), MIT (bson) | Nothing to install |
+| SAP HANA, HANA Cloud, HANA Express | `hana` | `hdbconnect_async` (pure Rust, TLS through rustls). SAP's ODBC driver is not used | MIT OR Apache-2.0 | Nothing to install |
+
+DynamoDB, the Cosmos DB SQL API, Elasticsearch and OpenSearch are not `sources.db` engines. Read them with a REST profile under `sources.rest` ([profile-grammar.md](profile-grammar.md)).
+
+### Connecting and tailing
+
+| Engine | Connection form | Tail key | Checkpoint |
+| --- | --- | --- | --- |
+| PostgreSQL, and the PostgreSQL wire (Redshift, CockroachDB, Cloud SQL, RDS) | `Driver={PostgreSQL Unicode};Server=..;Port=..;Database=..;Uid=..;Pwd=..;UseDeclareFetch=1;BoolsAsChar=0` -- `UseDeclareFetch=1` is required or the driver buffers the whole result set. `BoolsAsChar=0` makes booleans JSON booleans | NOT NULL columns of the query's result. A plain name folds to lower case, `"Name"` keeps its case | Key tuple of the last acknowledged row |
+| MariaDB, MySQL, and their managed forms | `Driver={MariaDB Unicode};Server=..;Port=..;Database=..;User=..;Password=..;NO_CACHE=1;FORWARDONLY=1` -- both knobs required or the driver buffers the result set | NOT NULL columns. Names keep their case, `` `name` `` delimits | Key tuple of the last acknowledged row |
+| ClickHouse, ClickHouse Cloud | `http[s]://user:password@host:8123/database` | NOT NULL columns of the query's result. Their types are read from `DESCRIBE (query)` at the first tail and bound as `{k<i>:Type}` placeholders | Key tuple of the last acknowledged row |
+| SQL Server, Azure SQL, Synapse | `Driver={ODBC Driver 18 for SQL Server};Server=host,1433;Database=..;Uid=..;Pwd=..;Encrypt=yes` | NOT NULL columns. Names keep their case, `[name]` delimits | Key tuple of the last acknowledged row |
+| Oracle, Autonomous, RDS Oracle | `Driver={Oracle ODBC driver};DBQ=host:1521/service;UID=..;PWD=..` | NOT NULL columns. A plain name folds to UPPER case, `"Name"` keeps its case. 12c Release 1 or later | Key tuple of the last acknowledged row |
+| SQLite | `Driver={SQLite3};Database=/path/to/file.db` | NOT NULL columns. Names keep their case | Key tuple of the last acknowledged row |
+| Snowflake | `Driver={SnowflakeDSIIDriver};Server=<account>.snowflakecomputing.com;Database=..;Schema=..;Warehouse=..;Uid=..;Pwd=..` | NOT NULL columns. A plain name folds to UPPER case, `"Name"` keeps its case | Key tuple of the last acknowledged row |
+| Databricks | `Driver={Simba Spark ODBC Driver};Host=..;Port=443;HTTPPath=..;SSL=1;ThriftTransport=2;AuthMech=3;UID=token;PWD=<token>` | NOT NULL columns. Names keep their case, `` `name` `` delimits | Key tuple of the last acknowledged row |
+| BigQuery | `Driver={Simba Google BigQuery ODBC Connector};Catalog=<project>;OAuthMechanism=0;Email=<service account>;KeyFilePath=<key.json>` | NOT NULL columns. Names keep their case, `` `name` `` delimits | Key tuple of the last acknowledged row |
+| Redshift with Amazon's driver | As PostgreSQL, with Amazon's driver name when used | As PostgreSQL | Key tuple of the last acknowledged row |
+| MongoDB, Atlas, and the MongoDB wire (DocumentDB, Cosmos DB for MongoDB) | `mongodb://user:password@host:27017/?authSource=admin`, or `mongodb+srv://...` for Atlas | Change stream (the default): none, the server orders events, but the deployment must be a replica set. Keyset: `_id` | Change stream: the resume token of the last acknowledged event. Keyset: the `_id` of the last acknowledged document |
+| SAP HANA, HANA Cloud, HANA Express | `hdbsqls://user:password@host:443?use_mozillas_root_certificates` for HANA Cloud, `hdbsql://user:password@host:39017` plain. Percent-encode `@ : / ? # %` in the user name and password | `NOT NULL` columns of the query's result, and a nullable one is refused at the first tail. `SYS.AUDIT_LOG` has no `NOT NULL` column and no unique id, so `config.example.yaml` coalesces its keys and ends them in a hash. A plain name folds to UPPER case, `"Name"` keeps its case | Key tuple of the last acknowledged row |
 
 The driver name in a connection string is whatever `odbcinst -q -d` lists on
 the host. The names above are the packages' defaults.
@@ -102,20 +113,71 @@ text. And a
 credential the driver reads from disk (a key file, a wallet, a certificate) has
 to be mounted into the image. The spec mechanism does not fetch it.
 
-| Engine | Expressible in the connection string | Needs a file mounted | Not expressible here |
-| --- | --- | --- | --- |
-| PostgreSQL | User and password (`Uid`, `Pwd`). TLS client certificate through psqlodbc's `pqopt`, which forwards libpq's `sslmode`, `sslcert`, `sslkey`, `sslrootcert` | The certificate, key and root CA | Kerberos and GSSAPI: libpq has `krbsrvname`, `gssencmode` and `gsslib`, but psqlodbc documents no keyword for them and demonstrates `pqopt` with the TLS set alone, so treat it as undocumented rather than available. Azure Database for PostgreSQL Entra auth -- see below |
-| MariaDB, MySQL | User and password. TLS client certificate (`SSLCERT`, `SSLKEY`, `SSLCA`, `SSLVERIFY=1`). Absolute paths are required | The certificate, key and CA | -- |
-| ClickHouse | User and password in the URL (`http[s]://user:password@host/db`) | A private CA, and the client certificate and key of mutual TLS, named in the store's [`tls` section](configuration.md#clickhouse-store-tls) | -- |
-| SQL Server, Azure SQL, Synapse | User and password. Entra service principal (`Authentication=ActiveDirectoryServicePrincipal`, client id in `UID`, secret in `PWD`). Managed identity (`Authentication=ActiveDirectoryMsi`, with `UID` for a user-assigned identity). Kerberos (`Trusted_Connection=yes`) | Nothing for the Entra forms. Kerberos needs an external ticket cache the driver does not create | An Entra ACCESS TOKEN. Microsoft documents no DSN or connection-string keyword for it: it is set through a connection attribute, and its buffer must outlive the connection handle, so a config-driven caller cannot supply it. Client certificates are documented for loopback connections alone, on SQL Server on Linux, not as a general login |
-| Oracle | User and password. Nothing else: the ODBC keyword set has no auth parameter beyond these | Wallet and TCPS, and Kerberos, are Oracle Net configuration in `tnsnames.ora` and `sqlnet.ora` found through `TNS_ADMIN`, so the credential is entirely out of band and the string has none of it | -- |
-| Snowflake | User and password. Key-pair JWT (`AUTHENTICATOR=SNOWFLAKE_JWT` with `PRIV_KEY_FILE`, plus `PRIV_KEY_FILE_PWD` for an encrypted key) -- the driver signs the assertion itself. OAuth client credentials (`AUTHENTICATOR=oauth_client_credentials` with `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET`, `OAUTH_TOKEN_REQUEST_URL`) -- the driver performs the exchange. Workload identity (`AUTHENTICATOR=workload_identity` with `WORKLOAD_IDENTITY_PROVIDER`), which needs no key file at all. A programmatic access token, which the driver's parameter list takes as `AUTHENTICATOR=programmatic_access_token` with `token` but the feature's guide describes putting it in the password | The private key for the key-pair form | An OAuth token minted elsewhere (`AUTHENTICATOR=oauth` with `token`) -- that is a caller-supplied token, not a static credential |
-| Databricks | A personal access token (`AuthMech=3`, `UID=token`, the token in `PWD`). OAuth machine-to-machine (`AuthMech=11`, `Auth_Flow=1`, with `Auth_Client_ID`, `Auth_Client_Secret` and `Auth_Scope=all-apis`), where the driver performs the exchange | -- | Token pass-through (`Auth_Flow=0` with `Auth_AccessToken`), where the caller supplies an OAuth token |
-| BigQuery | A service-account key (`OAuthMechanism=0` with `Email` and `KeyFilePath`, or `KeyFile` for the key inline). Application Default Credentials (`OAuthMechanism=3`), which falls back to the metadata server's default service account and so needs no key at all. Workload identity federation (`OAuthMechanism=4`). Service-account impersonation (`SAI_Email`, `SAI_Lifetime`, `SAI_Scopes`) | The key file, unless `KeyFile` has it inline or `OAuthMechanism=3` is used | -- |
-| Redshift | IAM with explicit keys (`IAM=1` with `AccessKeyID`, `SecretAccessKey`, optional `SessionToken`), a shared profile (`Profile`), or the instance role (`InstanceProfile=1`). The driver calls STS and requests cluster credentials itself | `Profile` reads a shared credentials file | The IdP token plugin, which Amazon states the calling application must generate |
-| SQLite | Nothing: the file is the database and the driver takes no credential | The database file itself | -- |
-| SAP HANA | User and password in the URL, authenticated with SCRAM-SHA-256 or SCRAM-PBKDF2-SHA256, the two methods the driver has (its `authentication` module holds those two). TLS is `hdbsqls://` with one trust option: `use_mozillas_root_certificates` (HANA Cloud), `tls_certificate_dir=<dir>` or `tls_certificate_env=<variable>` | The CA certificates for the two private-authority forms | SAML, JWT, X.509 client certificates and Kerberos: the driver has no method for them, as of 0.33 |
-| MongoDB | SCRAM (`authMechanism=SCRAM-SHA-256` or `SCRAM-SHA-1`, with `authSource`), which is the on-prem form and the one this engine is for. Workload identity (`authMechanism=MONGODB-OIDC` with `authMechanismProperties=ENVIRONMENT:k8s`, `azure` or `gcp`, the latter two with `TOKEN_RESOURCE`), where the driver mints the token from that environment itself | The projected service-account token for the `k8s` form, which Kubernetes mounts itself | `MONGODB-AWS` and `GSSAPI`: driver build features this binary does not enable, the first because it links the AWS SDK's credential stack. `MONGODB-OIDC` with no `ENVIRONMENT`, which needs a token callback the driver expects the application to supply. Each is refused naming the reason: at load for a literal connection string, at connect for a `vault:` or other spec. `MONGODB-X509` is set through the URI and needs no auth feature, but the driver's documentation demonstrates X.509 through a programmatic credential and no other way, so it is unproven here rather than supported |
+### PostgreSQL
+
+- In the connection string: User and password (`Uid`, `Pwd`). TLS client certificate through psqlodbc's `pqopt`, which forwards libpq's `sslmode`, `sslcert`, `sslkey`, `sslrootcert`
+- Needs a file mounted: The certificate, key and root CA
+- Not possible here: Kerberos and GSSAPI: libpq has `krbsrvname`, `gssencmode` and `gsslib`, but psqlodbc documents no keyword for them and demonstrates `pqopt` with the TLS set alone, so treat it as undocumented rather than available. Azure Database for PostgreSQL Entra auth -- see below
+
+### MariaDB, MySQL
+
+- In the connection string: User and password. TLS client certificate (`SSLCERT`, `SSLKEY`, `SSLCA`, `SSLVERIFY=1`). Absolute paths are required
+- Needs a file mounted: The certificate, key and CA
+
+### ClickHouse
+
+- In the connection string: User and password in the URL (`http[s]://user:password@host/db`)
+- Needs a file mounted: A private CA, and the client certificate and key of mutual TLS, named in the store's [`tls` section](configuration.md#clickhouse-store-tls)
+
+### SQL Server, Azure SQL, Synapse
+
+- In the connection string: User and password. Entra service principal (`Authentication=ActiveDirectoryServicePrincipal`, client id in `UID`, secret in `PWD`). Managed identity (`Authentication=ActiveDirectoryMsi`, with `UID` for a user-assigned identity). Kerberos (`Trusted_Connection=yes`)
+- Needs a file mounted: Nothing for the Entra forms. Kerberos needs an external ticket cache the driver does not create
+- Not possible here: An Entra ACCESS TOKEN. Microsoft documents no DSN or connection-string keyword for it: it is set through a connection attribute, and its buffer must outlive the connection handle, so a config-driven caller cannot supply it. Client certificates are documented for loopback connections alone, on SQL Server on Linux, not as a general login
+
+### Oracle
+
+- In the connection string: User and password. Nothing else: the ODBC keyword set has no auth parameter beyond these
+- Needs a file mounted: Wallet and TCPS, and Kerberos, are Oracle Net configuration in `tnsnames.ora` and `sqlnet.ora` found through `TNS_ADMIN`, so the credential is entirely out of band and the string has none of it
+
+### Snowflake
+
+- In the connection string: User and password. Key-pair JWT (`AUTHENTICATOR=SNOWFLAKE_JWT` with `PRIV_KEY_FILE`, plus `PRIV_KEY_FILE_PWD` for an encrypted key) -- the driver signs the assertion itself. OAuth client credentials (`AUTHENTICATOR=oauth_client_credentials` with `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET`, `OAUTH_TOKEN_REQUEST_URL`) -- the driver performs the exchange. Workload identity (`AUTHENTICATOR=workload_identity` with `WORKLOAD_IDENTITY_PROVIDER`), which needs no key file at all. A programmatic access token, which the driver's parameter list takes as `AUTHENTICATOR=programmatic_access_token` with `token` but the feature's guide describes putting it in the password
+- Needs a file mounted: The private key for the key-pair form
+- Not possible here: An OAuth token minted elsewhere (`AUTHENTICATOR=oauth` with `token`) -- that is a caller-supplied token, not a static credential
+
+### Databricks
+
+- In the connection string: A personal access token (`AuthMech=3`, `UID=token`, the token in `PWD`). OAuth machine-to-machine (`AuthMech=11`, `Auth_Flow=1`, with `Auth_Client_ID`, `Auth_Client_Secret` and `Auth_Scope=all-apis`), where the driver performs the exchange
+- Not possible here: Token pass-through (`Auth_Flow=0` with `Auth_AccessToken`), where the caller supplies an OAuth token
+
+### BigQuery
+
+- In the connection string: A service-account key (`OAuthMechanism=0` with `Email` and `KeyFilePath`, or `KeyFile` for the key inline). Application Default Credentials (`OAuthMechanism=3`), which falls back to the metadata server's default service account and so needs no key at all. Workload identity federation (`OAuthMechanism=4`). Service-account impersonation (`SAI_Email`, `SAI_Lifetime`, `SAI_Scopes`)
+- Needs a file mounted: The key file, unless `KeyFile` has it inline or `OAuthMechanism=3` is used
+
+### Redshift
+
+- In the connection string: IAM with explicit keys (`IAM=1` with `AccessKeyID`, `SecretAccessKey`, optional `SessionToken`), a shared profile (`Profile`), or the instance role (`InstanceProfile=1`). The driver calls STS and requests cluster credentials itself
+- Needs a file mounted: `Profile` reads a shared credentials file
+- Not possible here: The IdP token plugin, which Amazon states the calling application must generate
+
+### SQLite
+
+- In the connection string: Nothing: the file is the database and the driver takes no credential
+- Needs a file mounted: The database file itself
+
+### SAP HANA
+
+- In the connection string: User and password in the URL, authenticated with SCRAM-SHA-256 or SCRAM-PBKDF2-SHA256, the two methods the driver has (its `authentication` module holds those two). TLS is `hdbsqls://` with one trust option: `use_mozillas_root_certificates` (HANA Cloud), `tls_certificate_dir=<dir>` or `tls_certificate_env=<variable>`
+- Needs a file mounted: The CA certificates for the two private-authority forms
+- Not possible here: SAML, JWT, X.509 client certificates and Kerberos: the driver has no method for them
+
+### MongoDB
+
+- In the connection string: SCRAM (`authMechanism=SCRAM-SHA-256` or `SCRAM-SHA-1`, with `authSource`), which is the on-prem form and the one this engine is for. Workload identity (`authMechanism=MONGODB-OIDC` with `authMechanismProperties=ENVIRONMENT:k8s`, `azure` or `gcp`, the latter two with `TOKEN_RESOURCE`), where the driver mints the token from that environment itself
+- Needs a file mounted: The projected service-account token for the `k8s` form, which Kubernetes mounts itself
+- Not possible here: `MONGODB-AWS` and `GSSAPI`: driver build features this binary does not enable, the first because it links the AWS SDK's credential stack. `MONGODB-OIDC` with no `ENVIRONMENT`, which needs a token callback the driver expects the application to supply. Each is refused naming the reason: at load for a literal connection string, at connect for a `vault:` or other spec. `MONGODB-X509` is set through the URI and needs no auth feature, but the driver's documentation demonstrates X.509 through a programmatic credential and no other way, so it is unproven here rather than supported
 
 ### Forms that need a token minted per connection
 
@@ -218,19 +280,8 @@ resume past the `invalidate` a dropped collection ends a stream with.
 
 ## What is proven where
 
-The integration tests under `crates/fetcher/tests/integration/` run the dump
-and the tail through the driver: PostgreSQL and MariaDB through their ODBC
-drivers, ClickHouse over HTTP, MongoDB as a standalone server for the dump and
-the keyset tail and as a one-member replica set for the change stream. The
-ODBC suites start their database container per test, and the ClickHouse
-and MongoDB suites share the run's one server, each test on a table or
-dedicated database ([../testing.md](../testing.md)). Each tail proof inserts rows,
-ticks, stops, ticks again on a fresh driver over the same cursor store, and
-checks that every row landed once in key order and that the checkpoint after
-the first tick was the last acknowledged row's. SQL Server and Oracle have
-the same proof, gated on their operator-supplied driver being registered
-with the host's driver manager: absent the driver the test skips saying so,
-in CI as well, because the driver is a click-through licence no shared runner
-has. The dialect each needs is pinned by unit test regardless. CI and the release gate run the PostgreSQL and MariaDB ODBC proofs, where a missing driver fails the test instead of skipping it.
+The integration tests under `crates/fetcher/tests/integration/` run the dump and the tail through the driver: PostgreSQL and MariaDB through their ODBC drivers, ClickHouse over HTTP, MongoDB as a standalone server for the dump and the keyset tail and as a one-member replica set for the change stream. The ODBC suites start their database container per test, and the ClickHouse and MongoDB suites share the run's one server, each test on a table or dedicated database ([../testing.md](../testing.md)). Each tail proof inserts rows, ticks, stops, ticks again on a fresh driver over the same cursor store, and checks that every row landed once in key order and that the checkpoint after the first tick was the last acknowledged row's.
+
+SQL Server and Oracle have the same proof, gated on their operator-supplied driver being registered with the host's driver manager: absent the driver the test skips saying so, in CI as well, because the driver is a click-through licence no shared runner has. The dialect each needs is pinned by unit test regardless. CI and the release gate run the PostgreSQL and MariaDB ODBC proofs, where a missing driver fails the test instead of skipping it.
 
 SAP HANA runs by hand, as the module comment of `crates/fetcher/tests/e2e/hana.rs` sets out. Seven tests ran against SAP HANA Cloud over TLS with a password login: a probe and a refused wrong password, a tail resumed past rows that tie on the first key, a LOB over its batch cap, a nullable key refused and a coalesced one accepted, wide rows under a small byte budget, narrow rows followed by wide ones, and `SYS.AUDIT_LOG` paged one row at a time on a hashed key. A HANA Express container over plain `hdbsql://` ran earlier forms of the first four, before the nullable-key test and the hashed audit key existed. The Cloud audit log held one row when they ran, so the multi-row resume is proven on the test table and the audit view proves the query and its keys. Neither CI nor the release gate runs them. The tail statement, the type mapping and the URL decoding are unit tests.

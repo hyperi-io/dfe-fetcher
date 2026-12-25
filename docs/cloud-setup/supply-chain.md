@@ -14,11 +14,7 @@ takeover of the packages your organisation owns.
 
 ## Overview
 
-These three sources poll public, unauthenticated registry APIs. On each
-tick the fetcher pulls the full metadata document for every configured
-package and emits it, and downstream tooling computes deltas across ticks to
-detect unexpected publications, yanks, ownership changes, or commit-hash
-drift - the classic indicators of a hijacked package.
+These three sources poll public, unauthenticated registry APIs. On each tick the fetcher reads the metadata of every configured package and emits the records in the table below. Downstream tooling compares ticks to detect unexpected publications, yanks, ownership changes or commit-hash drift - the classic indicators of a hijacked package.
 
 | Source | Endpoint(s) | Record unit | Auth |
 | --- | --- | --- | --- |
@@ -31,9 +27,9 @@ keys, OAuth flows, or service accounts to provision. The one "setup" step is
 deciding which packages you own and listing them. Each source accepts an `api_url_override` so you can point at an internal mirror or a
 test server.
 
-The three sources are the shipped `pypi`, `crates_io` and `go_modules` profiles (`crates/fetcher/profiles/`), and each typed block below maps onto an instance of its profile at load. Missing packages are tolerated: a 404 for a configured name is an empty answer, not an error, and the other names still land. A 5xx or 429 on one name is retried with backoff. A name the registry refuses fails the tick, and the names after it are not fetched until it answers or is taken off the list. The Go source fetches at most
-100 versions' `.info` per module per tick, in list order, and a retracted
-version (a 404 on its `.info`) is left out of the row. The proxy's list is not in version order, so the versions past the 100 are not the oldest. A module with more is logged as a warning with the `skipped` count and the first 20 versions skipped, and counted in `dfe_fetcher_manifest_items_skipped_total`.
+The three sources are the shipped `pypi`, `crates_io` and `go_modules` profiles (`crates/fetcher/profiles/`) and each typed block below maps onto an instance of its profile at load. A 404 for a configured name is an empty answer and the other names still land. A 5xx or 429 on one name is retried with backoff. A name that still fails after the retries, or that the registry rejects, fails the tick. The names after it aren't fetched until it answers or is taken off the list.
+
+The Go source fetches at most 100 versions' `.info` per module per tick in list order. A retracted version (a 404 on its `.info`) is left out of the row. The proxy's list isn't in version order, so the versions past the 100 aren't the oldest. A module with more logs a warning with the `skipped` count and the first 20 versions skipped, and counts them in `dfe_fetcher_manifest_items_skipped_total`.
 
 ## Prerequisites
 
@@ -53,14 +49,16 @@ The registries do, however, ask consumers to be polite:
 
 | Registry | Operator expectation |
 | --- | --- |
-| PyPI | Set a descriptive User-Agent, and respect `ETag` / `X-Cache` so repeated requests hit the CDN. No hard edge rate limit is published, but PyPI may throttle or ban irresponsible consumers |
-| crates.io | A descriptive User-Agent is REQUIRED (a bare client UA like `reqwest/x` invites blocking). Limit to a maximum of 1 request per second. dfe-fetcher sends `dfe-fetcher (https://github.com/hyperi-io/dfe-fetcher)` |
-| Go module proxy | Public, no auth. The proxy receives module paths and versions and nothing else. Use `GOPRIVATE` upstream for truly private modules so they are never queried against the public mirror |
+| PyPI | A descriptive User-Agent. No published rate limit (heavy polling may be throttled or banned) |
+| crates.io | A descriptive User-Agent (required) and at most 1 request a second |
+| Go module proxy | None published |
+
+dfe-fetcher sends `dfe-fetcher (https://github.com/hyperi-io/dfe-fetcher)` as its User-Agent. The Go proxy receives module paths and versions and nothing else. Leave a private module off the list so its path never reaches the public mirror.
 
 ## Source-Side Setup
 
-There is nothing to provision on the registry side. You cannot (and need
-not) create an account or grant any access. "Source-side setup" here is
+There is nothing to provision on the registry side. You can't (and needn't)
+create an account or grant any access. "Source-side setup" here is
 purely the inventory step:
 
 1. List every package, crate, and module your organisation publishes to
@@ -136,6 +134,7 @@ Scalar fields follow the
 `DFE_FETCHER_SOURCES__<SOURCE>__<FIELD>` pattern (double underscores):
 
 ```bash
+DFE_FETCHER_INSTANCE_ID="supply-chain"    # required with more than one source
 DFE_FETCHER_SOURCES__PYPI__ENABLED="true"
 DFE_FETCHER_SOURCES__PYPI__TOPIC="pypi"
 
@@ -146,7 +145,7 @@ DFE_FETCHER_SOURCES__GO_MODULES__ENABLED="true"
 DFE_FETCHER_SOURCES__GO_MODULES__TOPIC="go_modules"
 ```
 
-The name lists (`packages`, `crates`, `modules`) are sequences and are cleanest to define in the config file. If you must set one through the environment, give the whole list as one value, e.g. `DFE_FETCHER_SOURCES__PYPI__PACKAGES="[scalo, hyperi-ci]"`. An indexed name such as `DFE_FETCHER_SOURCES__PYPI__PACKAGES__0` is read as a map and refused at load (`sources.pypi.packages: found a map, expected a sequence`). Prefer the config file for anything more than a couple of names.
+The name lists (`packages`, `crates`, `modules`) are sequences and are cleanest to define in the config file. If you must set one through the environment, give the whole list as one value, e.g. `DFE_FETCHER_SOURCES__PYPI__PACKAGES="[scalo, hyperi-ci]"`. An indexed name such as `DFE_FETCHER_SOURCES__PYPI__PACKAGES__0` is read as a map and rejected at load (`sources.pypi.packages: found a map, expected a sequence`). Prefer the config file for anything more than a couple of names.
 
 ### Secrets Manager
 
@@ -156,7 +155,7 @@ registry sources.
 
 ## Verification
 
-1. Confirm reachability with a manual request (substitute one of yours
+1. Confirm reachability with a manual request (substitute one of your
    package names):
 
    ```bash

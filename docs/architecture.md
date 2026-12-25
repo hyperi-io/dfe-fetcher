@@ -126,7 +126,7 @@ A reader is one of three types: `RestShape` for a REST profile, `DbShape` for a 
 
 | Dependency | Needed for | Swappable |
 |---|---|---|
-| Kafka | The default transport and, on Kubernetes, the dead-letter topic `dfe_fetcher_dlq` | Any broker the `kafka.brokers` list reaches. `output.type: grpc` drops it from the data path |
+| Kafka | The default transport and the default dead-letter topic `dfe_fetcher_dlq` | Any broker the `kafka.brokers` list reaches. `output.type: grpc` drops it from the data path |
 | A DFE service over gRPC | `output.type: grpc` or `both`, and route destinations | dfe-loader, a transform or the archiver, by endpoint |
 | Persistent volume | The cursor store, 1 GiB at `/var/lib/dfe-fetcher` | Any storage class. Without it every restart starts cold |
 | Secrets manager | Provider credentials, as `vault:<mount>/<path>:<key>` specs | OpenBao or Vault, an env var, a file or a literal. `aws:` specs are refused |

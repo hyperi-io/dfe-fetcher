@@ -16,7 +16,7 @@ What an SAP administrator configures so dfe-fetcher can read an OData V2 entity 
 
 One unit reads one OData V2 entity set as an event feed. Each tick asks for the rows whose timestamp property falls in the window, oldest first, and follows the server's own next link until there is none.
 
-SAP publishes no S/4HANA OData V2 entity set for the security audit log or for change documents. The SAP Business Accelerator Hub catalog (5702 entries read from `catalog.svc` on 2026-11-21) has no entry for it. A search of names, titles and short texts for audit, change document, change log and application log finds a deprecated OData V4 "Security Audit Log services" entry, and audit APIs for SAP BTP, IBP, SuccessFactors and Convergent Charging, which are other products. So the entity set is yours to pick: a released A2X API with a change timestamp, or a service your SAP team builds over the audit or change-document tables. The profile reads any of them the same way.
+SAP publishes no S/4HANA OData V2 entity set for the security audit log or for change documents. The SAP Business Accelerator Hub catalog (`catalog.svc`) has no entry for it. A search of names, titles and short texts for audit, change document, change log and application log finds a deprecated OData V4 "Security Audit Log services" entry, and audit APIs for SAP BTP, IBP, SuccessFactors and Convergent Charging, which are other products. So the entity set is yours to pick: a released A2X API with a change timestamp, or a service your SAP team builds over the audit or change-document tables. The profile reads any of them the same way.
 
 The source is the shipped `s4hana` profile (`crates/fetcher/profiles/s4hana.yaml`), configured as an instance under `sources.rest`. A second entity set is a second unit instantiated from the profile's `entity_set` endpoint.
 
@@ -31,7 +31,7 @@ Read access to the entity set is all it needs. dfe-fetcher sends GET and nothing
 | Path | Credential | Where it is created |
 | --- | --- | --- |
 | Basic | A communication user's name and password | Public cloud: Maintain Communication Users, then a communication system and arrangement ([SAP's guide](https://help.sap.com/doc/6ce62b6bdda340ffbeae3f138c3cb71b/SHIP/en-US/Set_Up_Authentication_for_SAP_S4HANA_Cloud_Extensions.pdf), section 3) |
-| OAuth2 client credentials | A client id and secret | SAP's pages for this flow did not load for us, so the token path below is unconfirmed. Community posts show `/sap/bc/sec/oauth2/token` on private cloud and on-premise (client registered in `SOAUTH2`), and `/sap/public/bc/sec/oauth2/token` on a public cloud `-api` host |
+| OAuth2 client credentials | A client id and secret | Token path not confirmed against SAP's documentation. Community posts show `/sap/bc/sec/oauth2/token` on private cloud and on-premise (client registered in `SOAUTH2`) and `/sap/public/bc/sec/oauth2/token` on a public cloud `-api` host |
 
 Set `vars.token_path` to whatever your system's OAuth details page shows. The exchange posts `grant_type`, `client_id`, `client_secret` and an optional `scope` as a form. Whether your system also wants the client credentials in a Basic header is not confirmed.
 
@@ -75,9 +75,9 @@ Rows land on `<topic>` tagged `<connection>.<unit>`.
 
 - The filter is `time_field ge <start> and time_field lt <end>`, both bounds cut to the second, so a row falls in exactly one window. `time_type: datetimeoffset` sends `datetimeoffset'2026-11-20T01:00:00Z'` and `datetime` sends `datetime'2026-11-20T01:00:00'`. Both literal forms are from the [OData V2 overview](https://www.odata.org/documentation/odata-version-2-0/overview/).
 - A window ends 5 minutes before now, and each tick reads 5 minutes back from its start. A row that becomes visible within `delay` plus `overlap` of its timestamp (10 minutes by default) is read, and the rows read twice arrive twice. A row that appears later is never read. Both 5 minutes are guesses, not measured against SAP, and the bound comes from working through the scheduler, not from a test with a late row. Set your system's own with `window: { delay: 20m, overlap: 20m }` on the instance.
-- Rows come back ordered by `time_field` then `key_field`. `key_field` has no default and must be unique per row, so rows with equal timestamps page in a fixed order. An instance without one does not bind.
+- Rows come back ordered by `time_field` then `key_field`. `key_field` has no default and must be unique per row, so rows with equal timestamps page in a fixed order. An instance without one doesn't bind.
 - A date-only property (an `Edm.DateTime` shown as a date) holds no time of day. Its rows fall in the window that contains midnight, so rows created after that window closed are never read. Use a time-of-day property.
-- A window that runs past 100 pages is read again in halves inside the same tick, down to one second, and a one-second window past that fails the tick. Delivery is at least once, so a window read again after a failed page or the page limit can deliver a row twice. Deduplicate downstream on `key_field`.
+- A window that runs past 100 pages is read again in halves inside the same tick (down to one second). A one-second window that still runs past 100 pages fails the tick. Delivery is at least once: a window read again after a failed page or the page limit can deliver a row twice. Deduplicate downstream on `key_field`.
 
 **Paging.** The server answers `{"d": {"results": [...], "__next": "<uri>"}}` while rows remain, and leaves `__next` out of the last page ([OData V2 JSON format](https://www.odata.org/documentation/odata-version-2-0/json-format/)). SAP Gateway builds the link with `$skiptoken` from Gateway 2.0 SP04 ([SAP Gateway feature overview](https://help.sap.com/saphelp_snc700_ehp04/helpdata/en/97/422751c639276ee10000000a445394/content.htm)).
 
@@ -109,7 +109,7 @@ dfe-fetcher only reads. Each tick is one call per page, so size `interval_secs` 
 3. Common failures.
    - `401` with `Logon failed`: wrong user, password or client. A 401 or 403 is never retried.
    - `404` on the entity set: the service is not active on the Gateway, or the name is wrong.
-   - `400` on the filter: the property is not filterable, or `time_type` does not match its OData type.
+   - `400` on the filter: the property isn't filterable or `time_type` doesn't match its OData type.
    - A tick failing with a host name from `__next`: see Reading a Window.
 
 ## References

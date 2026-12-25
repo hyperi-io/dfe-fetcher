@@ -18,14 +18,6 @@ incompleteness signal. The writer and a reference reassembler live in
 with `shape: dump` (a REST profile dump, a `sources.db` dump store, a
 `sources.file` dump unit).
 
-- [Frames](#frames)
-- [Fields](#fields)
-- [Sequence numbers](#sequence-numbers)
-- [Scope and topics](#scope-and-topics)
-- [Oversize rows](#oversize-rows)
-- [Consuming a snapshot](#consuming-a-snapshot)
-- [Metrics](#metrics)
-
 ## Frames
 
 | `kind` | When | Has |
@@ -73,15 +65,9 @@ example config), and a dropped row is never a hole.
 | `sources.db` dump store | one tick of one store | before the first row, likewise |
 | `sources.file` dump unit | one file | at the file's first row. Closed -- `end`, flush, checkpoint -- when the next file starts, so an idle tick publishes nothing and a bad file leaves the files before it complete and committed |
 
-A dump unit lands on a dedicated topic, `<topic>-<unit>` with the deployment's
-topic suffix appended (`_land` by default), so the stores of one connector
-never interleave. Incremental units land on `<topic>` plus the suffix. An
-instance that sets `topic_per_dump_unit: false` lands its dump units on
-`<topic>` as well, for a consumer that keeps one table per instance (the
-DFE engine compiles every `rest`, `db` and `file` instance that way, so such a
-source has one topic and one table), and `_source_fetcher` and `store` still tell the units apart. Two
-instances sharing a `topic` are told apart by `_source_fetcher`
-(`<connection>.<unit>`) and by `store`.
+A dump unit lands on a dedicated topic, `<topic>-<unit>` with the deployment's topic suffix appended (`_land` by default). The stores of one connector never interleave. Incremental units land on `<topic>` plus the suffix.
+
+An instance that sets `topic_per_dump_unit: false` lands its dump units on `<topic>` as well, for a consumer that keeps one table per instance. The DFE engine compiles every `rest`, `db` and `file` instance that way. `_source_fetcher` (`<connection>.<unit>`) and `store` still tell the units apart, and they tell apart two instances sharing a `topic`.
 
 An output route that names one destination stamps the rows it matches with
 that destination's `_source`, so they land in its table, and the dump's

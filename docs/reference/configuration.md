@@ -69,7 +69,7 @@ flowchart TB
         direction LR
         cli("<b>CLI flags</b><br/><span>highest</span>")
         env("<b>Env vars</b><br/><span>DFE_FETCHER_*</span>")
-        file("<b>Config file</b><br/><span>--config</span>")
+        file("<b>Config file</b><br/><span>--config or DFE_FETCHER_CONFIG</span>")
         defaults("<b>Defaults</b><br/><span>lowest</span>")
         cli ~~~ env ~~~ file ~~~ defaults
     end
@@ -104,11 +104,13 @@ flowchart TB
 
 The file is the one `--config` names, else the one `DFE_FETCHER_CONFIG` names. With neither, scalo's cascade stands in for the file: `.env` from the working directory, then `settings.<env>.yaml`, `settings.yaml` and `defaults.yaml` from the working directory, `./config/`, `/config/` and the user's config directory. A nested name reaches its key with either separator after the prefix (`DFE_FETCHER_SOURCES__AWS__REGION` and `DFE_FETCHER__SOURCES__AWS__REGION`), and an empty value counts as unset. The flat names `apply_flat_env` reads (`DFE_FETCHER_KAFKA_BROKERS` and the like) are applied last. The runtime's sections (`logger`, `metrics`, `memory`, `version_check`) come from the named file, or from scalo's cascade without one.
 
-Validation binds every profile, database and file instance, so a bad field fails the load with its path rather than the first tick. Every `credential_secret` and `private_key_secret` takes a secret reference (`vault:`, `env:` or `file:`), and a literal in one fails the load, on a disabled source too. Outside the profile grammar, a key inside one of the fetcher's sections of the `--config` file that neither the fetcher nor the scalo runtime reads fails the load, named by its dotted path. A top-level key that no section is called logs a warning and is otherwise ignored. Keys inside a section only scalo reads are not checked, the free-form `config` map of a listed service takes any key, and settings layered from the standard locations with no file named are not checked.
+Validation binds every profile, database and file instance. A bad field fails the load with its path rather than the first tick. Every `credential_secret` and `private_key_secret` takes a secret reference (`vault:`, `bao:`, `openbao:`, `env:` or `file:`) and a literal in one fails the load. So does a key in a listed service's `config` map that the service doesn't read. Both hold on a disabled source.
+
+Outside the profile grammar, a key inside one of the fetcher's sections of the named file that neither the fetcher nor the scalo runtime reads fails the load, named by its dotted path. A top-level key that no section is called logs a warning and is otherwise ignored. Keys inside a section only scalo reads aren't checked. With no file named this unread-key check is skipped and the rest of validation still runs.
 
 ## REST client TLS
 
-`rest_client.tls` is scalo's client TLS section, read by the clients of every REST source and every credential exchange, the AWS `AssumeRole` call to STS included. The URL's host is the name checked, so `server_name` is refused. A change needs a restart.
+`rest_client.tls` is scalo's client TLS section, read by the clients of every REST source and every credential exchange (the AWS `AssumeRole` call to STS included). The URL's host is the name checked, so `server_name` is rejected. A change needs a restart.
 
 The profile is `cnsa2`. While the client trusts only the stock OS roots and names no exception, it takes the `public-rest` exception (`signatures: public_pki`, `groups: x25519`), because public APIs serve RSA or P-256 chains and some offer only X25519 or P-256 key exchange. scalo logs the exception at startup. `cnsa2-strict` takes no exception.
 
@@ -123,7 +125,7 @@ rest_client:
 
 ## ClickHouse store TLS
 
-A `sources.db` entry on the `clickhouse` engine takes the same section as `tls`, for an `https://` connection string. The other engines read TLS from the connection string and refuse the section: MongoDB `tlsCAFile`, HANA `tls_certificate_dir` or `tls_certificate_env`, ODBC the driver's own option.
+A `sources.db` entry on the `clickhouse` engine takes the same section as `tls`, for an `https://` connection string. The other engines read TLS from the connection string and reject the section: MongoDB `tlsCAFile`, HANA `tls_certificate_dir` or `tls_certificate_env`, ODBC the driver's own option.
 
 ```yaml
 sources:
@@ -135,7 +137,7 @@ sources:
         ca_paths: [/etc/dfe-ca/ca.crt]
 ```
 
-The profile is `cnsa2`. While the client trusts only the stock OS roots and names no exception, it takes one named `clickhouse-public`: `signatures: public_pki`, then `groups: x25519, secp256r1`. ClickHouse 24.8 and 25.3 exchange keys on `secp256r1` alone over HTTPS. The client offers TLS 1.3 only.
+The profile is `cnsa2`. While the client trusts only the stock OS roots and names no exception, it takes one named `clickhouse-public`: `signatures: public_pki`, then `groups: x25519, secp256r1`. ClickHouse 24.8 and 25.3 exchange keys on `secp256r1` alone over HTTPS. The client offers TLS 1.3 alone unless an exception adds `versions: tls12`.
 
 A named CA drops that default, so an exception names what the server needs beyond `cnsa2`. A server matching two rows needs what both name:
 
@@ -149,7 +151,7 @@ A named CA drops that default, so an exception names what the server needs beyon
 | TLS 1.2 only, RSA chain | `versions: tls12`, `signatures: public_pki` |
 | TLS 1.2 only, P-256 chain | `versions: tls12`, `signatures: public_pki`, `groups: [secp256r1]` |
 
-`public_pki` does not cover a P-256 CA signing with SHA-384, which still fails. Over TLS 1.2 a P-256 server also has to sign the handshake with SHA-256. An OpenSSL server on its default signature list fails, and one set to `ECDSA+SHA256` connects.
+`public_pki` doesn't cover a P-256 CA that signs with SHA-384. That chain still fails. Over TLS 1.2 a P-256 server also has to sign the handshake with SHA-256. An OpenSSL server fails on its default signature list and connects when set to `ECDSA+SHA256`.
 
 ```yaml
 tls:
@@ -157,7 +159,7 @@ tls:
   exception: { name: old-clickhouse, reason: "our 25.3 cluster", groups: [secp256r1] }
 ```
 
-`SSL_CERT_FILE` or `SSL_CERT_DIR` in the environment replaces the OS roots and drops the default too. A store on a public CA then needs the public roots in that file or directory, and an exception naming the default's additions. An `info` line at the first such client names the variable. A `SSL_CERT_FILE` that is set but empty leaves no OS roots, so unset it instead: a client with no `ca_paths` then fails to build, and one with them trusts those alone.
+`SSL_CERT_FILE` or `SSL_CERT_DIR` in the environment replaces the OS roots and drops the default too. A store on a public CA then needs the public roots in that file or directory and an exception naming the default's additions. An `info` line at the first such client names the variable. An `SSL_CERT_FILE` that is set but empty leaves no OS roots. A client with no `ca_paths` then fails to build and one with them trusts those alone. Unset the variable instead.
 
 A `tls` section no client can be built from fails the load. So does one beside an `http://` URL, written as a literal or read from `env:`. A `vault:` or `file:` URL is checked at the first tick.
 
@@ -165,7 +167,7 @@ While a named CA file is missing, no reload is taken and the app keeps its last 
 
 ## ClickHouse read-only users
 
-The store sets `date_time_output_format=iso`, `session_timezone=UTC` and `output_format_json_quote_64bit_integers=0` on every query, so a `readonly = 1` user fails with `164 READONLY`. Use `readonly = 2`. From 25.8 a `readonly = 1` user also works with the first two values in its settings profile.
+The store sets `date_time_output_format=iso`, `session_timezone=UTC` and `output_format_json_quote_64bit_integers=0` on every query. A `readonly = 1` user fails with `164 READONLY`. Use `readonly = 2`. From 25.8 a `readonly = 1` user also works with the first two values in its settings profile.
 
 ## A private CA on Kubernetes
 
@@ -188,13 +190,13 @@ In production (`APP_ENV=production`) a `plaintext` or `sasl_plaintext` producer 
 
 ## What reloads
 
-The file is polled for a change every 5 s, or every `config_reload_secs` where that is longer. A reload that does not validate is refused and the running config kept.
+The file is polled for a change every 5 s, or every `config_reload_secs` where that is longer. A reload that doesn't validate is rejected and the running config is kept.
 
 Each source reads its filter, the routes, the topic suffix, the org, `unwrap_nested_json`, its batch bounds, the oversize policy and the memory brake once per tick. The scheduler re-reads the interval, the jitter and the `cursor` window settings. A reload that adds, removes or changes a source starts, stops or rebuilds that source as a restart would, its `env:` and `vault:` specs resolved first.
 
-A reload that changes `ingest` closes the listener and starts it again. One that adds, removes or changes a container extractor starts, stops or replaces that container, and one that changes `extractors.vector` or the topic suffix rebuilds the Vector extractor. A listener that cannot bind on a reload stops the process, as at startup, and so does a container runtime that cannot run for managed Vector.
+A reload that changes `ingest` closes the listener and starts it again. One that adds, removes or changes a container extractor starts, stops or replaces that container. One that changes `extractors.vector` or the topic suffix rebuilds the Vector extractor. A listener that can't bind stops the process at startup and on a reload. So does a container runtime that can't run for managed Vector.
 
-The outputs, the DLQ, the memory guard, the cursor store, `scheduler.max_concurrent_fetches`, `config_reload_secs` and the instance id are read once, so a change to them needs a restart. On Kubernetes the chart rolls the pod for any config edit outside the deployment contract's `hot_paths` (`crates/fetcher/src/deployment.rs`), so there most edits restart the pod whatever the process could have reloaded.
+These are read once and need a restart: the outputs, the DLQ, the memory guard, the cursor store, `metrics`, `rest_client`, `scheduler.max_concurrent_fetches`, `config_reload_secs` and the instance id. On Kubernetes the chart rolls the pod for any config edit outside the deployment contract's `hot_paths` (`crates/fetcher/src/deployment.rs`), so there most edits restart the pod whatever the process could have reloaded.
 
 ## Memory
 
@@ -205,4 +207,4 @@ The memory guard is the runtime's, set in the `memory` section.
 | `memory.limit_bytes` | `DFE_FETCHER_MEMORY_LIMIT_BYTES` | `0`, read from the cgroup |
 | `memory.pressure_threshold` | `DFE_FETCHER_MEMORY_PRESSURE_THRESHOLD` | `0.8` |
 
-A limit read that way is the cgroup's times `memory.cgroup_headroom`, `0.85` by default. Past the threshold `/readyz` fails, sources wait to fetch and `/ingest` answers `503`. A threshold outside 0 to 1 logs an error and takes `0.8`. A `buffer` section is ignored with a warning.
+A limit read that way is the cgroup's times `memory.cgroup_headroom` (`0.85` by default), capped at the cgroup's `memory.high`. With no cgroup limit it starts from system memory. Past the threshold `/readyz` fails, sources wait to fetch and `/ingest` answers `503`. A threshold at or below `0` or above `1` logs an error and takes `0.8`. A `buffer` section is ignored with a warning.

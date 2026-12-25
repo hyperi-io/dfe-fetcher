@@ -28,7 +28,11 @@ units that need it:
 - `https://graph.microsoft.com/.default` - the Entra ID audit feeds.
 - `https://api.loganalytics.io/.default` - Log Analytics queries.
 
-The source is the shipped `azure` profile (`crates/fetcher/profiles/azure.yaml`), and the `sources.azure` block below maps onto an instance of it at load. The Resource Manager units page on `nextLink`, the Graph units on `@odata.nextLink`, each as the API documents. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 fails that unit's part of the tick while the others are still read, with the API's `error.message` as the reason, and a tick that fails does not advance the fetch window. `activity_log` and the three Entra feeds filter on the tick's window. `defender` and `sentinel` send no time filter, so every tick lists the subscription's alerts or incidents again from the first page, up to the profile's 10 pages.
+The source is the shipped `azure` profile (`crates/fetcher/profiles/azure.yaml`) and the `sources.azure` block below maps onto an instance of it at load. The Resource Manager units page on `nextLink` and the Graph units on `@odata.nextLink`.
+
+A 429 or 5xx is retried with backoff (honouring `Retry-After`). A 401 or 403 is not retried inside the tick and holds back that service alone, with the API's `error.message` as the reason. It asks for the same window next tick while the others read on.
+
+`activity_log` and the three Entra feeds filter on the unit's window. `defender` and `sentinel` send no time filter. Every tick lists the subscription's alerts or incidents again from the first page (up to the profile's 10 pages).
 
 ## Prerequisites
 
@@ -93,7 +97,7 @@ tofu output -json | python3 gen-env.py > ../../.env
 The module provisions the subscription `Reader` role and nothing else, which covers
 `activity_log`, `defender`, and `sentinel`. For the Entra audit feeds you
 must add the Graph application permission and grant admin consent (the module
-does not do this, so run the manual step below or extend it):
+doesn't do this, so run the manual step below or extend it):
 
 ```bash
 # AuditLog.Read.All (application / Role) on Microsoft Graph
@@ -163,7 +167,7 @@ az ad app permission admin-consent --id <azure_client_id>
 
 ## dfe-fetcher Configuration
 
-The Azure source config fields are: `enabled`, `tenant_id`, `client_id`, `client_secret`, `credential_secret`, `subscription_id`, `interval_secs`, `services`, `connections`, `topic`, `management_url_override`, `graph_url_override`, `token_url_override`, `filter`. Each service entry is `{ name, config }`. `tenant_id`, `client_id` and a secret are required, and so is `subscription_id` when a Resource Manager unit (`activity_log`, `defender`, `sentinel`) is listed. An unknown service name is refused at load, naming `sources.azure`.
+The Azure source config fields are: `enabled`, `tenant_id`, `client_id`, `client_secret`, `credential_secret`, `subscription_id`, `interval_secs`, `services`, `connections`, `topic`, `management_url_override`, `graph_url_override`, `token_url_override`, `filter`. Each service entry is `{ name, config }`. `tenant_id`, `client_id` and a secret are required, and so is `subscription_id` when a Resource Manager unit (`activity_log`, `defender`, `sentinel`) is listed. An unknown service name is rejected at load, naming `sources.azure`.
 
 The Entra feeds are split into three distinct services, each with a separate
 source tag and cursor. There is intentionally no combined `entra_id`
@@ -240,7 +244,7 @@ sources:
 
 1. Credential check. The health check is the Management token exchange: a
    healthy result means the tenant, client id and secret are accepted, and a
-   refused exchange is a health error carrying the response. Exercise it via
+   rejected exchange is a health error carrying the response. Exercise it via
    the env-gated smoke test:
 
    ```bash
@@ -262,7 +266,7 @@ sources:
      propagated, or no events in the window.
    - A `log_analytics` service without `workspace_id` (a GUID) or `kql`, or
      a Resource Manager unit without `subscription_id`: the config is
-     refused at load, naming the field.
+     rejected at load, naming the field.
 
 ## Cost
 

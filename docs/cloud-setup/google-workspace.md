@@ -32,7 +32,9 @@ account and the Admin SDK API enablement are in **Google Cloud**, and the
 domain-wide-delegation scope grant is in the **Workspace Admin console**. The
 Admin console step is human-only - there is no IaC path for it.
 
-The source is the shipped `google_workspace` profile (`crates/fetcher/profiles/google_workspace.yaml`), and the `sources.google_workspace` block below maps onto an instance of it at load, one unit per configured application. The token is cached, minted again shortly before it expires, and shared by every unit. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 fails that unit's part of the tick while the others are still read, with the API's `error.message` as the reason, and a tick that fails does not advance the fetch window.
+The source is the shipped `google_workspace` profile (`crates/fetcher/profiles/google_workspace.yaml`) and the `sources.google_workspace` block below maps onto an instance of it at load (one unit per configured application). The token is cached, minted again shortly before it expires and shared by every unit.
+
+A 429 or 5xx is retried with backoff (honouring `Retry-After`). A 401 or 403 is not retried inside the tick and holds back that application alone, with the API's `error.message` as the reason. It asks for the same window next tick while the others read on.
 
 dfe-fetcher never writes, modifies, or deletes anything.
 
@@ -53,7 +55,7 @@ dfe-fetcher never writes, modifies, or deletes anything.
 | --- | --- | --- | --- |
 | Admin SDK API (Reports) | `admin/reports/v1/activity/users/all/applications/<app>` | n/a (API enabled on the GCP project) | Must be enabled on the host project or every call 403s |
 | Domain-wide delegation | `https://www.googleapis.com/auth/admin.reports.audit.readonly` | SA numeric client ID authorised in Admin console | Scope string must match EXACTLY |
-| Impersonated admin | `admin_email` (the JWT `sub`) | Workspace **Reports** administrator role | Logs belong to the domain, so the SA cannot read them without impersonating an admin |
+| Impersonated admin | `admin_email` (the JWT `sub`) | Workspace **Reports** administrator role | Logs belong to the domain, so the SA can't read them without impersonating an admin |
 
 All access is **read-only**. No write or admin scope is required.
 
@@ -134,7 +136,7 @@ Service names are Reports API `applicationName` values, such as `login`,
 `admin`, `drive`, `token`, `mobile`, `groups`, `groups_enterprise`,
 `calendar`, `chat`, `meet`, `chrome`, `keep`, `access_transparency`,
 `context_aware_access`. The profile lists the documented enum, and a name
-outside it is refused at load, naming `sources.google_workspace`. Each entry
+outside it is rejected at load, naming `sources.google_workspace`. Each entry
 produces records tagged `google_workspace.<name>`. Per-service config
 supports an optional `event_name` to filter to a single event.
 
@@ -193,11 +195,11 @@ sources:
     topic: "google_workspace"
 ```
 
-`credential_secret` resolves to the full service account JSON key as a string. Provide `credential_secret` or `service_account_key` (the secret wins when both are set), and `admin_email`. A block missing either is refused at load.
+`credential_secret` resolves to the full service account JSON key as a string. Provide `credential_secret` or `service_account_key` (the secret wins when both are set), and `admin_email`. A block missing either is rejected at load.
 
 ## Verification
 
-The health check is the delegated token exchange, so a healthy result proves the key and the delegation grant for the impersonated admin. It does not call the Reports API, so the admin's Reports privilege does not show until the first fetch (a `403`, below). The env-gated e2e tests in [`crates/fetcher/tests/e2e/smoke_remote.rs`](../../crates/fetcher/tests/e2e/smoke_remote.rs) exercise the live path. They are `#[ignore]`'d until the tenant side is provisioned, and read `GOOGLE_WORKSPACE_SA_KEY` (the key JSON or its path) or `GOOGLE_WORKSPACE_CREDENTIAL_SECRET`, `GOOGLE_WORKSPACE_ADMIN_EMAIL` and, optionally, `GOOGLE_WORKSPACE_CUSTOMER_ID`, `GOOGLE_WORKSPACE_API_URL` and `GOOGLE_WORKSPACE_TOKEN_URL` from the environment, with `.env-cloud` and then `.env` at the repo root loaded over it:
+The health check is the delegated token exchange, so a healthy result proves the key and the delegation grant for the impersonated admin. It doesn't call the Reports API, so the admin's Reports privilege doesn't show until the first fetch (a `403`, below). The env-gated e2e tests in [`crates/fetcher/tests/e2e/smoke_remote.rs`](../../crates/fetcher/tests/e2e/smoke_remote.rs) exercise the live path. They are `#[ignore]`'d until the tenant side is provisioned, and read `GOOGLE_WORKSPACE_SA_KEY` (the key JSON or its path) or `GOOGLE_WORKSPACE_CREDENTIAL_SECRET`, `GOOGLE_WORKSPACE_ADMIN_EMAIL` and, optionally, `GOOGLE_WORKSPACE_CUSTOMER_ID`, `GOOGLE_WORKSPACE_API_URL` and `GOOGLE_WORKSPACE_TOKEN_URL` from the environment, with `.env-cloud` and then `.env` at the repo root loaded over it:
 
 ```bash
 # Token exchange, then a login-activity fetch (an empty window is a valid pass):
@@ -207,7 +209,7 @@ cargo nextest run -p dfe-fetcher --test e2e --run-ignored only google_workspace_
 Common failures:
 
 - `401/403 unauthorized_client` on token exchange - scope in the Admin console
-  does not match `admin.reports.audit.readonly` exactly, or delegation has not
+  doesn't match `admin.reports.audit.readonly` exactly, or delegation has not
   propagated yet (wait up to 24h).
 - `403` on the Reports call - `admin_email` is not a Workspace admin, or lacks
   the Reports administrator privilege.

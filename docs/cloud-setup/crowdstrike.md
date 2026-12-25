@@ -32,11 +32,7 @@ and tell dfe-fetcher which region to use.
 
 The source is the shipped `crowdstrike` profile (`crates/fetcher/profiles/crowdstrike.yaml`), and the `sources.crowdstrike` block below maps onto an instance of it at load. The id query walks `offset` against `meta.pagination.total` and the entity lookup runs per batch of ids. Both calls are reads, so a 429 or 5xx on either is retried with backoff (honouring `Retry-After`), a refused exchange or a 401 or 403 ends the tick, and a tick that fails does not advance the fetch window. A missing client id or secret is refused at load, naming `sources.crowdstrike`.
 
-> **History.** CrowdStrike renamed "Detections" to "Alerts" and
-> introduced the Alerts API. The legacy `/detects/*` endpoints were
-> deprecated 2024-10-01 and decommissioned 2025-09-30. dfe-fetcher uses the
-> Alerts API (`/alerts/queries/alerts/v2` + `/alerts/entities/alerts/v2`),
-> which needs the **Alerts: Read** scope.
+> **History.** CrowdStrike renamed "Detections" to "Alerts" and decommissioned the legacy `/detects/*` endpoints. dfe-fetcher uses the Alerts API (`/alerts/queries/alerts/v2` and `/alerts/entities/alerts/v2`), which needs the **Alerts: Read** scope.
 
 ## Prerequisites
 

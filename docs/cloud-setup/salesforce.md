@@ -34,20 +34,15 @@ Services (each emits source tag `salesforce.<service>`):
 
 - `setup_audit_trail` - SOQL against `SetupAuditTrail`, admin config changes.
 - `login_history` - SOQL against `LoginHistory`, login events.
-- `event_log_file` - two-stage: SOQL lists `EventLogFile` rows in the window,
-  then each row's `LogFile` body is downloaded and parsed from CSV to one
-  record per line, with `_dfe_fetcher_event_type` / `_dfe_fetcher_log_date`
-  provenance fields added. Files are listed by `CreatedDate`, 200 a tick, and
-  the next tick resumes after the last one read. A tick that leaves files
-  waiting logs a warning, counts one in `dfe_fetcher_pages_truncated_total`
-  and doesn't advance the fetch window, so losing the unit's checkpoint file
-  meanwhile gives duplicates and skips no file. A daily file that Salesforce
-  delivers again covers the whole day with a new `CreatedDate`, so its records
-  arrive twice. Every unit reads up to five minutes behind now, so a row or
-  file visible within five minutes of its timestamp is read. One that becomes
-  visible later can be missed.
+- `event_log_file` - two-stage: SOQL lists `EventLogFile` rows in the window, then each row's `LogFile` body is downloaded and parsed from CSV to one record per line. Each record has `_dfe_fetcher_event_type` and `_dfe_fetcher_log_date` added.
 
-The source is the shipped `salesforce` profile (`crates/fetcher/profiles/salesforce.yaml`), and the `sources.salesforce` block below maps onto an instance of it at load. The SOQL units follow `nextRecordsUrl` until the API says `done`. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a refused exchange or a 401 or 403 fails that service's part of the tick while the others are still read, a log file that keeps failing fails the unit's tick, and a tick that fails does not advance the fetch window. An unknown service name or a missing credential is refused at load, naming `sources.salesforce`.
+Files are listed by `CreatedDate` (200 a tick) and the next tick resumes after the last one read. A tick that leaves files waiting logs a warning and adds one to `dfe_fetcher_pages_truncated_total`. The unit's window stays where it was. If the unit's checkpoint file is lost before the backlog clears, files are read twice and none is skipped. A daily file that Salesforce delivers again covers the whole day with a new `CreatedDate`, so its records arrive twice.
+
+Every unit's window ends at least five minutes before now. A row or file that becomes visible within five minutes of its timestamp is read. A later one can be missed.
+
+The source is the shipped `salesforce` profile (`crates/fetcher/profiles/salesforce.yaml`) and the `sources.salesforce` block below maps onto an instance of it at load. The SOQL units follow `nextRecordsUrl` until the API says `done`. An unknown service name or a missing credential is rejected at load, naming `sources.salesforce`.
+
+A 429 or 5xx is retried with backoff (honouring `Retry-After`). A 401 or 403 on a data call, or a log file that keeps failing, holds back that service alone. It asks for the same window next tick while the others read on. A rejected token exchange fails every service, because they share one token.
 
 ## Prerequisites
 
@@ -74,7 +69,7 @@ Salesforce API) - no `full` or write scope.
 
 There is no OpenTofu path for this source. Connected-app / external-client-app
 creation, certificate upload, and the pre-authorise / run-as policy are
-UI / CLI steps in Salesforce Setup, and the provider does not cover digital-signature
+UI / CLI steps in Salesforce Setup and the provider doesn't cover digital-signature
 config cleanly. Follow the manual steps below.
 
 > Spring '26 change: new orgs can no longer create classic **Connected Apps**
@@ -158,7 +153,7 @@ curl -s https://login.salesforce.com/services/oauth2/token \
 ```
 
 A success response has `access_token` and `instance_url`. `invalid_grant`
-on JWT usually means: the user is not pre-authorised (step 4), the cert does not
+on JWT usually means: the user is not pre-authorised (step 4), the cert doesn't
 match the key, or `aud` is wrong (must be `https://login.salesforce.com`, or
 `https://test.salesforce.com` for sandboxes).
 
@@ -232,7 +227,7 @@ Sandboxes: set `login_url: "https://test.salesforce.com"`. My Domain: token exch
 ## Verification
 
 1. **Health check.** The health check is the token exchange, and the
-   `instance_url` it answers is what every data call addresses. It does not
+   `instance_url` it answers is what every data call addresses. It doesn't
    exercise per-sObject read permissions.
 
 2. **Env-gated smoke tests.** Live tests live in [`crates/fetcher/tests/e2e/smoke_remote.rs`](../../crates/fetcher/tests/e2e/smoke_remote.rs), all `#[ignore]`'d. They read these from the environment, with `.env-cloud` and then `.env` at the repo root loaded over it: `SALESFORCE_CLIENT_ID` (required) plus one of `SALESFORCE_PRIVATE_KEY` / `SALESFORCE_PRIVATE_KEY_SECRET` (with `SALESFORCE_USERNAME`) or `SALESFORCE_CLIENT_SECRET` / `SALESFORCE_CREDENTIAL_SECRET`. Optional: `SALESFORCE_LOGIN_URL`, `SALESFORCE_API_VERSION`, `SALESFORCE_INSTANCE_URL`.
@@ -248,8 +243,7 @@ Sandboxes: set `login_url: "https://test.salesforce.com"`. My Domain: token exch
      `aud`/`login_url` (sandbox vs production).
    - SOQL `403`/`INVALID_TYPE`: integration user lacks the relevant
      read permission (e.g. View Event Log Files).
-   - `event_log_file` empty: log files are generated asynchronously - up to ~24h
-     for `Daily`, ~1h for `Hourly`. Tight windows see empty results.
+   - `event_log_file` empty: Salesforce publishes log files late (up to ~24h for `Daily` and ~1h for `Hourly`). Each file is read once it is published, so an empty result before then is expected.
 
 ## Cost
 
