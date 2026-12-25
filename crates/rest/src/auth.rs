@@ -3399,12 +3399,10 @@ mod tests {
         );
     }
 
-    /// A profile that names the mode and spells no scheme signs what the mode's
-    /// old name signed: Duo's version 2, byte for byte the vector the preset
-    /// produces. An instance written against `duo_hmac` has no block to carry,
-    /// so this is the whole of its compatibility.
+    /// A profile that names the mode and spells no scheme signs Duo's version 2,
+    /// byte for byte the vector the preset produces.
     #[tokio::test]
-    async fn an_unspelled_scheme_signs_what_the_old_mode_name_signed() {
+    async fn an_unspelled_scheme_signs_duo_v2() {
         let mode = build(
             &spec(&[AuthKind::Signature]),
             &InstanceAuth {

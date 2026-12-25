@@ -77,10 +77,8 @@ pub enum AuthKind {
     /// A keyed digest over a canonical string of the built request, in the
     /// digest, the canonical string and the placement the profile's
     /// [`SignatureSpec`] names. Duo's Admin API signing is the `duo_v5` and
-    /// `duo_v2` presets of it; `duo_hmac` is the old spelling of the mode, and
-    /// a profile on that spelling with no `signature` block signs the `duo_v2`
-    /// the name used to mean.
-    #[serde(alias = "duo_hmac")]
+    /// `duo_v2` presets of it, and a profile with no `signature` block signs
+    /// `duo_v2`.
     Signature,
     /// OAuth2 JWT-bearer grant (RFC 7523): an RS256 assertion signed with the
     /// instance's private key, exchanged for a cached access token.
@@ -720,13 +718,6 @@ impl SignatureSpec {
 
     /// The scheme in force: the preset's spec when one is named, this block
     /// when it spells a scheme out, and Duo's version 2 when it says nothing.
-    ///
-    /// The mode was spelled `duo_hmac` before the scheme became config, and
-    /// what it signed was Duo's version 2. A profile written against that name
-    /// has no block to read -- there was none to write -- so an unspelled
-    /// scheme means what the name used to mean, and such a profile binds and
-    /// signs as it did. Anything that names a preset or spells a scheme out,
-    /// the shipped `duo` profile included, is unaffected.
     #[must_use]
     pub fn effective(&self) -> Cow<'_, Self> {
         match self.preset {
@@ -2256,8 +2247,7 @@ pub(crate) fn signature_spec_issues(spec: &SignatureSpec) -> Vec<Issue> {
         }
         return issues;
     }
-    // A block that says nothing is the scheme the mode's old name carried; see
-    // `SignatureSpec::effective`.
+    // A block that says nothing signs `duo_v2`; see `SignatureSpec::effective`.
     if spec.unspelled() {
         return issues;
     }
@@ -4119,13 +4109,11 @@ endpoints:
     paginate: { strategy: none }
 "#;
 
-    /// An inline profile as it was written before the signing scheme became
-    /// config: the mode under its old name and no block, because there was
-    /// none to write.
-    const LEGACY_DUO: &str = r#"
+    /// An inline profile that names the `signature` mode and spells no scheme.
+    const UNSPELLED_SIGNATURE: &str = r#"
 base_url: "{{ vars.base_url }}"
 shape: incremental
-auth: { accepts: [duo_hmac] }
+auth: { accepts: [signature] }
 window: { format: epoch_millis, lookback: 1h }
 endpoints:
   - unit: authentication_logs
@@ -4138,16 +4126,13 @@ endpoints:
         scalo::yaml::from_str(yaml, "profile.yaml", scalo::yaml::Profile::Config).unwrap()
     }
 
-    /// The mode's old name still binds, and with no block to read it carries
-    /// the scheme that name used to mean rather than being refused for a
-    /// canonical string it was never able to write.
     #[test]
-    fn the_old_mode_name_with_no_block_is_the_scheme_it_used_to_carry() {
-        let profile = parse(LEGACY_DUO);
+    fn a_signature_profile_that_spells_no_scheme_binds_on_duo_v2() {
+        let profile = parse(UNSPELLED_SIGNATURE);
         assert_eq!(profile.auth.accepts, [AuthKind::Signature]);
         assert!(profile.validate().is_empty(), "{:?}", profile.validate());
 
-        let instance: RestInstance = scalo::yaml::from_str("profile: x\ntopic: t\nauth: { mode: duo_hmac, integration_key: DI, secret_key: env:SKEY }\n", "profile.yaml", scalo::yaml::Profile::Config)
+        let instance: RestInstance = scalo::yaml::from_str("profile: x\ntopic: t\nauth: { mode: signature, integration_key: DI, secret_key: env:SKEY }\n", "profile.yaml", scalo::yaml::Profile::Config)
         .unwrap();
         assert_eq!(instance.auth.mode, AuthKind::Signature);
         assert_eq!(instance.auth.key_id.as_deref(), Some("DI"));
@@ -4157,12 +4142,27 @@ endpoints:
         assert!(instance.signature(&profile).crypto_exemption().is_some());
     }
 
+    #[test]
+    fn duo_hmac_is_not_an_auth_mode() {
+        let profile = UNSPELLED_SIGNATURE.replace("[signature]", "[duo_hmac]");
+        let refused = [
+            scalo::yaml::from_str::<RestProfile>(&profile, "profile.yaml", scalo::yaml::Profile::Config)
+                .map(drop),
+            scalo::yaml::from_str::<RestInstance>("profile: x\ntopic: t\nauth: { mode: duo_hmac, key_id: DI, secret_key: env:SKEY }\n", "profile.yaml", scalo::yaml::Profile::Config)
+                .map(drop),
+        ];
+        for result in refused {
+            let message = result.expect_err("the mode is `signature`").to_string();
+            assert!(message.contains("unknown variant"), "{message}");
+        }
+    }
+
     /// Duo's version 2 puts a POST's body parameters on the line this grammar
     /// builds from the query, so the pairing is refused rather than signing
     /// every POST over a string Duo will not recompute.
     #[test]
     fn duo_v2_is_refused_on_a_unit_that_posts() {
-        let mut profile = parse(LEGACY_DUO);
+        let mut profile = parse(UNSPELLED_SIGNATURE);
         profile.endpoints[0].method = Some(Method::Post);
         let instance: RestInstance = scalo::yaml::from_str("profile: x\ntopic: t\nauth: { mode: signature, key_id: DI, secret_key: env:SKEY, signature_preset: duo_v2 }\n", "profile.yaml", scalo::yaml::Profile::Config)
         .unwrap();

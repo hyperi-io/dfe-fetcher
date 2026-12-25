@@ -223,9 +223,6 @@ mod tailer {
     use crate::FileSource;
     use crate::dump::glob_base;
 
-    /// How many runs left stopping are waited on at once.
-    const STOPS_AT_ONCE: usize = 32;
-
     /// Bytes the tailer reads from one file per pass (Vector's default).
     ///
     /// SHORTCUT: one pass sits between the tailer and the tick and a pass
@@ -682,10 +679,7 @@ mod tailer {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            let stopped: Vec<Stopped> = futures::stream::iter(pending)
-                .buffered(STOPS_AT_ONCE)
-                .collect()
-                .await;
+            let stopped = futures::future::join_all(pending).await;
             self.stopping
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1111,6 +1105,37 @@ mod tailer {
                 ended.iter().all(|graceful| *graceful),
                 "a tailer ended on a failed send, before joining its checkpoint writer: {ended:?}"
             );
+        }
+
+        /// Each stop here ends only once every other one is being waited on.
+        #[tokio::test]
+        async fn every_run_left_stopping_is_waited_on_at_once() {
+            const RUNS: usize = 100;
+            let dir = tempfile::TempDir::new().unwrap();
+            let spec = TailSpec {
+                include: vec![format!("{}/*.log", dir.path().display())],
+                data_dir: dir.path().join("state").display().to_string(),
+                ..TailSpec::default()
+            };
+            let tail = FileTail::new("logs", spec, Arc::new(NoLease)).unwrap();
+            let all = Arc::new(tokio::sync::Barrier::new(RUNS));
+            for _ in 0..RUNS {
+                let all = Arc::clone(&all);
+                let stopping = async move {
+                    all.wait().await;
+                    Stopped::default()
+                };
+                tail.stopping
+                    .lock()
+                    .unwrap()
+                    .push(stopping.boxed().shared());
+            }
+
+            let stopped = tokio::time::timeout(Duration::from_secs(5), tail.settle())
+                .await
+                .expect("a stop waited behind another");
+            assert_eq!(stopped.len(), RUNS);
+            assert_eq!(tail.stopping_runs(), 0);
         }
     }
 }

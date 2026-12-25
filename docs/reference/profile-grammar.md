@@ -440,12 +440,8 @@ parameters where this grammar signs the query, which nothing in the grammar can
 say, so `duo_v2` paired with a unit that POSTs is refused at load rather than
 signing every request over a string the provider will not recompute.
 
-`duo_hmac` is still read as the mode's name and `integration_key` as `key_id`,
-so an instance written against the earlier spelling binds unchanged. A PROFILE
-on the old spelling had no `signature` block to write, so one that names the
-mode and spells no scheme signs the `duo_v2` the name used to mean. Anything
-that names a preset or spells a scheme out -- the shipped `duo` profile
-included -- is unaffected.
+`integration_key` is read as `key_id`. A profile that names the `signature` mode
+and has no `signature` block signs `duo_v2`.
 
 Written out in full, `duo_v5` is:
 

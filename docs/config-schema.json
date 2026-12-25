@@ -4073,7 +4073,7 @@
           "const": "oauth2_client_credentials"
         },
         {
-          "description": "A keyed digest over a canonical string of the built request, in the\ndigest, the canonical string and the placement the profile's\n[`SignatureSpec`] names. Duo's Admin API signing is the `duo_v5` and\n`duo_v2` presets of it; `duo_hmac` is the old spelling of the mode, and\na profile on that spelling with no `signature` block signs the `duo_v2`\nthe name used to mean.",
+          "description": "A keyed digest over a canonical string of the built request, in the\ndigest, the canonical string and the placement the profile's\n[`SignatureSpec`] names. Duo's Admin API signing is the `duo_v5` and\n`duo_v2` presets of it, and a profile with no `signature` block signs\n`duo_v2`.",
           "type": "string",
           "const": "signature"
         },

@@ -3600,9 +3600,8 @@ $defs:
         A keyed digest over a canonical string of the built request, in the
         digest, the canonical string and the placement the profile's
         [`SignatureSpec`] names. Duo's Admin API signing is the `duo_v5` and
-        `duo_v2` presets of it; `duo_hmac` is the old spelling of the mode, and
-        a profile on that spelling with no `signature` block signs the `duo_v2`
-        the name used to mean.
+        `duo_v2` presets of it, and a profile with no `signature` block signs
+        `duo_v2`.
       type: string
       const: signature
     - description: |-
