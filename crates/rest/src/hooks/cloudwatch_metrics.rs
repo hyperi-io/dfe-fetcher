@@ -234,14 +234,19 @@ fn otlp_record(points: &[Point<'_>], stat: &str, region: &str) -> Result<Bytes> 
     }
     let metrics = grouped
         .into_values()
-        .map(|(d, data_points)| Metric {
-            name: d["MetricName"].as_str().unwrap_or_default().to_owned(),
-            description: String::new(),
-            unit: ucum(d.get("Unit").and_then(Value::as_str).unwrap_or("None")).to_owned(),
-            metadata: vec![kv("stat", stat)],
-            data: Some(metric::Data::Gauge(Gauge { data_points })),
+        .map(|(d, data_points)| {
+            let name = d["MetricName"].as_str().ok_or_else(|| {
+                Error::Decode("cloudwatch_metrics: a descriptor has no MetricName".to_owned())
+            })?;
+            Ok(Metric {
+                name: name.to_owned(),
+                description: String::new(),
+                unit: ucum(d.get("Unit").and_then(Value::as_str).unwrap_or("None")).to_owned(),
+                metadata: vec![kv("stat", stat)],
+                data: Some(metric::Data::Gauge(Gauge { data_points })),
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let request = ExportMetricsServiceRequest {
         resource_metrics: vec![ResourceMetrics {
             resource: Some(Resource {
@@ -313,6 +318,22 @@ mod tests {
         let defaults = super::queries(&ids[..1], &ctx(json!({}), vec![]));
         assert_eq!(defaults[0]["MetricStat"]["Period"], 300);
         assert_eq!(defaults[0]["MetricStat"]["Stat"], "Average");
+    }
+
+    #[test]
+    fn a_descriptor_with_no_metric_name_is_a_decode_error_in_otlp() {
+        let ids = vec![json!({"Namespace": "AWS/EC2", "Dimensions": []})];
+        let response = json!({"MetricDataResults": [
+            {"Id": "q0", "Timestamps": [1_709_424_000.0], "Values": [1.0]}
+        ]});
+        let refused = expand(
+            &serde_json::to_vec(&response).unwrap(),
+            &ctx(json!({"output_format": "otlp"}), ids),
+        );
+        assert!(
+            matches!(&refused, Err(Error::Decode(reason)) if reason.contains("MetricName")),
+            "{refused:?}"
+        );
     }
 
     #[test]
