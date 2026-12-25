@@ -176,23 +176,29 @@ impl ContainerExtractor {
         }
     }
 
-    /// Kill a container that ran past its timeout: the container itself, then
-    /// the runtime client, whose exit closes the stdout pipe.
+    /// Kill a container that ran past its timeout.
+    ///
+    /// The runtime client is left to exit by itself, which it does once the
+    /// container has been removed: killed any sooner, it leaves behind a
+    /// container the runtime was still creating.
     async fn kill_container(&self, child: &mut Child) {
         warn!(
             name = %self.config.name,
             timeout_secs = self.config.timeout_secs.unwrap_or_default(),
             "Container timed out, killing it"
         );
-        let container_name = self.container_name();
-        if let Err(e) = Command::new(self.runtime_cmd())
-            .args(["kill", &container_name])
-            .output()
-            .await
-        {
-            warn!(name = %self.config.name, error = %e, "Could not run the container runtime to kill the container");
+        let container = self.container_name();
+        tokio::select! {
+            biased;
+            _ = child.wait() => return,
+            () = runtime::keep_killing(self.runtime_cmd(), &container) => {}
         }
-        let _ = child.start_kill();
+        if tokio::time::timeout(STOP_GRACE, child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.start_kill();
+        }
     }
 
     /// Deliver one stdout line, counting it received only once it is
@@ -967,6 +973,38 @@ esac
                 .unwrap_or_else(|_| panic!("{mode:?} {communication:?}: the run never ends"));
 
             ended.unwrap_or_else(|e| panic!("{mode:?} {communication:?}: {e}"));
+        }
+    }
+
+    /// A run that times out before the runtime has created its container ends
+    /// only once the container has been created and killed, so none is left.
+    #[tokio::test]
+    async fn a_timed_out_container_is_killed_though_it_is_created_late() {
+        let runtime = r#"case "$1" in
+  run) (sleep 3; touch created) & wait; echo $$ > pid; exec sleep 3600 ;;
+  kill) [ -f pid ] && kill -9 "$(cat pid)" && rm created ;;
+esac
+"#;
+        for communication in [Communication::Http, Communication::Stdout] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = ContainerExtractorConfig {
+                timeout_secs: Some(1),
+                communication,
+                ..default_container_config()
+            };
+            let ext = extractor_under(dir.path(), runtime, None, CancellationToken::new(), config);
+
+            let run = tokio::time::timeout(Duration::from_secs(20), ext.run_scheduled())
+                .await
+                .unwrap_or_else(|_| panic!("{communication:?}: the run never ends"));
+
+            let err = run.expect_err("a timed-out run fails");
+            assert!(err.to_string().contains("timed out"), "{err}");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert!(
+                !dir.path().join("created").exists(),
+                "{communication:?}: the container is left"
+            );
         }
     }
 

@@ -190,11 +190,17 @@ async fn test_scheduled_container_outputs_json_lines() {
 #[ignore = "requires Docker runtime"]
 async fn test_container_timeout_kills_process() {
     let name = format!("sleepy-{}", std::process::id());
-    let _cleanup = RemoveOnDrop(format!("dfe-fetcher-{name}"));
+    let container = format!("dfe-fetcher-{name}");
+    let _cleanup = RemoveOnDrop(container.clone());
     let started = Started::new(test_container_config(
         &name,
         &alpine_image(),
-        Some(vec!["sleep".to_string(), "50".to_string()]),
+        // The next run is told to stop, which `sleep` as PID 1 ignores for 10 s.
+        Some(vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "trap exit TERM; sleep 50 & wait".to_string(),
+        ]),
         Some(2),
         PullPolicy::IfNotPresent,
     ));
@@ -202,6 +208,7 @@ async fn test_container_timeout_kills_process() {
         .counted("dfe_fetcher_extractor_runs_total", ("status", "error"), 1)
         .await;
     started.stop().await;
+    assert_eq!(holder(&container), None);
 }
 
 #[tokio::test]

@@ -19,8 +19,8 @@ use tracing::warn;
 use super::lines::{BoundedLines, Line};
 use crate::error::{Error, Result};
 
-/// Pause before a container that is still up is asked to stop again: the
-/// runtime finds nothing to stop until it has created the container.
+/// Pause before a container that is still up is stopped or killed again: the
+/// runtime can do neither until it has created the container.
 const STOP_AGAIN: Duration = Duration::from_secs(1);
 
 /// Longest stderr line passed on, and a longer one is discarded to its newline.
@@ -135,6 +135,32 @@ pub(super) async fn keep_stopping(runtime: &str, container: &str) -> ! {
             .await;
         if let Err(e) = stopped {
             warn!(container = %container, error = %e, "Could not run the container runtime to stop the container");
+        }
+        tokio::time::sleep(STOP_AGAIN).await;
+    }
+}
+
+/// Kill `container`, again and again until the runtime has killed it.
+pub(super) async fn keep_killing(runtime: &str, container: &str) {
+    let mut warned = false;
+    loop {
+        let killed = Command::new(runtime)
+            .args(["kill", container])
+            .kill_on_drop(true)
+            .output()
+            .await;
+        let error = match killed {
+            Ok(out) if out.status.success() => return,
+            Ok(out) => String::from_utf8_lossy(&out.stderr).trim_end().to_owned(),
+            Err(e) => e.to_string(),
+        };
+        if !warned {
+            warn!(
+                container = %container,
+                error = %error,
+                "Could not kill the container, trying each second until it has gone"
+            );
+            warned = true;
         }
         tokio::time::sleep(STOP_AGAIN).await;
     }
