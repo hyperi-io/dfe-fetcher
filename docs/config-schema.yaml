@@ -3424,6 +3424,7 @@ $defs:
           lookback: 3600s
           delay: null
           overlap: null
+          retention: null
       probe:
         description: The health-check request, when the API has a cheap one.
         anyOf:
@@ -4230,6 +4231,15 @@ $defs:
           that became visible up to this long after its window closed is read
           by the next tick, which also delivers the rows it saw before a second
           time.
+        anyOf:
+        - $ref: "#/$defs/DurationText"
+        - type: "null"
+        default: null
+      retention:
+        description: |-
+          How far back the provider still serves records. Set it only where the
+          provider refuses a request for older ones: a unit further behind starts
+          here, and the span it skipped is logged and counted when it next reads.
         anyOf:
         - $ref: "#/$defs/DurationText"
         - type: "null"

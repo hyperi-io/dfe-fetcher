@@ -377,6 +377,12 @@ pub trait RowSource: Send + Sync {
         std::time::Duration::ZERO
     }
 
+    /// How far back the provider still serves records, when it refuses a
+    /// request for older ones. No window starts before now minus this.
+    fn window_retention(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// The rows of one unit for one tick.
     fn rows<'a>(&'a self, tick: TickCtx<'a>) -> RowStream<'a>;
 

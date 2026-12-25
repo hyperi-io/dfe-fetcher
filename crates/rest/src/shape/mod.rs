@@ -1410,8 +1410,8 @@ impl<'a> Tick<'a> {
     /// A ceiling with more to fetch is counted. A unit that reads the
     /// window fails on it: the rows past the ceiling belong to THIS window,
     /// so the driver reads it again in narrower halves rather than skipping
-    /// them, and the scheduler advances the window only on a successful
-    /// tick. A dump fails too, so its snapshot never closes on part of the
+    /// them, and the scheduler moves the unit on only once it has read the
+    /// whole window. A dump fails too, so its snapshot never closes on part of the
     /// store. A unit that reads no window is the provider's current state
     /// and is cut short.
     fn advance(&self, stage: Stage<'a>, page: &Page<'a>) -> Result<Option<PageState>> {
@@ -1673,6 +1673,10 @@ impl RowSource for RestShape {
             .overlap
             .as_ref()
             .map_or(std::time::Duration::ZERO, |overlap| overlap.0)
+    }
+
+    fn window_retention(&self) -> Option<std::time::Duration> {
+        self.bound.window.retention.map(|retention| retention.0)
     }
 
     // SHORTCUT: pages are requested one at a time per unit and a connection's

@@ -1227,6 +1227,10 @@ pub struct WindowSpec {
     /// by the next tick, which also delivers the rows it saw before a second
     /// time.
     pub overlap: Option<DurationText>,
+    /// How far back the provider still serves records. Set it only where the
+    /// provider refuses a request for older ones: a unit further behind starts
+    /// here, and the span it skipped is logged and counted when it next reads.
+    pub retention: Option<DurationText>,
 }
 
 /// An instance's own `delay` and `overlap`, over the profile's: how long
@@ -1253,6 +1257,22 @@ impl InstanceWindow {
     }
 }
 
+impl WindowSpec {
+    /// Why the block leaves no window to fetch: every start is moved up past
+    /// every end.
+    #[must_use]
+    pub(crate) fn issue(&self) -> Option<Issue> {
+        let of = |d: Option<DurationText>| d.map_or(Duration::ZERO, |d| d.0);
+        let retention = self.retention?.0;
+        (retention <= of(self.delay) + of(self.overlap)).then(|| {
+            Issue::new(
+                "window.retention",
+                "must be longer than `delay` and `overlap` together, or no window is left to fetch",
+            )
+        })
+    }
+}
+
 impl Default for WindowSpec {
     fn default() -> Self {
         Self {
@@ -1261,6 +1281,7 @@ impl Default for WindowSpec {
             lookback: DurationText(Duration::from_secs(3600)),
             delay: None,
             overlap: None,
+            retention: None,
         }
     }
 }
@@ -2656,6 +2677,7 @@ impl RestProfile {
     #[must_use]
     pub fn validate(&self) -> Vec<Issue> {
         let mut issues = Vec::new();
+        issues.extend(self.window.issue());
         issues.extend(base_url_issue("base_url", &self.base_url));
         issues.extend(allow_host_issues("allow_hosts", &self.allow_hosts));
         if self.auth.accepts.is_empty() {
@@ -5737,6 +5759,32 @@ units: { assets: { query: { fields: "id,alive" } }, nope: {} }
             "a body-reading lookup pager needs a page-bounded decoder: {:?}",
             streamed.validate()
         );
+    }
+
+    /// A retention no longer than the delay and the overlap leaves no window,
+    /// so it is refused in a profile and once an instance has set its own.
+    #[test]
+    fn a_retention_that_leaves_no_window_is_refused() {
+        let with = |window: &str| parse(&GITHUB.replace("lookback: 1h }", window)).validate();
+        assert_eq!(with("lookback: 1h, retention: 7d }"), Vec::new());
+        assert_eq!(with("lookback: 1h, retention: 3m, delay: 2m }"), Vec::new());
+        let issues = with("lookback: 1h, retention: 3m, delay: 2m, overlap: 1m }");
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].field, "window.retention");
+
+        let profile = parse(&GITHUB.replace("lookback: 1h }", "lookback: 1h, retention: 1d }"));
+        let bound = |overlap: &str| {
+            let instance: RestInstance = scalo::yaml::from_str(
+                &format!("profile: github\ntopic: t\nauth: {{ mode: bearer, token: t }}\nvars: {{ api_url: \"https://a.example\", org: o }}\nwindow: {{ overlap: {overlap} }}\n"),
+                "instance.yaml",
+                scalo::yaml::Profile::Config,
+            )
+            .unwrap();
+            bound::bind(&profile, &instance, "github").map(drop)
+        };
+        bound("1h").unwrap();
+        let refused = bound("1d").unwrap_err().to_string();
+        assert!(refused.contains("window.retention"), "{refused}");
     }
 
     /// A unit may render the window in its own format, and a row spec may

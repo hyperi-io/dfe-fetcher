@@ -41,7 +41,7 @@ use scalo::memory::MemoryGuard;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use dfe_fetcher_core::batch::{AccumulateConfig, Batcher, Lease, Tenancy, Trigger};
 use dfe_fetcher_core::checkpoint::{
     CHECKPOINT_CURSOR_VERSION, Checkpoint, CheckpointValue, CursorStore,
@@ -238,6 +238,20 @@ impl<'a> UnitStamps<'a> {
     }
 }
 
+/// What one tick did, a unit at a time.
+#[derive(Debug, Default)]
+pub struct TickOutcome {
+    /// Everything the tick emitted.
+    pub report: TickReport,
+    /// The units whose window was read whole and whose rows are all
+    /// acknowledged, so their positions may pass it.
+    pub read: Vec<Arc<str>>,
+    /// The units that failed.
+    pub failed: Vec<Arc<str>>,
+    /// The first failure, or [`Error::Shutdown`] when the tick was stopped.
+    pub error: Option<Error>,
+}
+
 /// One connection of one source, as the scheduler ticks it.
 pub struct Driver {
     shape: Box<dyn RowSource>,
@@ -251,9 +265,6 @@ pub struct Driver {
     memory_guard: Arc<MemoryGuard>,
     lease: Arc<dyn Lease>,
     checkpoints: Option<Arc<dyn CursorStore>>,
-    /// Where each unit has read to, past the start of a window held for
-    /// another unit's cap.
-    read_to: parking_lot::Mutex<HashMap<String, DateTime<Utc>>>,
     metrics: Arc<Metrics>,
     /// When rows dropped over `max_record_bytes` were last warned of.
     oversize_warned_at: std::sync::atomic::AtomicU64,
@@ -288,7 +299,6 @@ impl Driver {
             lease: Arc::new(GuardLease(Arc::clone(&parts.memory_guard))),
             memory_guard: parts.memory_guard,
             checkpoints: parts.checkpoints,
-            read_to: parking_lot::Mutex::default(),
             metrics: parts.metrics,
             oversize_warned_at: std::sync::atomic::AtomicU64::new(0),
             shutdown: parts.shutdown,
@@ -319,6 +329,16 @@ impl Driver {
     #[must_use]
     pub fn window_delay(&self) -> Duration {
         self.shape.window_delay()
+    }
+
+    /// How far back a window may start, or `None` where the provider sets no
+    /// limit. The overlap read before every window counts against it.
+    #[must_use]
+    pub fn window_retention(&self) -> Option<Duration> {
+        let overlap = self.shape.window_overlap();
+        self.shape
+            .window_retention()
+            .map(|retention| retention.saturating_sub(overlap))
     }
 
     /// Stop what the shape runs in the background and wait for it to finish.
@@ -861,21 +881,42 @@ fn row_key_at(payload: &[u8], pointer: &str) -> Option<String> {
 }
 
 impl Driver {
-    /// Run one scheduled tick: every unit of the shape in turn, each
-    /// streamed, emitted and checkpointed inside the tick, and the report
-    /// of what was emitted. `window` is the scheduler's; a dump unit ignores
-    /// it. A report with `capped` set leaves the window for the next tick, and
-    /// the units that did read it all start that tick where they stopped.
+    /// [`run_units`](Self::run_units) with every unit over the one `window`.
     ///
     /// # Errors
     ///
-    /// Every unit is attempted, and each failed unit is counted once in
-    /// `dfe_fetcher_api_errors_total`. The first unit's error is returned once
-    /// the rest have run, and [`Error::Shutdown`] returns at once.
+    /// The first unit's error, once the rest have run, or [`Error::Shutdown`]
+    /// at once.
     pub async fn run_tick(&self, window: Option<&FetchWindow>) -> Result<TickReport> {
+        let outcome = self.run_units(|_| window.cloned()).await;
+        match outcome.error {
+            Some(e) => Err(e),
+            None => Ok(outcome.report),
+        }
+    }
+
+    /// Run one scheduled tick: every unit of the shape in turn over the window
+    /// `window_of` gives it, each streamed, emitted and checkpointed inside the
+    /// tick. A dump unit is given none.
+    ///
+    /// Every unit is attempted, and each failed unit is counted once in
+    /// `dfe_fetcher_api_errors_total`. A shutdown ends the tick at once.
+    pub async fn run_units<F>(&self, window_of: F) -> TickOutcome
+    where
+        F: Fn(&UnitSpec) -> Option<FetchWindow>,
+    {
+        let mut outcome = TickOutcome::default();
         let (version, config) = self.config_snapshot();
+        let rules = match self.rules_for(version, &config) {
+            Ok(rules) => rules,
+            Err(e) => {
+                outcome.failed = self.units().iter().map(|u| Arc::clone(&u.name)).collect();
+                outcome.error = Some(e);
+                return outcome;
+            }
+        };
         let settings = TickSettings {
-            rules: self.rules_for(version, &config)?,
+            rules,
             topic_suffix: config.topic_suffix().to_owned(),
             org: Arc::from(config.stamped_org()),
             unwrap_nested_json: config.unwrap_nested_json,
@@ -887,21 +928,12 @@ impl Driver {
                 .unwrap_or(config.accumulate),
             oversize: config.oversize,
         };
-        let mut total = TickReport::default();
-        let mut first_error: Option<Error> = None;
-        let mut read = HashMap::new();
         for unit in self.shape.units() {
-            let unit_window = window.filter(|_| !unit.is_dump()).map(|w| {
-                let read_to = self.read_to.lock().get(&*unit.name).copied();
-                FetchWindow {
-                    start: read_to.map_or(w.start, |at| at.clamp(w.start, w.end)),
-                    end: w.end,
-                }
-            });
-            match self.run_unit(unit, unit_window.as_ref(), &settings).await {
+            let window = (!unit.is_dump()).then(|| window_of(unit)).flatten();
+            match self.run_unit(unit, window.as_ref(), &settings).await {
                 Ok(report) => {
-                    if let Some(w) = unit_window.filter(|_| !report.capped) {
-                        read.insert(unit.name.to_string(), w.end);
+                    if !report.capped {
+                        outcome.read.push(Arc::clone(&unit.name));
                     }
                     info!(
                         source = self.name,
@@ -912,9 +944,12 @@ impl Driver {
                         flushes = report.flushes,
                         "unit tick complete"
                     );
-                    total.absorb(report);
+                    outcome.report.absorb(report);
                 }
-                Err(Error::Shutdown) => return Err(Error::Shutdown),
+                Err(Error::Shutdown) => {
+                    outcome.error = Some(Error::Shutdown);
+                    return outcome;
+                }
                 Err(e) => {
                     // The one count of a failure, whatever shape raised it.
                     metrics::counter!(
@@ -926,28 +961,23 @@ impl Driver {
                     if unit.is_dump() {
                         metrics::counter!(metric_names::SNAPSHOTS_TOTAL, "store" => unit.store(&self.connection_id), "status" => "aborted").increment(1);
                     }
-                    warn!(source = self.name, unit = %unit.name, error = %e, "unit tick failed; the connection's cursor will not advance");
-                    first_error.get_or_insert(e);
+                    warn!(source = self.name, unit = %unit.name, error = %e, "unit tick failed; the unit stays where it had read to");
+                    outcome.failed.push(Arc::clone(&unit.name));
+                    outcome.error.get_or_insert(e);
                 }
             }
         }
-        match first_error {
-            Some(e) => Err(e),
-            None => {
-                *self.read_to.lock() = if total.capped { read } else { HashMap::new() };
-                Ok(total)
-            }
-        }
+        outcome
     }
 
     /// Run one unit over `window`, loading its checkpoint afresh for each run.
     ///
-    /// The window is read from `window_overlap` before its start. A windowed run that stops at the unit's page ceiling is run again over
-    /// the earlier half of its window and then the later half, halving down
-    /// to one second, so the unit covers the whole window inside this tick
-    /// and the connection's other units never fetch it twice. A window that
-    /// cannot be halved further returns the ceiling, which fails the tick and
-    /// holds the cursor where it is.
+    /// The window is read from `window_overlap` before its start. A windowed
+    /// run that stops at the unit's page ceiling is run again over the earlier
+    /// half of its window and then the later half, halving down to one second,
+    /// so the unit covers the whole window inside this tick. A window that
+    /// cannot be halved further returns the ceiling, which fails the unit and
+    /// leaves it where it was.
     ///
     /// # Errors
     ///

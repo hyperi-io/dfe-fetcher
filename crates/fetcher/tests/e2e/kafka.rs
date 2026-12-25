@@ -226,6 +226,7 @@ async fn test_e2e_cursor_drives_fetch_window() {
         last_fetch_records: 50,
         updated_at: Utc::now(),
         api_cursor: None,
+        units: std::collections::BTreeMap::new(),
         version: 1,
     };
     store.set(key, &cursor).await.unwrap();
@@ -254,6 +255,7 @@ async fn test_e2e_cursor_drives_fetch_window() {
         last_fetch_records: 30,
         updated_at: Utc::now(),
         api_cursor: None,
+        units: std::collections::BTreeMap::new(),
         version: 1,
     };
     store.set(key, &cursor2).await.unwrap();

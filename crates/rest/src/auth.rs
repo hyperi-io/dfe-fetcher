@@ -2523,7 +2523,7 @@ impl CredentialSource for Minting<'_> {
 /// The error travels whole as the cause so [`credential_error`] hands back the
 /// same one the scheme raised, rather than a status flattened into a string.
 /// Nothing here marks a failure worth signing again: the TICK is the retry unit,
-/// because the scheduler runs a failed tick over the same window, and a second
+/// because the scheduler runs a failed unit over the same window, and a second
 /// backoff inside one request would only lengthen how long one mint holds a
 /// mode's renewal gate.
 fn signing_failure(error: Error) -> SignError {

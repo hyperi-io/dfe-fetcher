@@ -16,11 +16,13 @@
 //! - Concurrency limiting across all sources
 //! - Graceful shutdown with in-flight fetch completion
 
-use std::collections::{BTreeSet, HashMap};
+mod positions;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -33,8 +35,10 @@ use crate::driver::Driver;
 use crate::error::Error;
 use crate::metrics::Metrics;
 use crate::permit::TickPermit;
-use dfe_fetcher_core::{FetchWindow, SourceMaturity};
+use dfe_fetcher_core::{SourceMaturity, UnitSpec, metric_names};
 use scalo::secrets::CredentialError;
+
+use self::positions::{Bounds, UnitWindow};
 
 /// How long a driver gets to stop what it runs: at shutdown, and before a
 /// rebuilt source's new driver starts, so a file tailer's last checkpoint is
@@ -268,9 +272,10 @@ impl Scheduler {
                 }
             }
 
-            // The last failed attempt's window. A reload respawns only a
-            // source whose settings changed, so a frozen window survives one.
-            let mut retry: Option<FetchWindow> = None;
+            // The window of each unit that failed on the last tick. A reload
+            // respawns only a source whose settings changed, so a frozen window
+            // survives one.
+            let mut failed: BTreeMap<Arc<str>, UnitWindow> = BTreeMap::new();
 
             loop {
                 // Compute interval from CURRENT config (hot-reloaded)
@@ -309,48 +314,60 @@ impl Scheduler {
                 };
                 let next_tick = Duration::from_secs(base_secs + jitter);
 
-                // Read cursor to compute fetch window. Lowering
-                // `default_window_hours` mid-freeze narrows the retry --
-                // raising it does not widen it.
-                let window = match build_fetch_window(
+                // Read the cursor to compute each unit's window. Lowering
+                // `default_window_hours` mid-freeze narrows a retry -- raising
+                // it does not widen it.
+                let units = || {
+                    let windowed = driver.units().iter().filter(|unit| !unit.is_dump());
+                    windowed.map(|unit| &unit.name)
+                };
+                let Ok(cursor) = read_cursor(
                     cursor_store.as_deref(),
                     &cursor_key,
+                    units().map(|unit| &**unit),
                     max_span,
-                    retry.as_ref().map(|failed| Retry {
-                        start: failed.start,
-                        span: (failed.end - failed.start).min(max_span),
-                    }),
                     config.cursor.on_missing_cursor,
                     &metrics,
                     &source_log,
                 )
                 .await
-                {
-                    Ok(window) => settled(&window, Utc::now(), driver.window_delay()),
-                    // Logged, debounced by cause, where it is built.
-                    Err(_) => {
-                        metrics.inc_fetches_error_for(label);
-                        drop(permit);
-                        if wait_for_next_tick(&shutdown, next_tick, label).await {
-                            break;
-                        }
-                        continue;
+                else {
+                    // Logged, debounced by cause, where it is refused.
+                    metrics.inc_fetches_error_for(label);
+                    drop(permit);
+                    if wait_for_next_tick(&shutdown, next_tick, label).await {
+                        break;
                     }
+                    continue;
                 };
+                let bounds = Bounds {
+                    now: Utc::now(),
+                    max_span,
+                    delay: driver.window_delay(),
+                    retention: driver.window_retention(),
+                };
+                let windows: BTreeMap<Arc<str>, UnitWindow> = units()
+                    .map(|unit| {
+                        let window = bounds.plan(cursor.as_ref(), unit, failed.get(unit));
+                        (Arc::clone(unit), window)
+                    })
+                    .collect();
 
                 debug!(
                     source = label,
                     cursor_key,
-                    window_start = %window.start,
-                    window_end = %window.end,
-                    window_hours = (window.end - window.start).num_seconds() as f64 / 3600.0,
-                    retry = retry.is_some(),
+                    window_start = ?windows.values().map(|w| w.window.start).min(),
+                    window_end = ?windows.values().map(|w| w.window.end).max(),
+                    retrying = failed.len(),
                     "Fetch started"
                 );
 
                 let fetch_start = std::time::Instant::now();
-                match permit.run(Box::pin(driver.run_tick(Some(&window)))).await {
-                    Ok(report) => {
+                let window_of = |unit: &UnitSpec| Some(windows.get(&unit.name)?.window.clone());
+                let outcome = permit.run(Box::pin(driver.run_units(window_of))).await;
+                let report = &outcome.report;
+                match &outcome.error {
+                    None => {
                         let fetch_duration = fetch_start.elapsed();
                         let fetch_duration_ms = fetch_duration.as_millis();
                         metrics.record_fetch_duration(label, fetch_duration);
@@ -375,39 +392,16 @@ impl Scheduler {
                                 "Fetch completed -- no new records in window"
                             );
                         }
-
-                        // The driver has awaited every acknowledgement inside
-                        // run_tick, so the window is safe to advance past. One a
-                        // unit left at its cap is held at its start, since a lost
-                        // item checkpoint falls back to it.
-                        retry = None;
-                        let end = if report.capped {
-                            window.start
-                        } else {
-                            window.end
-                        };
-                        write_cursor(
-                            cursor_store.as_deref(),
-                            &cursor_key,
-                            &FetchWindow { end, ..window },
-                            total_records,
-                            &metrics,
-                        )
-                        .await;
                     }
                     // Shutdown is not a fetch failure; counting it as a
                     // network error would alert on every rollout.
-                    Err(Error::Shutdown) => {
+                    Some(Error::Shutdown) => {
                         metrics.record_fetch_duration(label, fetch_start.elapsed());
                         info!(source = label, "Fetch stopped for shutdown");
                     }
-                    Err(e) => {
+                    Some(e) => {
                         let fetch_duration = fetch_start.elapsed();
                         metrics.record_fetch_duration(label, fetch_duration);
-
-                        // The next attempt covers this window again: wider
-                        // could not fit, and a slid lookback would skip its start.
-                        retry = Some(window.clone());
 
                         // Per tick, because the throttle ratio's denominator is ticks.
                         let code = e.api_error_code();
@@ -423,6 +417,41 @@ impl Scheduler {
                         );
                     }
                 }
+
+                // A unit's rows are all acknowledged by the time the driver calls
+                // it read, so its position may pass its window. A unit that failed,
+                // was stopped or left items at its cap stays where it was.
+                let mut positions: BTreeMap<String, DateTime<Utc>> = windows
+                    .iter()
+                    .map(|(unit, planned)| (unit.to_string(), planned.position))
+                    .collect();
+                let mut moved = false;
+                for unit in &outcome.read {
+                    let Some(planned) = windows.get(unit) else {
+                        continue;
+                    };
+                    moved = true;
+                    positions.insert(unit.to_string(), planned.window.end);
+                    report_expired(label, unit, planned);
+                }
+                let (end, ahead) = positions::split(positions).unwrap_or_else(|| {
+                    // A source of dumps alone has no window to hold it back.
+                    let tick = bounds.plan(cursor.as_ref(), "", None);
+                    (tick.window.end, BTreeMap::new())
+                });
+                if moved || outcome.error.is_none() {
+                    write_cursor(
+                        cursor_store.as_deref(),
+                        &cursor_key,
+                        end,
+                        ahead,
+                        report.rows,
+                        &metrics,
+                    )
+                    .await;
+                }
+                failed = windows;
+                failed.retain(|unit, _| outcome.failed.contains(unit));
 
                 drop(permit);
 
@@ -809,16 +838,6 @@ impl<'a> SourceLog<'a> {
     }
 }
 
-/// The window of the last failed attempt, as the next attempt reads it.
-#[derive(Debug, Clone, Copy)]
-struct Retry {
-    /// Where the failed window started: the cold start's own position until a
-    /// cursor exists.
-    start: chrono::DateTime<Utc>,
-    /// Its width, never wider than the configured span.
-    span: chrono::Duration,
-}
-
 /// Why a tick has no cursor to resume from.
 enum NoCursor {
     /// No store, or nothing stored for the key: a new source, or a cursor lost
@@ -828,9 +847,8 @@ enum NoCursor {
     ReadFailed(String),
 }
 
-/// Build a `FetchWindow` from the cursor store, falling back to `now -
-/// max_span` or refusing the tick, as `on_missing` says, when there is no
-/// cursor to resume from.
+/// The cursor a source resumes from, or `None` for a cold start that looks
+/// back `max_span`, as `on_missing` allows.
 ///
 /// A missing cursor is told apart by why. None stored, or no store at all, is
 /// a cold start: counted in `dfe_fetcher_cursor_cold_start_total{source}` and
@@ -841,38 +859,32 @@ enum NoCursor {
 /// `dfe_fetcher_cursor_read_failures_total{source}` and logged at ERROR,
 /// debounced to one log per `REPEAT_LOG_EVERY_MS`.
 ///
-/// A window running on from a cursor is at most `max_span` wide, or the
-/// `retry` width when the last attempt failed, so a tick that fails is retried
-/// over a window no wider than the one that failed. A cold start that failed
-/// is retried from the failed window's start rather than a lookback slid on
-/// with the clock, which would leave that window's first records behind.
-///
-/// When a cursor is found, records its age (seconds since `last_fetch_end`)
-/// as `dfe_fetcher_cursor_age_seconds` for staleness monitoring.
+/// When a cursor is found, records the age of the oldest position among
+/// `units`, the windowed ones the source has now, as
+/// `dfe_fetcher_cursor_age_seconds` for staleness monitoring.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Cursor`], logged at ERROR at most once per
 /// `REPEAT_LOG_EVERY_MS` for each cause, when the cursor read fails, or when
 /// there is no cursor and `on_missing` is [`MissingCursor::Refuse`].
-async fn build_fetch_window(
+async fn read_cursor(
     store: Option<&dyn CursorStore>,
     cursor_key: &str,
+    units: impl Iterator<Item = &str>,
     max_span: chrono::Duration,
-    retry: Option<Retry>,
     on_missing: MissingCursor,
     metrics: &Metrics,
     source: &SourceLog<'_>,
-) -> Result<FetchWindow, Error> {
-    let now = Utc::now();
-    let span = retry.map_or(max_span, |r| r.span);
+) -> Result<Option<CursorValue>, Error> {
     let source_prefix = source.name;
 
     let missing = match store {
         None => NoCursor::ColdStart("no cursor store is available"),
         Some(store) => match store.get(cursor_key).await {
             Ok(Some(cursor)) => {
-                let age_secs = (now - cursor.last_fetch_end).num_seconds().max(0) as f64;
+                let oldest = positions::oldest(&cursor, units);
+                let age_secs = (Utc::now() - oldest).num_seconds().max(0) as f64;
                 debug!(
                     cursor_key,
                     last_end = %cursor.last_fetch_end,
@@ -889,7 +901,7 @@ async fn build_fetch_window(
                     "Cursor details"
                 );
                 metrics.set_cursor_age(source_prefix, age_secs);
-                return Ok(window_from(cursor.last_fetch_end, span, now));
+                return Ok(Some(cursor));
             }
             Ok(None) => NoCursor::ColdStart("no cursor is stored"),
             Err(e) => NoCursor::ReadFailed(e.to_string()),
@@ -938,13 +950,7 @@ async fn build_fetch_window(
                     cursor_key, cause, "Cursor cold start: fetching the default lookback window"
                 );
             }
-            Ok(match retry {
-                Some(failed) => window_from(failed.start, span, now),
-                None => FetchWindow {
-                    start: now - max_span,
-                    end: now,
-                },
-            })
+            Ok(None)
         }
         MissingCursor::Refuse => {
             let refused = Error::Cursor(format!(
@@ -962,47 +968,36 @@ async fn build_fetch_window(
     }
 }
 
-/// The window from `start` at most `span` wide and ending no later than `now`.
-///
-/// The one-second floor stops a degenerate span pinning the window at its
-/// start for good. A start ahead of the clock -- a clock step, a cursor file
-/// copied from another host -- gives an empty window, not an inverted one.
-fn window_from(
-    start: chrono::DateTime<Utc>,
-    span: chrono::Duration,
-    now: chrono::DateTime<Utc>,
-) -> FetchWindow {
-    let end = start
-        .checked_add_signed(span.max(chrono::Duration::seconds(1)))
-        .unwrap_or(chrono::DateTime::<Utc>::MAX_UTC)
-        .min(now)
-        .max(start);
-    FetchWindow { start, end }
-}
-
-/// `window` ending no later than `now - delay`, the newest moment the
-/// provider has published everything up to. Empty rather than inverted when
-/// it starts after that moment.
-fn settled(
-    window: &FetchWindow,
-    now: chrono::DateTime<Utc>,
-    delay: std::time::Duration,
-) -> FetchWindow {
-    let end = chrono::Duration::from_std(delay)
-        .map_or(window.start, |delay| window.end.min(now - delay))
-        .max(window.start);
-    FetchWindow {
-        start: window.start,
-        end,
+/// Log and count the span `unit` skipped because its provider no longer serves
+/// it. Called once the unit has read past it, so a unit refused for weeks says
+/// so once.
+fn report_expired(source: &str, unit: &str, planned: &UnitWindow) {
+    let expired = planned.expired();
+    if expired <= chrono::Duration::zero() {
+        return;
     }
+    let skipped_secs = expired.num_seconds();
+    metrics::histogram!(metric_names::WINDOW_EXPIRED_SECONDS, "source" => source.to_owned(), "unit" => unit.to_owned())
+        .record(skipped_secs as f64);
+    warn!(
+        source,
+        unit,
+        skipped_from = %planned.position,
+        skipped_to = %planned.window.start,
+        skipped_secs,
+        "Records skipped: the provider no longer serves them. \
+         Counted in dfe_fetcher_window_expired_seconds"
+    );
 }
 
-/// Write cursor after a successful fetch. Logs warning on failure but does
-/// not propagate the error -- cursor failures must not block the pipeline.
+/// Write where the source's units have read to: `end`, the oldest of them, and
+/// `units`, the ones past it. Logs warning on failure but does not propagate
+/// the error -- cursor failures must not block the pipeline.
 async fn write_cursor(
     store: Option<&dyn CursorStore>,
     cursor_key: &str,
-    window: &FetchWindow,
+    end: DateTime<Utc>,
+    units: BTreeMap<String, DateTime<Utc>>,
     records: u64,
     metrics: &Metrics,
 ) {
@@ -1010,10 +1005,11 @@ async fn write_cursor(
 
     let value = CursorValue {
         cursor_key: cursor_key.to_string(),
-        last_fetch_end: window.end,
+        last_fetch_end: end,
         last_fetch_records: records,
         updated_at: Utc::now(),
         api_cursor: None,
+        units,
         version: 1,
     };
 
@@ -1022,21 +1018,15 @@ async fn write_cursor(
             metrics.inc_cursor_writes();
             debug!(
                 cursor_key,
-                end = %window.end,
+                end = %end,
+                units_ahead = value.units.len(),
                 records,
                 "Cursor position written"
-            );
-            tracing::trace!(
-                cursor_key,
-                window_start = %window.start,
-                window_end = %window.end,
-                records,
-                "Cursor write details"
             );
         }
         Err(e) => {
             metrics.inc_cursor_write_failures();
-            warn!(cursor_key, error = %e, end = %window.end, "Cursor write failed -- position not persisted");
+            warn!(cursor_key, error = %e, end = %end, "Cursor write failed -- position not persisted");
         }
     }
 }
@@ -1055,10 +1045,12 @@ mod tests {
     use crate::metrics::recorded::Recorder;
     use crate::pipeline::PipelineState;
     use dfe_fetcher_core::checkpoint::CheckpointValue;
-    use dfe_fetcher_core::{RowSource, RowStream, SourceMaturity, TickCtx, UnitShape, UnitSpec};
+    use dfe_fetcher_core::{
+        FetchWindow, RowSource, RowStream, SourceMaturity, TickCtx, UnitShape, UnitSpec,
+    };
 
     /// Build a test config with zero jitter for deterministic assertions.
-    fn test_config_no_jitter() -> crate::config::Config {
+    pub(super) fn test_config_no_jitter() -> crate::config::Config {
         let mut cfg = crate::config::Config::default();
         cfg.scheduler.jitter_percent = 0;
         cfg
@@ -1355,6 +1347,43 @@ mod tests {
     #[test]
     fn test_jitter_zero_base() {
         assert_eq!(calculate_jitter(0, 10), 0);
+    }
+
+    /// The last failed attempt of the one unit [`build_fetch_window`] plans for.
+    struct Retry {
+        start: chrono::DateTime<Utc>,
+        span: chrono::Duration,
+    }
+
+    /// The window a tick of a one-unit source is asked for.
+    async fn build_fetch_window(
+        store: Option<&dyn CursorStore>,
+        cursor_key: &str,
+        max_span: chrono::Duration,
+        retry: Option<Retry>,
+        on_missing: MissingCursor,
+        metrics: &Metrics,
+        source: &SourceLog<'_>,
+    ) -> Result<FetchWindow, Error> {
+        let units = std::iter::once("unit");
+        let cursor = read_cursor(
+            store, cursor_key, units, max_span, on_missing, metrics, source,
+        )
+        .await?;
+        let failed = retry.map(|r| UnitWindow {
+            position: r.start,
+            window: FetchWindow {
+                start: r.start,
+                end: r.start + r.span,
+            },
+        });
+        let bounds = Bounds {
+            now: Utc::now(),
+            max_span,
+            delay: Duration::ZERO,
+            retention: None,
+        };
+        Ok(bounds.plan(cursor.as_ref(), "unit", failed.as_ref()).window)
     }
 
     /// The window a tick builds under the default `lookback` cold start.
@@ -1672,6 +1701,7 @@ mod tests {
                 last_fetch_records: 0,
                 updated_at: Utc::now(),
                 api_cursor: None,
+                units: std::collections::BTreeMap::new(),
                 version: 1,
             }),
             fail_next: AtomicBool::new(true),
@@ -1817,6 +1847,7 @@ mod tests {
             last_fetch_records: 50,
             updated_at: Utc::now(),
             api_cursor: None,
+            units: std::collections::BTreeMap::new(),
             version: 1,
         };
         store.set("test.key", &cursor).await.unwrap();
@@ -1842,7 +1873,7 @@ mod tests {
 
     /// Seed a cursor store with a position, so a window can be built from a
     /// known `last_fetch_end`.
-    async fn seed_cursor(
+    pub(super) async fn seed_cursor(
         store: &crate::cursor::file::FileCursorStore,
         key: &str,
         last_end: chrono::DateTime<Utc>,
@@ -1853,6 +1884,7 @@ mod tests {
             last_fetch_records: 0,
             updated_at: Utc::now(),
             api_cursor: None,
+            units: std::collections::BTreeMap::new(),
             version: 1,
         };
         store.set(key, &cursor).await.unwrap();
@@ -2616,15 +2648,10 @@ mod tests {
         assert!(hung.log.lock().unwrap().is_empty());
     }
 
-    /// Spawn a paced source over a cursor store seeded at `last_end` (empty
-    /// when `None`), whose shape records each window and fails its first
-    /// `fail_ticks` ticks and whose provider publishes `delay` behind the
-    /// clock. Returns the windows the shape saw and the store, after
-    /// `intervals` one-second ticks.
     /// Let the paused clock's due ticks run to their next sleep: a cursor
     /// write finishes on the blocking pool in real time, so the source task
     /// is yielded to until the store has nothing pending.
-    async fn settle(store: &crate::cursor::file::FileCursorStore) {
+    pub(super) async fn settle(store: &crate::cursor::file::FileCursorStore) {
         // Bounded so a write that never lands fails the test instead of hanging it.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -2642,6 +2669,11 @@ mod tests {
         }
     }
 
+    /// Spawn a paced source over a cursor store seeded at `last_end` (empty
+    /// when `None`), whose shape records each window and fails its first
+    /// `fail_ticks` ticks and whose provider publishes `delay` behind the
+    /// clock. Returns the windows the shape saw and the store, after
+    /// `intervals` one-second ticks.
     async fn run_recorded_ticks(
         last_end: Option<chrono::DateTime<Utc>>,
         fail_ticks: u64,
@@ -3249,7 +3281,7 @@ mod tests {
             end: Utc::now(),
         };
         // Must not panic, must not touch metrics
-        write_cursor(None, "some.key", &window, 42, &metrics).await;
+        write_cursor(None, "some.key", window.end, BTreeMap::new(), 42, &metrics).await;
 
         assert_eq!(
             recorder.counters(&[
@@ -3274,7 +3306,15 @@ mod tests {
             start: Utc::now() - chrono::Duration::hours(1),
             end: Utc::now(),
         };
-        write_cursor(Some(&store), "source.test", &window, 7, &metrics).await;
+        write_cursor(
+            Some(&store),
+            "source.test",
+            window.end,
+            BTreeMap::new(),
+            7,
+            &metrics,
+        )
+        .await;
 
         assert_eq!(
             recorder.counter("dfe_fetcher_cursor_writes_total", &[]),
@@ -3305,7 +3345,15 @@ mod tests {
         let span = chrono::Duration::hours(1);
         let first =
             lookback_window(Some(&store), "source.paced", span, None, &metrics, "test").await;
-        write_cursor(Some(&store), "source.paced", &first, 10_000, &metrics).await;
+        write_cursor(
+            Some(&store),
+            "source.paced",
+            first.end,
+            BTreeMap::new(),
+            10_000,
+            &metrics,
+        )
+        .await;
         let second =
             lookback_window(Some(&store), "source.paced", span, None, &metrics, "test").await;
 

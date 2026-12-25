@@ -3851,7 +3851,8 @@
             "step": null,
             "lookback": "3600s",
             "delay": null,
-            "overlap": null
+            "overlap": null,
+            "retention": null
           }
         },
         "probe": {
@@ -4763,6 +4764,18 @@
         },
         "overlap": {
           "description": "How far before the window's start every tick reads again. A record\nthat became visible up to this long after its window closed is read\nby the next tick, which also delivers the rows it saw before a second\ntime.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DurationText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "retention": {
+          "description": "How far back the provider still serves records. Set it only where the\nprovider refuses a request for older ones: a unit further behind starts\nhere, and the span it skipped is logged and counted when it next reads.",
           "anyOf": [
             {
               "$ref": "#/$defs/DurationText"

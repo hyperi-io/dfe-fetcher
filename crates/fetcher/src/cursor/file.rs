@@ -387,6 +387,7 @@ mod tests {
             last_fetch_records: 10,
             updated_at: Utc::now(),
             api_cursor: None,
+            units: std::collections::BTreeMap::new(),
             version: 1,
         }
     }

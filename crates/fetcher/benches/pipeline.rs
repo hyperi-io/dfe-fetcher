@@ -177,6 +177,7 @@ fn bench_file_cursor_set_get(c: &mut Criterion) {
         last_fetch_records: 42,
         updated_at: chrono::Utc::now(),
         api_cursor: None,
+        units: std::collections::BTreeMap::new(),
         version: 1,
     };
 

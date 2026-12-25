@@ -34,6 +34,9 @@ pub const MANIFEST_ITEMS_SKIPPED_TOTAL: &str = "dfe_fetcher_manifest_items_skipp
 /// Event windows split in two because a unit hit `max_pages` inside them, by
 /// `source` and `unit`.
 pub const WINDOWS_NARROWED_TOTAL: &str = "dfe_fetcher_windows_narrowed_total";
+/// The span a unit skipped because its provider no longer serves records that
+/// old, once each time, by `source` and `unit`.
+pub const WINDOW_EXPIRED_SECONDS: &str = "dfe_fetcher_window_expired_seconds";
 /// Tail pages that came back full (`limit` rows), by `source` and `unit`;
 /// a tick ends after `max_pages_per_tick` of them.
 pub const TAIL_PAGES_FULL_TOTAL: &str = "dfe_fetcher_tail_pages_full_total";
@@ -73,6 +76,7 @@ pub const ALL: &[&str] = &[
     PAGES_TRUNCATED_TOTAL,
     MANIFEST_ITEMS_SKIPPED_TOTAL,
     WINDOWS_NARROWED_TOTAL,
+    WINDOW_EXPIRED_SECONDS,
     TAIL_PAGES_FULL_TOTAL,
     RECORDS_FETCHED_TOTAL,
     BYTES_FETCHED_TOTAL,

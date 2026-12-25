@@ -182,7 +182,8 @@ resource "azurerm_role_assignment" "fetcher_reader" {
 #
 # Permissions (application, not delegated):
 #   Office 365 Management API (c5393580-f805-4401-95e8-94b7a6ef2fc2):
-#     - ActivityFeed.Read (594c1fb6-4f81-4475-ae41-0c394909246c)
+#     - ActivityFeed.Read    (594c1fb6-4f81-4475-ae41-0c394909246c)
+#     - ActivityFeed.ReadDlp (4807a72c-ad38-4250-94c9-4eabfe26cd55), for DLP.All
 #   Microsoft Graph (00000003-0000-0000-c000-000000000000):
 #     - SecurityEvents.Read.All (bf394140-e372-4bf9-a898-299cfc7564e5)
 #     - SecurityAlert.Read.All  (472e4a4d-bb4a-4026-98d1-0b0d74cb74a5)
@@ -195,11 +196,15 @@ resource "azuread_application" "m365_fetcher_test" {
   display_name = "dfe-fetcher-m365-test"
   owners       = [data.azuread_client_config.current.object_id]
 
-  # Office 365 Management API -- ActivityFeed.Read
+  # Office 365 Management API -- ActivityFeed.Read, ActivityFeed.ReadDlp
   required_resource_access {
     resource_app_id = "c5393580-f805-4401-95e8-94b7a6ef2fc2"
     resource_access {
-      id   = "594c1fb6-4f81-4475-ae41-0c394909246c"
+      id   = "594c1fb6-4f81-4475-ae41-0c394909246c" # ActivityFeed.Read
+      type = "Role"
+    }
+    resource_access {
+      id   = "4807a72c-ad38-4250-94c9-4eabfe26cd55" # ActivityFeed.ReadDlp
       type = "Role"
     }
   }

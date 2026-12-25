@@ -115,6 +115,11 @@ const FRAMEWORK_METRICS: &[(&str, Kind, &str)] = &[
         "Event windows split in two because a unit hit max_pages inside them, by source and unit",
     ),
     (
+        fw::WINDOW_EXPIRED_SECONDS,
+        Kind::Histogram,
+        "Span a unit skipped because its provider no longer serves records that old, by source and unit",
+    ),
+    (
         fw::TAIL_PAGES_FULL_TOTAL,
         Kind::Counter,
         "Database tail pages that came back full, by source and unit",
@@ -307,7 +312,7 @@ impl Metrics {
         );
         metrics::describe_gauge!(
             "dfe_fetcher_cursor_age_seconds",
-            "Seconds since cursor last_fetch_end (data staleness)"
+            "Seconds since the point the source's furthest-behind unit has read to"
         );
         metrics::describe_counter!(
             "dfe_fetcher_ingest_requests_total",

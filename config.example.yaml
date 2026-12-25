@@ -973,8 +973,9 @@ version_check:
 # =============================================================================
 # Cursor Store (incremental fetching)
 # =============================================================================
-# Tracks the last successful fetch window per source so restarts resume
-# from where they left off instead of re-fetching the same time range.
+# Tracks how far each unit of a source has read so restarts resume from where
+# they left off instead of re-fetching the same time range. A unit the provider
+# rejects stays where it was and the source's other units read on.
 # One file PER KEY under a PVC-backed directory. Persists across pod restarts.
 # directory REQUIRES RESTART (cursor store created at startup).
 # default_window_hours is HOT-RELOADED. It caps how wide ONE tick's window can

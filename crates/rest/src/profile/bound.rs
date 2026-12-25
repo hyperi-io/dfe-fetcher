@@ -935,6 +935,9 @@ pub fn bind(
     } else {
         let mut copy = profile.clone();
         instance.window.apply(&mut copy.window);
+        if let Some(issue) = copy.window.issue() {
+            return Err(Error::Config(issue.to_string()));
+        }
         windowed_profile = copy;
         &windowed_profile
     };
