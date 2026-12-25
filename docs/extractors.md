@@ -202,7 +202,9 @@ What each mode guarantees its sender:
 - HTTP: With `ingest.acknowledgements.enabled` (the default), `/ingest` answers `200` once the outputs took the record or the DLQ confirmed it, and `503` otherwise, with `Retry-After` on backpressure. Disabled, it answers `200` at once and holds the record until the outputs take it. At most `accumulate.in_flight` records wait that way, and past that `/ingest` answers `503` with `Retry-After`. A crash, or a shutdown while the outputs still refuse it, loses the record.
 - stdout: A pipe can't be read twice, so a line the outputs can't take is held and sent again (every 200 ms to 5 s under backpressure and every 1 s to 30 s after a failure). The container blocks on its writes meanwhile. A reload that changes the container stops it at once. Its replacement starts when the held line is taken, on the new topic where the reload renamed it. A line is dropped and counted when it is over `oversize.max_record_bytes`, when there is no output or when it is still held at shutdown.
 
-At shutdown the extractors deliver what they hold for up to 20 s before the outputs close. A scheduled container's `timeout_secs` bounds the whole run, stdout included. A Vector or ingest listener that can't bind fails the process at startup and on a reload. So does a container runtime that can't run for managed Vector. The pod restarts rather than stay Ready with a dead intake.
+At shutdown the extractors deliver what they hold for up to 20 s before the outputs close. A Vector or ingest listener that can't bind fails the process at startup and on a reload. So does a container runtime that can't run for managed Vector. The pod restarts rather than stay Ready with a dead intake.
+
+A scheduled container's `timeout_secs` bounds the whole run, stdout included. At the timeout the container is killed, again each second for up to 5 minutes while the runtime rejects the kill. After that the run fails with a warning that names the container it may leave.
 
 ## Profile, container or Vector
 
