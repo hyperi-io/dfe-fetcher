@@ -3399,11 +3399,9 @@ mod tests {
         );
     }
 
-    /// A profile that names the mode and spells no scheme signs Duo's version 2,
-    /// byte for byte the vector the preset produces.
-    #[tokio::test]
-    async fn an_unspelled_scheme_signs_duo_v2() {
-        let mode = build(
+    #[test]
+    fn a_mode_with_no_scheme_is_not_built() {
+        let err = build(
             &spec(&[AuthKind::Signature]),
             &InstanceAuth {
                 mode: AuthKind::Signature,
@@ -3412,25 +3410,10 @@ mod tests {
                 ..InstanceAuth::default()
             },
         )
-        .unwrap();
-        let canonical = canonical_at_vector_date(signer(&mode), &duo_log_request());
-        assert_eq!(
-            canonical,
-            canonical_at_vector_date(
-                signer(&duo(SignaturePreset::DuoV2).unwrap()),
-                &duo_log_request()
-            )
-        );
-        assert_eq!(
-            hex::encode(
-                hmac_bytes(
-                    SignatureDigest::Sha1,
-                    DUO_SKEY.as_bytes(),
-                    canonical.as_bytes()
-                )
-                .unwrap()
-            ),
-            "4f57a877fdd9f8f60dc14e08802a887098e381b0"
+        .expect_err("there is nothing to sign");
+        assert!(
+            err.to_string().contains("auth.signature.canonical"),
+            "{err}"
         );
     }
 
@@ -3438,13 +3421,9 @@ mod tests {
     /// says so and a bind logs it -- whichever route selected version 2.
     #[test]
     fn a_sha1_scheme_names_itself_a_crypto_exemption() {
-        for scheme in [
-            SignaturePreset::DuoV2.spec(),
-            SignatureSpec::default().effective().into_owned(),
-        ] {
-            assert_eq!(scheme.digest, SignatureDigest::Sha1);
-            assert!(scheme.crypto_exemption().is_some(), "{scheme:?}");
-        }
+        let scheme = SignaturePreset::DuoV2.spec();
+        assert_eq!(scheme.digest, SignatureDigest::Sha1);
+        assert!(scheme.crypto_exemption().is_some(), "{scheme:?}");
         assert!(
             SignaturePreset::DuoV5.spec().crypto_exemption().is_none(),
             "version 5 takes no exemption"

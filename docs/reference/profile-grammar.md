@@ -440,8 +440,7 @@ parameters where this grammar signs the query, which nothing in the grammar can
 say, so `duo_v2` paired with a unit that POSTs is refused at load rather than
 signing every request over a string the provider will not recompute.
 
-`integration_key` is read as `key_id`. A profile that names the `signature` mode
-and has no `signature` block signs `duo_v2`.
+`integration_key` is read as `key_id`.
 
 Written out in full, `duo_v5` is:
 
@@ -488,7 +487,9 @@ Refused at load, each naming the field it sits on:
 
 - a `preset` beside any other key of the block, because which half won would
   decide what goes on the wire
-- no `canonical` and no `preset`
+- no `signature` block on a profile that accepts the mode, whatever preset an
+  instance names
+- a block with no `canonical` and no `preset`
 - a `canonical` or `headers` template that does not compile, or that reads any
   name but `signature` -- `vars`, `unit`, `window`, `page`, `key`, `item`,
   `auth`, `base_url`, `body`, `headers`, `ids`

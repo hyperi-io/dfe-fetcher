@@ -102,8 +102,7 @@ impl RestShape {
         let bound = bind(profile, instance, connection_id)?;
         // A signing scheme that is a crypto exemption says so per connection,
         // however it was selected -- the profile's preset, the instance's
-        // `signature_preset`, a typed block's own spelling of it, or a profile
-        // that names the mode and spells no scheme.
+        // `signature_preset` or a typed block's own spelling of it.
         if instance.auth.mode == AuthKind::Signature
             && let Some(exemption) = instance.signature(profile).crypto_exemption()
         {
