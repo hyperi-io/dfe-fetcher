@@ -861,7 +861,7 @@ ingest:
 # Output transport -- REQUIRES RESTART
 # =============================================================================
 # Transport connections are established at startup.
-# Default: kafka (backward compatible with top-level kafka: section)
+# Default: kafka, built from the top-level kafka: section.
 #
 # Every record goes to the transports under `type` -- its own topic on the bus,
 # the configured endpoint on the direct transport. `destinations` declares other
