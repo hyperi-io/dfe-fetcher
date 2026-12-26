@@ -715,11 +715,15 @@ async fn a_multi_member_gzip_object_is_read_whole() {
 async fn each_format_frames_its_objects_records() {
     let server = MockServer::start().await;
     let cases: Vec<(&str, ObjectStoreFormat, Vec<u8>)> = vec![
-        ("gz/", ObjectStoreFormat::JsonGz, gzip(b"{\"id\":\"gz\"}\n")),
+        (
+            "gz/",
+            ObjectStoreFormat::JsonGz,
+            gzip(b"{\"id\":\"gz\",\"text\":\"[1]\"}\n"),
+        ),
         (
             "jsonl/",
             ObjectStoreFormat::Jsonl,
-            b"{\"id\":\"jl\"}\n".to_vec(),
+            b"{\"id\":\"jl\",\"text\":\"[1]\"}\n".to_vec(),
         ),
         (
             "array/",
@@ -729,7 +733,7 @@ async fn each_format_frames_its_objects_records() {
         (
             "object/",
             ObjectStoreFormat::Json,
-            b"{\"id\":\"jo\"}".to_vec(),
+            b"{\"id\":\"jo\",\"text\":\"[1]\"}".to_vec(),
         ),
         (
             "text/",
@@ -784,14 +788,17 @@ async fn each_format_frames_its_objects_records() {
                 "object_store.array_objects".to_string(),
                 json!({"id": "j2"})
             ),
-            ("object_store.gz_objects".to_string(), json!({"id": "gz"})),
+            (
+                "object_store.gz_objects".to_string(),
+                json!({"id": "gz", "text": "[1]"})
+            ),
             (
                 "object_store.jsonl_objects".to_string(),
-                json!({"id": "jl"})
+                json!({"id": "jl", "text": "[1]"})
             ),
             (
                 "object_store.object_objects".to_string(),
-                json!({"id": "jo"})
+                json!({"id": "jo", "text": "[1]"})
             ),
             (
                 "object_store.text_objects".to_string(),

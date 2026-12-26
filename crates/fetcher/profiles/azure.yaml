@@ -63,11 +63,13 @@ defaults:
 endpoints:
   - unit: activity_log
     path: "/subscriptions/{{ vars.subscription_id }}/providers/microsoft.insights/eventtypes/management/values"
+    rows: { decoder: json_at, at: "/value", content: json_verbatim }
     query:
       api-version: "2015-04-01"
       $filter: "eventTimestamp ge '{{ window.start }}' and eventTimestamp le '{{ window.end }}'"
   - unit: defender
     path: "/subscriptions/{{ vars.subscription_id }}/providers/Microsoft.Security/alerts"
+    rows: { decoder: json_at, at: "/value", content: json_verbatim }
     query:
       api-version: "2022-01-01"
   - unit: sentinel
@@ -96,7 +98,7 @@ endpoints:
     paginate: { strategy: request_path, from: "body:/@odata.nextLink" }
   - unit: entra_provisioning
     base_url: "{{ vars.graph_url }}"
-    rows: { decoder: json_at, at: "/value", builder: event_time }
+    rows: { decoder: json_at, at: "/value", builder: event_time, content: json_verbatim }
     auth: { scope: "https://graph.microsoft.com/.default" }
     vars: { time_field: activityDateTime }
     path: /v1.0/auditLogs/provisioning
@@ -114,7 +116,7 @@ endpoints:
     body:
       query: "{{ key.kql }}"
       timespan: "{{ window.start }}/{{ window.end }}"
-    rows: { decoder: json_at, at: "/tables", builder: columnar_table }
+    rows: { decoder: json_at, at: "/tables", builder: columnar_table, content: json_verbatim }
     paginate: { strategy: none }
     construct:
       keyset: { from: "{{ vars.log_analytics_queries }}" }

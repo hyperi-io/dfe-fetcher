@@ -259,7 +259,10 @@ async fn each_subscription_is_pulled_and_its_messages_land_with_the_envelope() {
         &server,
         "audit-sub",
         vec![
-            received(1, r#"{"severity":"NOTICE","n":1}"#),
+            received(
+                1,
+                r#"{"severity":"NOTICE","n":1,"applied":"{\"kind\":\"Pod\"}"}"#,
+            ),
             received(2, r#"{"severity":"ERROR","n":2}"#),
         ],
     )
@@ -310,6 +313,7 @@ async fn each_subscription_is_pulled_and_its_messages_land_with_the_envelope() {
         json!({
             "severity": "NOTICE",
             "n": 1,
+            "applied": "{\"kind\":\"Pod\"}",
             "_dfe_fetcher_pubsub": {
                 "subscription": format!("projects/{PROJECT}/subscriptions/audit-sub"),
                 "message_id": "m-1",

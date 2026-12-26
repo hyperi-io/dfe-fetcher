@@ -19,6 +19,8 @@ The source is the shipped `gcp` profile (`crates/fetcher/profiles/gcp.yaml`) and
 
 A 429 or 5xx is retried with backoff (honouring `Retry-After`). A 401 or 403 is not retried inside the tick and holds back that service alone, with the API's `error.message` as the reason. It asks for the same window next tick while the others read on.
 
+A field an audit or `cloud_logging` entry has as JSON text (a label) lands as that text whatever `unwrap_nested_json` says, because Elastic's audit pipeline reads it as text. `vpc_flow_logs`, `dns_queries` and `scc` rows follow the setting.
+
 The GCP source exposes these services (each emits its source tag
 `gcp.<service>` and tracks its cursor):
 

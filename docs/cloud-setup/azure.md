@@ -34,6 +34,8 @@ A 429 or 5xx is retried with backoff (honouring `Retry-After`). A 401 or 403 is 
 
 `activity_log` and the three Entra feeds filter on the unit's window. `defender` and `sentinel` send no time filter. Every tick lists the subscription's alerts or incidents again from the first page (up to the profile's 10 pages).
 
+A field Azure sends as JSON text in an `activity_log`, `defender`, `entra_provisioning` or `log_analytics` row lands as that text whatever `unwrap_nested_json` says, because Elastic's Azure pipelines parse some of them. A Log Analytics `dynamic` column (`Claims`, `Entities`) is one.
+
 ## Prerequisites
 
 - An Azure subscription and an Entra ID tenant.

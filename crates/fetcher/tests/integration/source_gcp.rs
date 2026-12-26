@@ -238,8 +238,16 @@ fn list_body(clause: &str, start: &str, end: &str) -> Value {
     })
 }
 
+/// A label a Kubernetes audit entry has as JSON text.
+const APPLIED: &str = r#"{"kind":"Pod"}"#;
+
 fn entry(name: &str) -> Value {
-    json!({"logName": format!("projects/test-project/logs/{name}"), "severity": "NOTICE", "insertId": name})
+    json!({
+        "logName": format!("projects/test-project/logs/{name}"),
+        "severity": "NOTICE",
+        "insertId": name,
+        "labels": {"payload": APPLIED}
+    })
 }
 
 fn insert_ids(rows: &[Landed]) -> Vec<String> {
@@ -393,6 +401,11 @@ async fn every_logging_unit_sends_its_documented_filter() {
     let mut expected: Vec<String> = names.iter().map(|n| format!("gcp.{n}")).collect();
     expected.sort();
     assert_eq!(tags, expected);
+    for row in rows.iter().map(enriched) {
+        let audit = !["gcp.vpc_flow_logs", "gcp.dns_queries"].contains(&&*row.source_fetcher);
+        let label = &row.row["labels"]["payload"];
+        assert_eq!(label.is_string(), audit, "{}: {label}", row.source_fetcher);
+    }
     let mut clauses: Vec<String> = requests_to(&server, ENTRIES)
         .await
         .iter()

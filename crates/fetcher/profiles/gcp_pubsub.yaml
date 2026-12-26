@@ -65,7 +65,7 @@ endpoints:
       maxMessages: "{{ vars.max_messages }}"
       returnImmediately: "{{ vars.return_immediately }}"
     # The pull response "can be entirely empty" when the backlog is.
-    rows: { decoder: json_at, at: /receivedMessages, when_absent: empty, builder: pubsub_message }
+    rows: { decoder: json_at, at: /receivedMessages, when_absent: empty, builder: pubsub_message, content: json_verbatim }
     max_pages: 1
     construct:
       queue:

@@ -69,7 +69,7 @@ endpoints:
     construct:
       manifest:
         item_request: &object { path: "{{ vars.bucket }}/{{ item.path }}" }
-        rows: { decoder: ndjson, gzip: true, builder: wrap_non_object }
+        rows: { decoder: ndjson, gzip: true, builder: wrap_non_object, content: json_verbatim }
         key: &key "{{ item.key }}"
         position: &position "{{ item.last_modified }}"
         max_items: 1000
@@ -85,7 +85,7 @@ endpoints:
     construct:
       manifest:
         item_request: *object
-        rows: { decoder: ndjson, builder: wrap_non_object }
+        rows: { decoder: ndjson, builder: wrap_non_object, content: json_verbatim }
         key: *key
         position: *position
         max_items: 1000
@@ -95,7 +95,7 @@ endpoints:
     construct:
       manifest:
         item_request: *object
-        rows: { decoder: json, builder: wrap_non_object }
+        rows: { decoder: json, builder: wrap_non_object, content: json_verbatim }
         key: *key
         position: *position
         max_items: 1000
