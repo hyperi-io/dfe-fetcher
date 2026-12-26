@@ -196,9 +196,10 @@ pub struct Config {
     #[serde(skip)]
     pub config_path: Option<String>,
 
-    /// Every top-level key of the file that no section is called (set by the
-    /// loader, not deserialized). The loader runs before the logger exists, so
-    /// it keeps them here for [`report_unknown_keys`](Self::report_unknown_keys).
+    /// Every top-level key of the file that no section is called, and every
+    /// nested environment variable no field takes, by name (set by the loader,
+    /// not deserialized). The loader runs before the logger exists, so it keeps
+    /// them here for [`report_unknown_keys`](Self::report_unknown_keys).
     #[serde(skip)]
     pub unknown_keys: Vec<String>,
 }
@@ -464,11 +465,12 @@ impl Config {
         // After the env merge: it round-trips the config through serde, which
         // drops every `#[serde(skip)]` field.
         config.config_path = Some(path.to_string());
-        config.unknown_keys = unread.top_level;
+        config.unknown_keys.extend(unread.top_level);
         Ok(config)
     }
 
-    /// Warn of every top-level key the file names that no section is called.
+    /// Warn of every top-level key the file names that no section is called, and
+    /// of every nested environment variable no field takes.
     ///
     /// The loader only records them, since it runs before the logger exists, so
     /// each caller that has a logger reports the config it loaded.
@@ -478,7 +480,7 @@ impl Config {
             tracing::warn!(
                 key,
                 path,
-                "unknown config section ignored -- check its spelling; it does nothing"
+                "unknown config key ignored -- check its spelling; it does nothing"
             );
         }
     }
@@ -1083,7 +1085,7 @@ impl Config {
 /// one, so a key whose field wants a string and was given digits (a numeric
 /// secret, an account id) is merged again as the exact text. An error names
 /// each key and the type it found, never the value, because the value may be
-/// a secret.
+/// a secret. A variable no field takes is left in `unknown_keys` by name.
 ///
 /// `config_path` is `#[serde(skip)]`, so the round trip through serde loses it --
 /// it is carried across by hand.
@@ -1121,19 +1123,20 @@ fn apply_nested_env(config: &mut Config) -> Result<()> {
                     .iter()
                     .any(|(k, _)| key.as_str().eq_ignore_ascii_case(k))
             });
-            verbatim
-                .iter()
-                .fold(
-                    Figment::from(Serialized::defaults(&*config)).merge(parsed),
-                    |figment, (key, value)| figment.merge(Serialized::default(key, value)),
-                )
+            let figment = verbatim.iter().fold(
+                Figment::from(Serialized::defaults(&*config)).merge(parsed),
+                |figment, (key, value)| figment.merge(Serialized::default(key, value)),
+            );
+            figment
                 .extract::<Config>()
+                .map(|merged| (merged, figment))
                 .map_err(Box::new)
         });
         let causes: Vec<figment::Error> = match extracted {
-            Ok(merged) => {
+            Ok((merged, figment)) => {
                 *config = merged;
                 config.config_path = config_path;
+                config.unknown_keys = unknown::unread_env(&figment, &env());
                 return Ok(());
             }
             Err(e) => (*e).into_iter().collect(),
@@ -6900,6 +6903,43 @@ kafka:
                 let cfg = Config::load_from_file(path).unwrap();
                 assert_eq!(cfg.unknown_keys, ["schedular"], "{label}");
                 assert_eq!(cfg.config_path.as_deref(), Some(path), "{label}");
+            });
+        }
+    }
+
+    /// A nested variable no field takes is named and never its value. One the
+    /// fetcher or scalo reads isn't, nor is a flat one.
+    #[test]
+    fn a_nested_env_var_nothing_reads_is_named_without_its_value() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "DFE_FETCHER_SOURCES__AWS__ACCES_KEY_ID",
+                &["DFE_FETCHER_SOURCES__AWS__ACCES_KEY_ID"],
+            ),
+            (
+                "DFE_FETCHER__SOURCES__OKTA__TOKN",
+                &["DFE_FETCHER_SOURCES__OKTA__TOKN"],
+            ),
+            (
+                "DFE_FETCHER_SORCES__AWS__REGION",
+                &["DFE_FETCHER_SORCES__AWS__REGION"],
+            ),
+            (
+                "DFE_FETCHER_METRICS__ADRESS",
+                &["DFE_FETCHER_METRICS__ADRESS"],
+            ),
+            ("DFE_FETCHER_SOURCES__AWS__ACCESS_KEY_ID", &[]),
+            ("DFE_FETCHER_METRICS__NAMESPACE", &[]),
+            ("DFE_FETCHER_LOGGER__LEVEL", &[]),
+            ("DFE_FETCHER_SERVICE_HOST", &[]),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "org_id: acme\n").unwrap();
+        for (var, want) in cases {
+            with_env(&[(var, "123456")], || {
+                let config = Config::load_from_file(path.to_str().unwrap()).unwrap();
+                assert_eq!(config.unknown_keys, *want, "{var}");
             });
         }
     }

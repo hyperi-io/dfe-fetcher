@@ -1,12 +1,12 @@
 // Project:   dfe-fetcher
 // File:      crates/fetcher/src/config/unknown.rs
-// Purpose:   Which keys of a config file nothing reads
+// Purpose:   Which config file keys and env vars nothing reads
 // Language:  Rust
 //
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The config file is read twice over: by the fetcher's own `Config`, and by
+//! The config is read twice over: by the fetcher's own `Config`, and by
 //! scalo's runtime. A key is unread when neither takes it.
 
 use std::collections::BTreeMap;
@@ -15,7 +15,7 @@ use scalo::dlq::FileDlqConfig;
 use scalo::metrics::MetricsSettings;
 use serde::{Deserialize, Serialize};
 
-use super::KafkaTlsConfig;
+use super::{Config, ENV_PREFIX, KafkaTlsConfig};
 use crate::error::{Error, Result};
 
 /// The top-level keys scalo reads from the file and `Config` has no field for.
@@ -116,6 +116,29 @@ pub(super) fn unread(content: &str, origin: &str, ignored: &[String]) -> Result<
             .extend(unfielded::<FileDlqConfig>("dlq.file", &file)?);
     }
     Ok(unread)
+}
+
+/// The nested variables of `env` that nothing reads in `merged`, the config with
+/// `env` laid over it. A flat one is left out: the flat overrides read those.
+pub(super) fn unread_env(merged: &figment::Figment, env: &figment::providers::Env) -> Vec<String> {
+    const ORIGIN: &str = "the environment";
+    let ignored = || -> Result<Vec<String>> {
+        let merged: serde_json::Value = merged
+            .extract()
+            .map_err(|_| Error::Config(format!("{ORIGIN} is not a config")))?;
+        let content = merged.to_string();
+        let (_, ignored) = Config::parse_yaml(&content, ORIGIN)?;
+        let unread = unread(&content, ORIGIN, &ignored)?;
+        Ok([unread.nested, unread.top_level].concat())
+    };
+    // The merge has loaded by now, so a second parse that fails costs only the
+    // warning, and its error could quote a secret.
+    let ignored = ignored().unwrap_or_default();
+    env.iter()
+        .map(|(key, _)| key.to_string())
+        .filter(|key| key.contains('.') && under_any(key, &ignored))
+        .map(|key| format!("{ENV_PREFIX}_{}", key.replace('.', "__").to_uppercase()))
+        .collect()
 }
 
 /// The `keys` of the section at `path` that `T` serialises no field for.

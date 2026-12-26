@@ -730,7 +730,7 @@ const MISSPELT_SECTION: &str =
     "kafka:\n  brokers: [broker:9092]\nschedular:\n  default_interval_secs: 60\n";
 
 /// What the warning for [`MISSPELT_SECTION`] says.
-const MISSPELT_REPORT: &str = "unknown config section";
+const MISSPELT_REPORT: &str = "unknown config key";
 
 /// Neither command starts on a misspelt key inside a section, and both name it
 /// by its path.

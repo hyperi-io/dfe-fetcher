@@ -102,7 +102,7 @@ impl ServiceApp for App {
         if checking {
             for key in &config.unknown_keys {
                 scalo::cli::output::print_warn(&format!(
-                    "unknown config section `{key}` ignored -- check its spelling; it does nothing"
+                    "unknown config key `{key}` ignored -- check its spelling; it does nothing"
                 ));
             }
         }
@@ -111,7 +111,7 @@ impl ServiceApp for App {
                 CliError::Config(format!("validation failed: {e}"))
             } else {
                 CliError::Config(format!(
-                    "validation failed: {e} (unknown config sections ignored, check their spelling: {})",
+                    "validation failed: {e} (unknown config keys ignored, check their spelling: {})",
                     config.unknown_keys.join(", ")
                 ))
             }

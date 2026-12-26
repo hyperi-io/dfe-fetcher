@@ -106,7 +106,7 @@ The file is the one `--config` names, else the one `DFE_FETCHER_CONFIG` names. W
 
 Validation binds every profile, database and file instance. A bad field fails the load with its path rather than the first tick. Every `credential_secret` and `private_key_secret` takes a secret reference (`vault:`, `bao:`, `openbao:`, `env:` or `file:`) and a literal in one fails the load. So does a key in a listed service's `config` map that the service doesn't read. Both hold on a disabled source.
 
-Outside the profile grammar, a key inside one of the fetcher's sections of the named file that neither the fetcher nor the scalo runtime reads fails the load, named by its dotted path. A top-level key that no section is called logs a warning and is otherwise ignored. Keys inside a section only scalo reads aren't checked. With no file named this unread-key check is skipped and the rest of validation still runs.
+Outside the profile grammar, a key inside one of the fetcher's sections of the named file that neither the fetcher nor the scalo runtime reads fails the load, named by its dotted path. A top-level key that no section is called logs a warning and is otherwise ignored. Keys inside a section only scalo reads aren't checked. A nested environment variable (one with `__` between levels) that nothing reads logs the same warning by name. With no file named the unread-key check of the file is skipped and the rest of validation still runs.
 
 ## REST client TLS
 
