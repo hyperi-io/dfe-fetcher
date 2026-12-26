@@ -144,7 +144,9 @@ The per-source [CEL](https://cel.dev/) ([spec](https://github.com/cel-expr/cel-s
 
 A JSON array of objects goes out as one record per element, each stamped, because the loader splits arrays and an unstamped element would land in the default org. A body of several whitespace-separated objects is split the same way. `[]` goes out as nothing.
 
-A payload that opens as a JSON object and can't be stamped is rejected, because sent as is it would keep its sender's `_org_id`. A binary row, a scalar or plain text goes out verbatim with no `_org_id`. The loader rejects it, and the archiver may keep it.
+A record goes out as one line. Line breaks between the parts of a pretty-printed object become spaces.
+
+A payload with JSON in it that can't be stamped is rejected whole: an object that doesn't parse, an array holding anything but objects, or text with a line that opens as JSON. A binary row, a scalar or plain text goes out verbatim with no `_org_id`, and the loader rejects it.
 
 ## Scaling and failure
 

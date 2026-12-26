@@ -116,16 +116,43 @@ pub enum Tenancy {
     /// The row carries the org it was stamped with and counts under it.
     #[default]
     Stamped,
-    /// The row carries no `_org_id` (binary, not JSON, a scalar, an array
-    /// holding a non-object). Its usage counts under the default org, since
-    /// usage measures ingest into the platform: the loader refuses such a
-    /// row, though the archiver may keep it.
+    /// The row carries no `_org_id` (binary, a scalar, plain text). Its usage
+    /// counts under the default org, since usage measures ingest into the
+    /// platform, though the loader refuses such a row.
     Unstamped,
-    /// The row opens as a JSON object the stamp could not reach (no closing
-    /// brace, or a reserved key that did not parse), so sent it would keep
-    /// any `_org_id` its sender gave it: it is dead-lettered, never sent or
-    /// counted.
-    Refused,
+    /// The JSON in the row could not be stamped: it is dead-lettered, never
+    /// sent or counted.
+    Refused(Refusal),
+}
+
+/// Why a row's JSON could not be stamped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The row opens as a JSON object with no closing brace, a reserved key
+    /// that does not parse, or line breaks and does not parse.
+    Object,
+    /// The row opens as a JSON array that holds a non-object or does not parse.
+    Array,
+    /// The row is text with a line that opens as JSON.
+    Text,
+}
+
+impl Refusal {
+    /// The dead letter's reason.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Object => {
+                "the record opens as a JSON object the fetcher could not stamp with its org"
+            }
+            Self::Array => {
+                "the record opens as a JSON array the fetcher could not split into objects stamped with their org"
+            }
+            Self::Text => {
+                "the record is text holding JSON the fetcher could not stamp with its org"
+            }
+        }
+    }
 }
 
 /// One enriched, routed row ready for the transport.
@@ -776,7 +803,7 @@ mod tests {
             "a stamped row counts what was fetched"
         );
         assert_eq!(stamped.tenancy, Tenancy::Stamped);
-        for tenancy in [Tenancy::Unstamped, Tenancy::Refused] {
+        for tenancy in [Tenancy::Unstamped, Tenancy::Refused(Refusal::Array)] {
             assert_eq!(stamped.clone().with_tenancy(tenancy).tenancy, tenancy);
         }
     }

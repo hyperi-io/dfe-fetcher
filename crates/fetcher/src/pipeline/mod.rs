@@ -22,7 +22,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use bytes::Bytes;
-use dfe_fetcher_core::batch::{Outbound, Tenancy};
+use dfe_fetcher_core::batch::{Outbound, Refusal, Tenancy};
 use dfe_fetcher_core::frame::split_array;
 use scalo::dlq::{Dlq, DlqConfig, DlqEntry};
 use scalo::framing::{DecodeLimits, Framing, JsonConcat};
@@ -136,7 +136,7 @@ impl<'a> Stamp<'a> {
 /// so each key appears once and nothing the record carried is lost. Every
 /// other member keeps its bytes. Returns `None` when the payload is not a JSON
 /// object `serde_json` would read.
-fn rewrite_reserved_keys(raw: &[u8], now_ms: u64, stamp: &Stamp<'_>) -> Option<Bytes> {
+fn rewrite_reserved_keys(raw: &[u8], now_ms: u64, stamp: &Stamp<'_>) -> Option<Vec<u8>> {
     metrics::counter!("dfe_fetcher_reserved_key_rewrites_total").increment(1);
     let mut index = KeyIndex::new();
     let mut members = index.read(raw).ok()?;
@@ -158,18 +158,38 @@ fn rewrite_reserved_keys(raw: &[u8], now_ms: u64, stamp: &Stamp<'_>) -> Option<B
         Spliced::Written(_) => None,
         Spliced::Unchanged(same) => Some(same),
     };
-    Some(unchanged.map_or_else(|| Bytes::from(out), Bytes::copy_from_slice))
+    Some(unchanged.map_or(out, <[u8]>::to_vec))
 }
 
-/// Stamp one JSON object whose closing brace is `raw[insert_pos]`.
+/// Stamp one JSON object whose closing brace is `raw[insert_pos]`, on one line.
 ///
-/// `None` when the object may carry a reserved key and does not parse: the
-/// key cannot be replaced, and appending would leave the record two of it.
+/// A line break in valid JSON sits between its tokens, so each becomes a space.
+///
+/// `None` when the object does not parse and may carry a reserved key, which
+/// cannot be replaced and would be left in the record twice, or holds a line
+/// break.
 fn stamp_object(raw: &[u8], insert_pos: usize, now_ms: u64, stamp: &Stamp<'_>) -> Option<Bytes> {
-    if may_carry_reserved_key(raw) {
-        return rewrite_reserved_keys(raw, now_ms, stamp);
+    let broken = memchr::memchr2(b'\n', b'\r', raw).is_some();
+    if broken && serde_json::from_slice::<serde::de::IgnoredAny>(raw).is_err() {
+        return None;
     }
+    let mut out = if may_carry_reserved_key(raw) {
+        rewrite_reserved_keys(raw, now_ms, stamp)?
+    } else {
+        append_stamp(raw, insert_pos, now_ms, stamp)
+    };
+    if broken {
+        for byte in &mut out {
+            if matches!(byte, b'\n' | b'\r') {
+                *byte = b' ';
+            }
+        }
+    }
+    Some(Bytes::from(out))
+}
 
+/// `raw` with the stamp's keys added before the closing brace at `insert_pos`.
+fn append_stamp(raw: &[u8], insert_pos: usize, now_ms: u64, stamp: &Stamp<'_>) -> Vec<u8> {
     // 86 bytes of key text and two timestamps of at most 20 digits fit in
     // 160, so with the escaped literals this is the fast path's only allocation.
     let mut buf = Vec::with_capacity(
@@ -205,7 +225,13 @@ fn stamp_object(raw: &[u8], insert_pos: usize, now_ms: u64, stamp: &Stamp<'_>) -
     buf.extend_from_slice(b",\"_org_id\":");
     buf.extend_from_slice(stamp.org_literal.as_bytes());
     buf.extend_from_slice(&raw[insert_pos..]);
-    Some(Bytes::from(buf))
+    buf
+}
+
+/// Whether a line of `text` opens a JSON object or array.
+fn holds_json_line(text: &[u8]) -> bool {
+    text.split(|byte| matches!(byte, b'\n' | b'\r'))
+        .any(|line| matches!(line.trim_ascii_start().first(), Some(b'{' | b'[')))
 }
 
 /// The elements of the JSON array at `payload[start..]` when every element is
@@ -220,12 +246,12 @@ fn split_objects(payload: &Bytes, start: usize) -> Option<Vec<Bytes>> {
 
 /// The records of `payload[start..]` when it is two or more JSON objects back
 /// to back with whitespace between them and nothing else, as slices of
-/// `payload`: what the loader's `split_ndjson` fans out. `None` for anything
-/// else, which the loader keeps whole too.
+/// `payload`: what the loader's `split_ndjson` fans out, and records parted by
+/// a lone carriage return. `None` for anything else.
 fn split_ndjson(payload: &Bytes, start: usize) -> Option<Vec<Bytes>> {
     let body = &payload[start..];
-    // A raw newline is illegal inside a JSON string, so one compact record has none.
-    memchr::memchr(b'\n', body)?;
+    // A raw line break is illegal inside a JSON string, so one compact record has none.
+    memchr::memchr2(b'\n', b'\r', body)?;
     let decoded = JsonConcat.decode(body, &DecodeLimits::UNBOUNDED).ok()?;
     let records = decoded.records;
     if records.len() < 2 || records.iter().any(|record| record.first() != Some(&b'{')) {
@@ -241,8 +267,14 @@ fn split_ndjson(payload: &Bytes, start: usize) -> Option<Vec<Bytes>> {
 
 /// One stamped object per record of a split body, each record a JSON object
 /// ending in its closing brace. A record that cannot be stamped refuses the
-/// body whole, so the dead letter holds it as fetched.
-fn stamp_each(payload: Bytes, records: &[Bytes], now_ms: u64, stamp: &Stamp<'_>) -> Enriched {
+/// body whole for `refusal`, so the dead letter holds it as fetched.
+fn stamp_each(
+    payload: Bytes,
+    records: &[Bytes],
+    now_ms: u64,
+    stamp: &Stamp<'_>,
+    refusal: Refusal,
+) -> Enriched {
     let parts: Option<Vec<(Bytes, u64)>> = records
         .iter()
         .map(|record| {
@@ -251,7 +283,7 @@ fn stamp_each(payload: Bytes, records: &[Bytes], now_ms: u64, stamp: &Stamp<'_>)
         })
         .collect();
     let Some(parts) = parts else {
-        return refused(payload, stamp.source);
+        return refused(payload, stamp.source, refusal);
     };
     tracing::trace!(
         source = stamp.source,
@@ -307,19 +339,19 @@ impl Enriched {
     }
 }
 
-/// A record that opens as a JSON object the stamp cannot reach, which is
-/// never sent.
+/// A record holding JSON the stamp cannot reach, which is never sent.
 #[cold]
-fn refused(payload: Bytes, source: &str) -> Enriched {
+fn refused(payload: Bytes, source: &str, refusal: Refusal) -> Enriched {
     if scalo::logger::log_debounced(&REFUSED_WARNED_AT, DLQ_LOG_EVERY_MS) {
         warn!(
             source,
             payload_bytes = payload.len(),
-            "A record that opens as a JSON object could not be stamped with its org, so it \
-             is dead-lettered, never sent (debounced, max 1/5s)"
+            reason = refusal.reason(),
+            "A record could not be stamped with its org, so it is dead-lettered, never sent \
+             (debounced, max 1/5s)"
         );
     }
-    Enriched::One(payload, Tenancy::Refused)
+    Enriched::One(payload, Tenancy::Refused(refusal))
 }
 
 /// How long shutdown waits for the extractors to deliver what they hold before
@@ -647,16 +679,14 @@ impl PipelineState {
     /// more whitespace-separated objects and nothing else, come back
     /// [`Enriched::Split`], one stamped object per record: the loader splits
     /// both itself, and a record with no `_org_id` lands in its default org.
-    /// Anything else that is not an object (not JSON, a scalar, an array
-    /// holding a non-object) comes back [`Tenancy::Unstamped`] and unchanged.
-    /// The loader refuses such a row, though the archiver may keep it, and its
-    /// usage counts under `default_org_id`, since usage measures ingest into
-    /// the platform rather than what the loader stores.
-    /// A record that opens as an object, after whitespace or a UTF-8
-    /// byte-order mark, and cannot be stamped (no closing brace, or a reserved
-    /// key that does not parse) comes back [`Tenancy::Refused`] and unchanged:
-    /// sent, it would keep any `_org_id` its sender gave it. A stamped row
-    /// leaves without the byte-order mark.
+    /// A scalar or plain text comes back [`Tenancy::Unstamped`] and unchanged.
+    /// The loader refuses such a row, and its usage counts under
+    /// `default_org_id`, since usage measures ingest into the platform rather
+    /// than what the loader stores.
+    /// Any other record that holds JSON the stamp cannot reach comes back
+    /// [`Tenancy::Refused`] and unchanged, for the reason its [`Refusal`] gives.
+    /// A stamped row is one line, without the whitespace or the UTF-8
+    /// byte-order mark that was around it.
     pub fn enrich_record_with(&self, payload: Bytes, stamp: &Stamp<'_>) -> Enriched {
         let source = stamp.source;
         let now_ms = u64::try_from(
@@ -673,22 +703,22 @@ impl PipelineState {
         } else {
             0
         };
-        let body = &raw[start..];
+        let body = raw[start..].trim_ascii();
         // The stamp lands at an object's top level: in an array or a scalar it
         // would land inside one element, or nowhere.
-        match body.iter().find(|b| !b.is_ascii_whitespace()) {
+        match body.first() {
             Some(b'{') => {
                 // The stamp lands before the last closing brace only, so a body of
                 // several records is stamped one record at a time.
                 if let Some(records) = split_ndjson(&payload, start) {
-                    return stamp_each(payload, &records, now_ms, stamp);
+                    return stamp_each(payload, &records, now_ms, stamp, Refusal::Object);
                 }
                 let Some(enriched) = body
                     .iter()
                     .rposition(|&b| b == b'}')
                     .and_then(|insert_pos| stamp_object(body, insert_pos, now_ms, stamp))
                 else {
-                    return refused(payload, source);
+                    return refused(payload, source, Refusal::Object);
                 };
                 tracing::trace!(
                     source,
@@ -701,9 +731,11 @@ impl PipelineState {
             }
             Some(b'[') => {
                 if let Some(elements) = split_objects(&payload, start) {
-                    return stamp_each(payload, &elements, now_ms, stamp);
+                    return stamp_each(payload, &elements, now_ms, stamp, Refusal::Array);
                 }
+                return refused(payload, source, Refusal::Array);
             }
+            _ if holds_json_line(body) => return refused(payload, source, Refusal::Text),
             _ => {}
         }
         tracing::trace!(
@@ -1122,7 +1154,14 @@ mod tests {
             let payload = Bytes::from(raw.to_owned());
             assert_eq!(
                 state.enrich_record(payload.clone(), "ingest", "ingest.source"),
-                Enriched::One(payload, Tenancy::Refused),
+                Enriched::One(
+                    payload,
+                    Tenancy::Refused(if raw.starts_with('[') {
+                        Refusal::Array
+                    } else {
+                        Refusal::Object
+                    })
+                ),
                 "{raw}"
             );
         }
@@ -1158,24 +1197,37 @@ mod tests {
         );
     }
 
-    /// Only an object takes the stamp: in a scalar it has nowhere to go, and
-    /// in an array holding a non-object it would land inside one element and
-    /// leave the rest untagged. Those leave unstamped and byte-identical.
+    /// Only an object takes the stamp. A scalar and plain text leave unstamped,
+    /// and an array that isn't all objects and text with a line that opens as
+    /// JSON are refused. All of them are byte-identical.
     #[test]
-    fn a_payload_that_cannot_carry_the_org_leaves_unstamped_and_byte_identical() {
+    fn a_payload_that_cannot_carry_the_org_leaves_unstamped_or_is_refused() {
         let state = pipeline_over("org_id: acme\n");
-        for raw in [
-            "[1,2]",
-            r#"[{"a":1},2]"#,
-            r#"[[{"a":1}]]"#,
-            r#"[{"a":1},"#,
-            r#""text}""#,
-            "42",
+        let (array, text) = (
+            Tenancy::Refused(Refusal::Array),
+            Tenancy::Refused(Refusal::Text),
+        );
+        for (raw, tenancy) in [
+            (r#""text}""#, Tenancy::Unstamped),
+            ("42", Tenancy::Unstamped),
+            ("42\n", Tenancy::Unstamped),
+            ("two lines\nof text, {\"a\":1}", Tenancy::Unstamped),
+            ("[1,2]", array),
+            (r#"[{"a":1},2]"#, array),
+            (r#"[{"a":1},"#, array),
+            (r#"[[{"a":1}]]"#, array),
+            ("[\n{\"a\":1},\n2]", array),
+            ("[1]\n{\"a\":1}", array),
+            ("text\n{\"a\":1}", text),
+            ("text\r\n \t{\"a\":1}", text),
+            ("text\r{\"a\":1}", text),
+            ("1\n{\"a\":1}", text),
+            ("text\n[{\"a\":1}]", text),
         ] {
             let payload = Bytes::from(raw);
             assert_eq!(
                 state.enrich_record(payload.clone(), "ingest", "ingest.source"),
-                Enriched::One(payload, Tenancy::Unstamped),
+                Enriched::One(payload, tenancy),
                 "{raw}"
             );
         }
@@ -1186,6 +1238,59 @@ mod tests {
             parsed["_org_id"], "acme",
             "an object after whitespace is stamped"
         );
+    }
+
+    /// A record printed over several lines leaves as one stamped line a row, its
+    /// values unchanged, and broken JSON over several lines is refused as it came.
+    #[test]
+    fn a_record_printed_over_several_lines_leaves_as_one_line() {
+        let state = pipeline_over("org_id: acme\n");
+        let inner = r#"{"id":"a","port":443}"#;
+        let nested = format!("{{\"events\": [\n{inner}\n]}}");
+        for (raw, rows) in [
+            (nested.clone(), 1),
+            (format!("{{\r\n\t\"events\": [\r{inner}]\r\n}}\r\n"), 1),
+            (
+                format!("{{\n\"events\":[{inner}],\n\"_source\":\"theirs\",\"s\":\"a\\nb\"}}"),
+                1,
+            ),
+            (format!("[{nested},\n{nested}]"), 2),
+            (format!("{nested}\n{nested}"), 2),
+            (format!("{nested}\r{nested}"), 2),
+        ] {
+            let sent: Vec<Outbound> = state
+                .enrich_record(Bytes::from(raw.clone()), "ingest", "ingest.source")
+                .into_rows("t_land", &"ingest.source".into(), 0, None)
+                .collect();
+            assert_eq!(sent.len(), rows, "{raw}");
+            for row in sent {
+                assert_eq!(row.tenancy, Tenancy::Stamped, "{raw}");
+                assert!(!row.payload.iter().any(|b| b"\r\n".contains(b)), "{raw}");
+                let parsed: serde_json::Value = serde_json::from_slice(&row.payload).unwrap();
+                assert_eq!(
+                    (&parsed["_org_id"], &parsed["_source"], &parsed["events"][0]),
+                    (
+                        &serde_json::json!("acme"),
+                        &serde_json::json!("ingest"),
+                        &serde_json::from_str(inner).unwrap()
+                    ),
+                    "{raw}"
+                );
+            }
+        }
+
+        for raw in [
+            "{\"a\":\"x\ny\"}".to_owned(),
+            format!("{{\"a\":1}}\n[2]\n{inner}"),
+            format!("{{\"a\":1}}\ntext\n{inner}"),
+        ] {
+            let payload = Bytes::from(raw.clone());
+            assert_eq!(
+                state.enrich_record(payload.clone(), "ingest", "ingest.source"),
+                Enriched::One(payload, Tenancy::Refused(Refusal::Object)),
+                "{raw}"
+            );
+        }
     }
 
     /// A JSON array of objects splits into one stamped object per element, in
@@ -1251,7 +1356,7 @@ mod tests {
             let payload = Bytes::copy_from_slice(raw);
             assert_eq!(
                 state.enrich_record(payload.clone(), "ingest", "ingest.source"),
-                Enriched::One(payload, Tenancy::Refused),
+                Enriched::One(payload, Tenancy::Refused(Refusal::Object)),
                 "{}",
                 String::from_utf8_lossy(raw)
             );
@@ -1875,7 +1980,7 @@ mod tests {
     /// Count the top-level occurrences of a key name in the raw output. A
     /// `serde_json` parse cannot see a duplicate (it keeps the last), so
     /// duplicate-key assertions have to be made on the bytes.
-    fn key_occurrences(enriched: &Bytes, key: &str) -> usize {
+    fn key_occurrences(enriched: &[u8], key: &str) -> usize {
         let needle = format!("\"{key}\":");
         std::str::from_utf8(enriched)
             .unwrap()
