@@ -187,6 +187,8 @@ pub struct Candidate {
     pub path: PathBuf,
     /// Inode change time (last write or rename into place).
     pub changed_at: DateTime<Utc>,
+    /// The watched directory it was listed in, with every link resolved.
+    watched: Arc<Path>,
 }
 
 impl Candidate {
@@ -255,6 +257,28 @@ fn watched_dir(pattern: &str) -> Option<PathBuf> {
     dir.canonicalize().ok()
 }
 
+/// Where `path` leads with every link resolved, or `None` when that is out of
+/// `watched`.
+fn inside(path: &Path, watched: &Path) -> std::io::Result<Option<PathBuf>> {
+    let real = path.canonicalize()?;
+    Ok(real.starts_with(watched).then_some(real))
+}
+
+/// Whether two readings are of one file. A platform with no inode number to
+/// compare answers yes.
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
 /// The files `patterns` match right now in `(change time, key)` order, without
 /// the ones at or before `marker` in that same order.
 ///
@@ -275,7 +299,10 @@ pub fn list(
     for pattern in patterns {
         let entries = glob::glob(pattern)
             .map_err(|e| Error::Config(format!("file dump glob `{pattern}`: {e}")))?;
-        let watched = watched_dir(pattern);
+        // With no such directory the glob matches nothing.
+        let Some(watched) = watched_dir(pattern).map(Arc::<Path>::from) else {
+            continue;
+        };
         let mut outside: Vec<PathBuf> = Vec::new();
         let mut unread: Vec<(PathBuf, std::io::Error)> = Vec::new();
         for entry in entries {
@@ -303,18 +330,13 @@ pub fn list(
             let candidate = Candidate {
                 changed_at: change_time(&meta),
                 path,
+                watched: Arc::clone(&watched),
             };
             if !past_marker(&candidate, marker) {
                 continue;
             }
             // A link planted in the directory must not name a file outside it.
-            let inside = watched.as_ref().is_some_and(|watched| {
-                candidate
-                    .path
-                    .canonicalize()
-                    .is_ok_and(|real| real.starts_with(watched))
-            });
-            if inside {
+            if inside(&candidate.path, &watched).is_ok_and(|real| real.is_some()) {
                 found.push(candidate);
             } else {
                 outside.push(candidate.path);
@@ -339,58 +361,94 @@ pub fn list(
         }
     }
     found.sort_by(|a, b| (a.changed_at, a.key()).cmp(&(b.changed_at, b.key())));
-    found.dedup();
+    found.dedup_by(|a, b| a.path == b.path);
     Ok(found)
 }
 
-/// Open `path` for reading, inflating it when it starts with the gzip magic.
-async fn open(path: &Path) -> Result<Box<dyn AsyncRead + Send + Unpin>> {
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| Error::Source(format!("file dump: cannot open {}: {e}", path.display())))?;
+/// The bytes of one open file, inflated when it is gzip.
+type Reader = Box<dyn AsyncRead + Send + Unpin>;
+
+/// Open `candidate` for reading, inflating it when it starts with the gzip
+/// magic. `None` when its path has come to lead out of the watched directory
+/// since the listing.
+///
+/// The check reads the file already open, because one made on the path before
+/// opening it can be raced.
+async fn open(candidate: &Candidate) -> Result<Option<Reader>> {
+    let path = &candidate.path;
+    let failed = |e: std::io::Error| {
+        Error::Source(format!("file dump: cannot open {}: {e}", path.display()))
+    };
+    let file = tokio::fs::File::open(path).await.map_err(failed)?;
+    let opened = file.metadata().await.map_err(failed)?;
+    let (at, watched) = (path.clone(), Arc::clone(&candidate.watched));
+    let named = tokio::task::spawn_blocking(move || {
+        inside(&at, &watched)?
+            .map(std::fs::symlink_metadata)
+            .transpose()
+    })
+    .await
+    .map_err(|e| Error::Source(format!("file dump: open task failed: {e}")))?
+    .map_err(failed)?;
+    match named {
+        Some(named) if same_file(&opened, &named) => {}
+        Some(_) => {
+            return Err(Error::Source(format!(
+                "file dump: {} was replaced as it was opened, so it is read next tick",
+                path.display()
+            )));
+        }
+        None => {
+            warn!(
+                path = %path.display(),
+                "file dump: a file has become a link out of the watched directory and is not read"
+            );
+            return Ok(None);
+        }
+    }
     let mut reader = BufReader::new(file);
     let head = reader
         .fill_buf()
         .await
         .map_err(|e| Error::Source(format!("file dump: cannot read {}: {e}", path.display())))?;
     if head.starts_with(GZIP_MAGIC) {
-        Ok(Box::new(dfe_fetcher_core::frame::gunzip_reader(reader)))
+        Ok(Some(Box::new(dfe_fetcher_core::frame::gunzip_reader(
+            reader,
+        ))))
     } else {
-        Ok(Box::new(reader))
+        Ok(Some(Box::new(reader)))
     }
 }
 
-/// The bytes of one file as leased chunks of at most `chunk_bytes`.
+/// The bytes of one open file as leased chunks of at most `chunk_bytes`.
 fn chunks(
+    reader: Reader,
     path: PathBuf,
     chunk_bytes: usize,
     lease: Arc<dyn Lease>,
 ) -> BoxStream<'static, Result<LeasedBlock>> {
-    let start = async move {
-        let reader = open(&path).await?;
-        Ok::<_, Error>(futures::stream::unfold(
-            (reader, path, lease, false),
-            move |(mut reader, path, lease, done)| async move {
-                if done {
-                    return None;
+    futures::stream::unfold(
+        (reader, path, lease, false),
+        move |(mut reader, path, lease, done)| async move {
+            if done {
+                return None;
+            }
+            let mut buf = BytesMut::with_capacity(chunk_bytes);
+            let read = match reader.read_buf(&mut buf).await {
+                Ok(n) => n,
+                Err(e) => {
+                    let problem = Error::Decode(format!("{}: {e}", path.display()));
+                    return Some((Err(problem), (reader, path, lease, true)));
                 }
-                let mut buf = BytesMut::with_capacity(chunk_bytes);
-                let read = match reader.read_buf(&mut buf).await {
-                    Ok(n) => n,
-                    Err(e) => {
-                        let problem = Error::Decode(format!("{}: {e}", path.display()));
-                        return Some((Err(problem), (reader, path, lease, true)));
-                    }
-                };
-                if read == 0 {
-                    return None;
-                }
-                let block = LeasedBlock::new(buf.freeze(), Arc::clone(&lease));
-                Some((Ok(block), (reader, path, lease, false)))
-            },
-        ))
-    };
-    futures::stream::once(start).try_flatten().boxed()
+            };
+            if read == 0 {
+                return None;
+            }
+            let block = LeasedBlock::new(buf.freeze(), Arc::clone(&lease));
+            Some((Ok(block), (reader, path, lease, false)))
+        },
+    )
+    .boxed()
 }
 
 /// The rows of one file, each marked with the file's path and change time;
@@ -416,7 +474,16 @@ fn file_rows(
     let position = candidate.changed_at;
     let shown = candidate.path.display().to_string();
     debug!(path = %shown, "file dump: reading");
-    framed(chunks(candidate.path, chunk_bytes, lease), framer)
+    let read = async move {
+        Ok::<_, Error>(match open(&candidate).await? {
+            Some(reader) => {
+                framed(chunks(reader, candidate.path, chunk_bytes, lease), framer).boxed()
+            }
+            None => futures::stream::empty().boxed(),
+        })
+    };
+    futures::stream::once(read)
+        .try_flatten()
         .map(move |row| {
             let payload: Bytes = row.map_err(|e| {
                 match e {
@@ -925,6 +992,49 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{case}: {e}"));
             assert_eq!(listed.len(), 1, "{case}");
             assert!(listed[0].path.ends_with("good.json"), "{case}");
+        }
+    }
+
+    /// A file swapped after the listing for a link out of the directory isn't
+    /// read, and one replaced by another file of the directory is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_swapped_after_the_listing_is_read_only_inside_the_directory() {
+        use std::os::unix::fs::symlink;
+
+        for (swap, wanted) in [
+            ("outside", &["{\"id\":1}", "{\"id\":3}"][..]),
+            ("inside", &["{\"id\":1}", "{\"id\":4}", "{\"id\":3}"]),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let watched = dir.path().join("watched");
+            std::fs::create_dir(&watched).unwrap();
+            for (name, line) in [
+                ("a.jsonl", "{\"id\":1}\n"),
+                ("b.jsonl", "{\"id\":2}\n"),
+                ("c.jsonl", "{\"id\":3}\n"),
+                ("inside", "{\"id\":4}\n"),
+            ] {
+                std::fs::write(watched.join(name), line).unwrap();
+            }
+            std::fs::write(dir.path().join("secret"), "{\"id\":5}\n").unwrap();
+            symlink(dir.path().join("secret"), watched.join("outside")).unwrap();
+            let dump = FileDump::new(
+                "u",
+                DumpSpec {
+                    paths: vec![format!("{}/*.jsonl", watched.display())],
+                    ..DumpSpec::default()
+                },
+                no_lease(),
+            );
+
+            let mut rows = dump.rows(None);
+            let mut read = vec![rows.next().await.unwrap().unwrap().payload];
+            std::fs::rename(watched.join(swap), watched.join("b.jsonl")).unwrap();
+            while let Some(row) = rows.next().await {
+                read.push(row.unwrap_or_else(|e| panic!("{swap}: {e}")).payload);
+            }
+            assert_eq!(read, wanted, "{swap}");
         }
     }
 
