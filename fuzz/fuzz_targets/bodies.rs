@@ -287,12 +287,28 @@ pub fn enrich(data: &[u8]) {
                     "a stamped object is still a JSON object"
                 );
             }
+            assert_one_line(&out);
         }
-        Enriched::One(out, Tenancy::Unstamped | Tenancy::Refused) => {
+        Enriched::One(out, tenancy @ (Tenancy::Unstamped | Tenancy::Refused(_))) => {
             assert_eq!(&out[..], data, "an unstamped record is returned unchanged");
+            if tenancy == Tenancy::Unstamped {
+                assert!(
+                    !out.split(|b| matches!(b, b'\n' | b'\r'))
+                        .any(|line| serde_json::from_slice::<Value>(line)
+                            .is_ok_and(|v| v.is_object() || v.is_array())),
+                    "an unstamped record holds no JSON line"
+                );
+            }
         }
-        Enriched::Split(_) => {}
+        Enriched::Split(rows) => rows.iter().for_each(|(row, _)| assert_one_line(row)),
     }
+}
+
+fn assert_one_line(row: &[u8]) {
+    assert!(
+        !row.iter().any(|b| matches!(b, b'\n' | b'\r')),
+        "a stamped row is one line"
+    );
 }
 
 /// The rules each variant of the `rules` body runs: a filter, routes, both.
