@@ -70,6 +70,10 @@ pub struct Intakes {
     /// The sections that last started, for a reload that cannot to go back to.
     last_ingest: Option<IngestConfig>,
     last_vector: Option<VectorExtractorConfig>,
+    /// The settings a reload brought that did not start, by fingerprint, while
+    /// the intake runs on its last ones. A timed retry leaves it running.
+    refused_ingest: Option<u64>,
+    refused_vector: Option<u64>,
 }
 
 impl Intakes {
@@ -91,6 +95,8 @@ impl Intakes {
             vector: None,
             last_ingest: None,
             last_vector: None,
+            refused_ingest: None,
+            refused_vector: None,
         }
     }
 
@@ -110,40 +116,65 @@ impl Intakes {
     /// [`Intakes::apply`] for a reload, whose specs are not resolved yet: an
     /// intake whose new settings cannot start goes back to the ones it last ran
     /// on, and holds up no other. One whose credential or TLS changed is left
-    /// stopped, so what the reload replaced is never served again. Returns
-    /// `false` when one is held back or left stopped, which a later try may
-    /// start.
+    /// stopped, so what the reload replaced is never served again. An ingest
+    /// listener whose new token does not resolve keeps its last token, and one
+    /// that asked for none is stopped. Returns `false` when one is held back or
+    /// left stopped, which a later try may start.
     async fn reload(&mut self, config: &Config) -> bool {
         let mut serving = self.reload_ingest(config.ingest.clone()).await;
         if let Err(e) = self.apply_containers(&config.extractors.containers) {
             error!(error = %e, "the reloaded container extractors cannot be read, so they are unchanged");
         }
-        if let Err(e) = self.apply_vector(&config.extractors.vector).await {
-            let access = |c: &VectorExtractorConfig| {
-                fingerprint(&(&c.listen_tls, c.allow_insecure_transport)).ok()
-            };
-            let back = match self.last_vector.clone() {
-                Some(last) if access(&last) == access(&config.extractors.vector) => {
-                    self.apply_vector(&last).await
-                }
-                Some(_) => Err(anyhow::anyhow!("the reload changed its TLS")),
-                None => Err(anyhow::anyhow!("it has not run yet")),
-            };
-            serving &= gone_back("Vector extractor", &e, back);
+        serving &= self.reload_vector(&config.extractors.vector).await;
+        serving
+    }
+
+    async fn reload_vector(&mut self, config: &VectorExtractorConfig) -> bool {
+        let digest = fingerprint(config).ok();
+        if digest.is_some() && self.refused_vector == digest {
+            return true;
         }
+        let Err(e) = self.apply_vector(config).await else {
+            self.refused_vector = None;
+            return true;
+        };
+        let access = |c: &VectorExtractorConfig| {
+            fingerprint(&(&c.listen_tls, c.allow_insecure_transport)).ok()
+        };
+        let back = match self.last_vector.clone() {
+            Some(last) if access(&last) == access(config) => self.apply_vector(&last).await,
+            Some(_) => Err(anyhow::anyhow!("the reload changed its TLS")),
+            None => Err(anyhow::anyhow!("it has not run yet")),
+        };
+        let serving = gone_back("Vector extractor", &e, back);
+        self.refused_vector = digest.filter(|_| serving);
         serving
     }
 
     async fn reload_ingest(&mut self, mut config: IngestConfig) -> bool {
         if let Err(e) = resolve_ingest_specs(&mut config).await {
+            let kept = self.last_ingest.as_ref().is_some_and(asks_for_a_token);
+            if !kept && let Err(e) = self.retire_ingest().await {
+                warn!(error = %e, "the ingest listener did not stop cleanly");
+            }
+            let listener = if kept {
+                "keeps its last token"
+            } else {
+                "stays stopped, because it ran without one"
+            };
             error!(
                 error = %e,
                 retry_secs = RELOAD_RETRY.as_secs(),
-                "the reloaded ingest.auth_token does not resolve, so the ingest listener is unchanged"
+                "the reloaded ingest.auth_token does not resolve, so the ingest listener {listener}"
             );
             return false;
         }
+        let digest = fingerprint(&config).ok();
+        if digest.is_some() && self.refused_ingest == digest {
+            return true;
+        }
         let Err(e) = self.apply_ingest(&config).await else {
+            self.refused_ingest = None;
             return true;
         };
         let access = |c: &IngestConfig| {
@@ -155,7 +186,9 @@ impl Intakes {
             Some(_) => Err(anyhow::anyhow!("the reload changed who may send")),
             None => Err(anyhow::anyhow!("it has not run yet")),
         };
-        gone_back("ingest listener", &e, back)
+        let serving = gone_back("ingest listener", &e, back);
+        self.refused_ingest = digest.filter(|_| serving);
+        serving
     }
 
     async fn apply_ingest(&mut self, config: &IngestConfig) -> anyhow::Result<()> {
@@ -347,6 +380,8 @@ impl Intakes {
                     if !reloads {
                         continue;
                     }
+                    self.refused_ingest = None;
+                    self.refused_vector = None;
                 }
                 () = tokio::time::sleep(RELOAD_RETRY), if retry => {}
             }
@@ -362,6 +397,14 @@ impl Intakes {
             None => closed,
         }
     }
+}
+
+/// Whether a listener run on `config` turns away a sender with no token.
+fn asks_for_a_token(config: &IngestConfig) -> bool {
+    config
+        .auth_token
+        .as_ref()
+        .is_some_and(|token| !token.expose().is_empty())
 }
 
 /// Log a reload `intake` could not start on, and whether going `back` to its last
@@ -932,8 +975,14 @@ exit 0
             let moved = next.clone();
             next.ingest.bind_address.clone_from(&held);
             next.extractors.vector.grpc_bind_address.clone_from(&held);
+            let served = if ingest {
+                &config.ingest.bind_address
+            } else {
+                &config.extractors.vector.grpc_bind_address
+            };
             for attempt in ["reload", "retry"] {
                 assert!(!intakes.reload(&next).await, "{case}: {attempt}");
+                assert!(!listening(served), "{case}: {attempt}");
                 let stopped = if ingest {
                     intakes.ingest.is_none()
                 } else {
@@ -988,17 +1037,71 @@ exit 0
         for _ in 0..5 {
             config.extractors.vector.grpc_bind_address = free_address();
             assert!(!intakes.reload(&config).await, "the token is missing");
-            if intakes.vector.is_some() {
+            if listening(&config.extractors.vector.grpc_bind_address) {
                 break;
             }
         }
-        assert!(intakes.vector.is_some(), "the Vector extractor started");
+        let vector_address = config.extractors.vector.grpc_bind_address.clone();
+        assert!(listening(&vector_address), "the Vector extractor started");
         assert!(!post_status(&address, "first").contains("401"));
 
         std::fs::write(&token, "second").unwrap();
         assert!(intakes.reload(&config).await, "the token is there");
         assert!(!post_status(&address, "second").contains("401"));
         assert!(post_status(&address, "first").contains("401"));
+        shutdown.cancel();
+        intakes.close().await.unwrap();
+    }
+
+    /// A listener that asked for no token stops when the reload that gives it
+    /// one can't read the token, and serves again once it can.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_listener_stops_until_its_new_token_resolves() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let token = dir.path().join("token");
+        let mut config = Config::default();
+        config.ingest.enabled = true;
+        config.ingest.allow_unauthenticated = true;
+        let (mut intakes, shutdown) = intakes(&config);
+        let address = reload_on_a_free_port(&mut intakes, &mut config).await;
+
+        config.ingest.auth_token = Some(format!("file:{}", token.display()).into());
+        config.ingest.allow_unauthenticated = false;
+        for attempt in ["reload", "retry"] {
+            assert!(!intakes.reload(&config).await, "{attempt}");
+            assert!(!listening(&address), "{attempt}");
+        }
+
+        std::fs::write(&token, "second").unwrap();
+        let address = reload_on_a_free_port(&mut intakes, &mut config).await;
+        assert!(!post_status(&address, "second").contains("401"));
+        assert!(post_status(&address, "none").contains("401"));
+        shutdown.cancel();
+        intakes.close().await.unwrap();
+    }
+
+    /// While one intake waits to be tried again, the other stays up on the
+    /// settings it went back to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retry_leaves_an_intake_running_on_its_last_settings() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = holder.local_addr().unwrap().to_string();
+        let mut config = Config::default();
+        config.extractors.vector.enabled = true;
+        config.extractors.vector.allow_insecure_transport = true;
+        let (mut intakes, shutdown) = intakes(&config);
+        reload_on_a_free_port(&mut intakes, &mut config).await;
+
+        config.extractors.vector.grpc_bind_address = held;
+        config.ingest.enabled = true;
+        config.ingest.auth_token = Some("file:/none/token".to_owned().into());
+        let mut running = Vec::new();
+        for attempt in ["reload", "retry"] {
+            assert!(!intakes.reload(&config).await, "{attempt}");
+            let vector = intakes.vector.as_ref().expect("on its last settings");
+            running.push(vector.cancel.clone());
+        }
+        assert!(!running[0].is_cancelled(), "the retry left it alone");
         shutdown.cancel();
         intakes.close().await.unwrap();
     }

@@ -130,25 +130,36 @@ pub(super) struct UnreadMerged {
 }
 
 /// What nothing reads in `merged`, a config with the environment laid over it.
+/// `files` says `merged` has the settings files too. Without them a variable set
+/// every key, one inside a map the variable holds included.
 ///
 /// # Errors
 ///
 /// Names every key and variable under `kafka.tls`, because a producer would
 /// run without the CA or client certificate it was given.
-pub(super) fn unread_merged(merged: &figment::Figment) -> Result<UnreadMerged> {
+pub(super) fn unread_merged(merged: &figment::Figment, files: bool) -> Result<UnreadMerged> {
     const ORIGIN: &str = "the merged config";
     let merged: serde_json::Value = merged
         .extract()
         .map_err(|_| Error::Config(format!("{ORIGIN} is not a config")))?;
     let set = env_names();
     let split = |ignored: Vec<String>| {
-        let variables = set
+        let mut variables: Vec<String> = set
             .iter()
             .filter(|(key, _)| key.contains('.') && under_any(key, &ignored))
             .map(|(_, name)| name.clone())
             .collect();
         let from_env = |path: &String| set.iter().any(|(key, _)| under(key, path));
-        let keys = ignored.into_iter().filter(|key| !from_env(key)).collect();
+        let mut keys: Vec<String> = ignored.into_iter().filter(|key| !from_env(key)).collect();
+        if !files {
+            for (key, name) in &set {
+                let before = keys.len();
+                keys.retain(|path| !under(path, key));
+                if keys.len() < before {
+                    variables.push(name.clone());
+                }
+            }
+        }
         UnreadMerged { keys, variables }
     };
 

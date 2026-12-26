@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "Main configuration struct.\n\n## Hot-reload behaviour\n\nThe config file is re-read on SIGHUP, when the file changes, and every\n`config_reload_secs` when that is set. A reload that does not validate is\nrefused and the running config kept, and an intake that cannot start on its\nnew settings goes back to its last working ones, or stays stopped when its\ntoken, `allow_unauthenticated` or TLS changed. Not every setting takes\neffect without a restart.\n\n**Hot-reloaded:**\n- `scheduler.default_interval_secs`, `scheduler.jitter_percent`,\n  `cursor.default_window_hours`, `cursor.on_missing_cursor` -- the scheduler\n  re-reads them on each tick\n- `sources.*.filter`, `output.routes`, `output.topic_suffix`,\n  `kafka.topic_suffix`, `org_id`, `default_org_id`, `unwrap_nested_json`,\n  `accumulate`, `oversize`, `self_regulation` -- each source re-reads them\n  on each tick, and `org_id` and `default_org_id` are also re-read for each\n  extractor record\n- adding, removing or changing a source, `enabled` and credentials\n  included -- its fetch task is started, stopped or rebuilt, its `env:` and\n  `vault:` specs resolved first\n- `ingest.*` -- the listener is closed and started again, `auth_token`\n  resolved first\n- `extractors.*` -- a container extractor added, removed or changed is\n  started, stopped or replaced, and the Vector extractor is rebuilt, as it\n  is when the topic suffix changes\n\n**Requires pod restart:**\n- `output.*` other than the two above -- transports and destinations are\n  built at startup\n- `kafka.*` other than `topic_suffix` -- transport config bound at startup\n- `metrics.*` -- metrics server binds at startup\n- `instance_id` -- cursor key prefix set at startup\n- `cursor.directory` -- cursor store created at startup\n- `scheduler.max_concurrent_fetches` -- semaphore created at startup\n- `dlq.*` -- DLQ created at startup\n- `memory.*` -- memory guard created at startup\n- `config_reload_secs` -- the reloader's own intervals are set at startup\n- `rest_client.*` -- the REST client and credential exchange client are\n  built at startup",
+  "description": "Main configuration struct.\n\n## Hot-reload behaviour\n\nThe config file is re-read on SIGHUP, when the file changes, and every\n`config_reload_secs` when that is set. A reload that does not validate is\nrefused and the running config kept, and an intake that cannot start on its\nnew settings goes back to its last working ones, or stays stopped when its\ntoken, `allow_unauthenticated`, `allow_insecure_transport` or TLS changed.\nNot every setting takes effect without a restart.\n\n**Hot-reloaded:**\n- `scheduler.default_interval_secs`, `scheduler.jitter_percent`,\n  `cursor.default_window_hours`, `cursor.on_missing_cursor` -- the scheduler\n  re-reads them on each tick\n- `sources.*.filter`, `output.routes`, `output.topic_suffix`,\n  `kafka.topic_suffix`, `org_id`, `default_org_id`, `unwrap_nested_json`,\n  `accumulate`, `oversize`, `self_regulation` -- each source re-reads them\n  on each tick, and `org_id` and `default_org_id` are also re-read for each\n  extractor record\n- adding, removing or changing a source, `enabled` and credentials\n  included -- its fetch task is started, stopped or rebuilt, its `env:` and\n  `vault:` specs resolved first\n- `ingest.*` -- the listener is closed and started again, `auth_token`\n  resolved first\n- `extractors.*` -- a container extractor added, removed or changed is\n  started, stopped or replaced, and the Vector extractor is rebuilt, as it\n  is when the topic suffix changes\n\n**Requires pod restart:**\n- `output.*` other than the two above -- transports and destinations are\n  built at startup\n- `kafka.*` other than `topic_suffix` -- transport config bound at startup\n- `metrics.*` -- metrics server binds at startup\n- `instance_id` -- cursor key prefix set at startup\n- `cursor.directory` -- cursor store created at startup\n- `scheduler.max_concurrent_fetches` -- semaphore created at startup\n- `dlq.*` -- DLQ created at startup\n- `memory.*` -- memory guard created at startup\n- `config_reload_secs` -- the reloader's own intervals are set at startup\n- `rest_client.*` -- the REST client and credential exchange client are\n  built at startup",
   "type": "object",
   "properties": {
     "scheduler": {
@@ -2219,7 +2219,7 @@
           "default": false
         },
         "token": {
-          "description": "Org-admin user token (xoxa-... or xoxb-...) with `auditlogs:read`.\nAlways redacted on serialisation.",
+          "description": "Org-admin user token (`xoxp-...`) with `auditlogs:read`.\nAlways redacted on serialisation.",
           "type": [
             "string",
             "null"
@@ -5925,7 +5925,7 @@
           "default": null
         },
         "max_pages": {
-          "description": "Page ceiling per batch. Past it the batch's other rows are cut from the\ntick with a warning, or the unit fails when it reads a window.",
+          "description": "Page ceiling per batch. A batch with pages past it fails the unit: at\nonce when it reads a window or is a dump, else after the other batches\nare read.",
           "type": [
             "integer",
             "null"
@@ -5935,15 +5935,46 @@
           "default": null
         },
         "skip_refused": {
-          "description": "Pass over a batch the provider refuses (a 4xx other than a 401, a\ntimeout or a throttle) rather than failing the unit. The value is a\ntemplate over `ids` for the name the warning gives. Needs a `batch` of\n1 and a unit that reads no window. The unit still fails when every\nbatch is refused.",
-          "type": [
-            "string",
-            "null"
+          "description": "The one refusal passed over rather than failing the unit, as of an item\ndeleted since the listing. Needs a `batch` of 1 and a unit that reads no\nwindow and is no dump. The unit still fails when every batch is refused.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SkipRefusedSpec"
+            },
+            {
+              "type": "null"
+            }
           ],
           "default": null
         }
       },
       "additionalProperties": false
+    },
+    "SkipRefusedSpec": {
+      "description": "The provider's answer for an item that is gone, which its status alone does\nnot tell from a credential the provider no longer takes.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "The status the refusal carries.",
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "body_contains": {
+          "description": "The provider's error code, or other text only this refusal has.",
+          "type": "string"
+        },
+        "name": {
+          "description": "A template over `ids` for the name the warning gives the item.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "body_contains",
+        "name"
+      ]
     },
     "ManifestSpec": {
       "description": "A manifest: the endpoint's rows are POINTERS to content, and the rows\nof the unit are what one request per pointer returns (the OMAP content\nlist, whose items name blobs of records). Each framed row of the pages\nis an item the templates read as `{{ item }}`. With `key` and\n`position` set, every row of an item carries an item checkpoint mark\nthat the driver commits once the row is acknowledged.",
@@ -6719,7 +6750,7 @@
           "default": 1000
         },
         "in_flight": {
-          "description": "Concurrent sends per flush on a transport without a native batch call.\n\nDefaults to 1000, the default `max_rows`, and does not follow a\n`max_rows` set higher: scalo's Kafka transport awaits each produce's\ndelivery report, so a bound below `max_rows` serialises the flush\nagainst the broker's round trip. The batch does not grow with it, as\nit is already in memory and already leased.",
+          "description": "Records of a flush sent at a time: as one block when every default\noutput is Kafka, else as concurrent sends.\n\nDefaults to 1000, the default `max_rows`, and does not follow a\n`max_rows` set higher. Each block or send waits for its delivery\nreport, so a bound below `max_rows` serialises the flush against the\nbroker's round trip. The batch does not grow with it, as it is already\nin memory and already leased.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
@@ -7462,7 +7493,7 @@
       "type": "object",
       "properties": {
         "paths": {
-          "description": "Globs of the files to read. A symbolic link that leads to nothing or out\nof the directory a glob starts in is skipped, and so is a volume's\n`lost+found` that can't be read. Anything else a glob reaches and can't\nread fails the tick, so no file is passed over.",
+          "description": "Globs of the files to read. A symbolic link that leads to nothing or out\nof the directory a glob starts in is skipped, and `**` enters no linked\nfolder. A `lost+found` at the root of a volume is skipped while it can't\nbe read. Anything else a glob reaches and can't read fails the tick. A\nfile is missed only when it lands after the listing with the change time\nof the last file read and a path that sorts before it.",
           "type": "array",
           "items": {
             "type": "string"
@@ -9815,7 +9846,7 @@
           "default": ""
         },
         "default_window_hours": {
-          "description": "The widest span one tick fetches, in hours, and the lookback when no\ncursor exists -- a source further behind than this drains a span per\ntick, floored at the fetch interval.",
+          "description": "The widest span one tick fetches, in hours, and the lookback when no\ncursor exists -- a source further behind than this drains a span per\ntick, floored at the time from one tick to the next.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,

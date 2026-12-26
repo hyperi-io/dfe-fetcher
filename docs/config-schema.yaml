@@ -9,8 +9,8 @@ description: |-
   `config_reload_secs` when that is set. A reload that does not validate is
   refused and the running config kept, and an intake that cannot start on its
   new settings goes back to its last working ones, or stays stopped when its
-  token, `allow_unauthenticated` or TLS changed. Not every setting takes
-  effect without a restart.
+  token, `allow_unauthenticated`, `allow_insecure_transport` or TLS changed.
+  Not every setting takes effect without a restart.
 
   **Hot-reloaded:**
   - `scheduler.default_interval_secs`, `scheduler.jitter_percent`,
@@ -1956,7 +1956,7 @@ $defs:
         default: false
       token:
         description: |-
-          Org-admin user token (xoxa-... or xoxb-...) with `auditlogs:read`.
+          Org-admin user token (`xoxp-...`) with `auditlogs:read`.
           Always redacted on serialisation.
         type:
         - string
@@ -5200,8 +5200,9 @@ $defs:
         default: null
       max_pages:
         description: |-
-          Page ceiling per batch. Past it the batch's other rows are cut from the
-          tick with a warning, or the unit fails when it reads a window.
+          Page ceiling per batch. A batch with pages past it fails the unit: at
+          once when it reads a window or is a dump, else after the other batches
+          are read.
         type:
         - integer
         - "null"
@@ -5210,16 +5211,37 @@ $defs:
         default: null
       skip_refused:
         description: |-
-          Pass over a batch the provider refuses (a 4xx other than a 401, a
-          timeout or a throttle) rather than failing the unit. The value is a
-          template over `ids` for the name the warning gives. Needs a `batch` of
-          1 and a unit that reads no window. The unit still fails when every
-          batch is refused.
-        type:
-        - string
-        - "null"
+          The one refusal passed over rather than failing the unit, as of an item
+          deleted since the listing. Needs a `batch` of 1 and a unit that reads no
+          window and is no dump. The unit still fails when every batch is refused.
+        anyOf:
+        - $ref: "#/$defs/SkipRefusedSpec"
+        - type: "null"
         default: null
     additionalProperties: false
+  SkipRefusedSpec:
+    description: |-
+      The provider's answer for an item that is gone, which its status alone does
+      not tell from a credential the provider no longer takes.
+    type: object
+    properties:
+      status:
+        description: The status the refusal carries.
+        type: integer
+        format: uint16
+        minimum: 0
+        maximum: 65535
+      body_contains:
+        description: The provider's error code, or other text only this refusal has.
+        type: string
+      name:
+        description: A template over `ids` for the name the warning gives the item.
+        type: string
+    additionalProperties: false
+    required:
+    - status
+    - body_contains
+    - name
   ManifestSpec:
     description: |-
       A manifest: the endpoint's rows are POINTERS to content, and the rows
@@ -5898,13 +5920,14 @@ $defs:
         default: 1000
       in_flight:
         description: |-
-          Concurrent sends per flush on a transport without a native batch call.
+          Records of a flush sent at a time: as one block when every default
+          output is Kafka, else as concurrent sends.
 
           Defaults to 1000, the default `max_rows`, and does not follow a
-          `max_rows` set higher: scalo's Kafka transport awaits each produce's
-          delivery report, so a bound below `max_rows` serialises the flush
-          against the broker's round trip. The batch does not grow with it, as
-          it is already in memory and already leased.
+          `max_rows` set higher. Each block or send waits for its delivery
+          report, so a bound below `max_rows` serialises the flush against the
+          broker's round trip. The batch does not grow with it, as it is already
+          in memory and already leased.
         type: integer
         format: uint
         minimum: 0
@@ -6512,9 +6535,11 @@ $defs:
       paths:
         description: |-
           Globs of the files to read. A symbolic link that leads to nothing or out
-          of the directory a glob starts in is skipped, and so is a volume's
-          `lost+found` that can't be read. Anything else a glob reaches and can't
-          read fails the tick, so no file is passed over.
+          of the directory a glob starts in is skipped, and `**` enters no linked
+          folder. A `lost+found` at the root of a volume is skipped while it can't
+          be read. Anything else a glob reaches and can't read fails the tick. A
+          file is missed only when it lands after the listing with the change time
+          of the last file read and a path that sorts before it.
         type: array
         items:
           type: string
@@ -8957,7 +8982,7 @@ $defs:
         description: |-
           The widest span one tick fetches, in hours, and the lookback when no
           cursor exists -- a source further behind than this drains a span per
-          tick, floored at the fetch interval.
+          tick, floored at the time from one tick to the next.
         type: integer
         format: uint64
         minimum: 0

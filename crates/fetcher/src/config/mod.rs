@@ -67,8 +67,8 @@ pub type SharedConfig = scalo::config::shared::SharedConfig<Config>;
 /// `config_reload_secs` when that is set. A reload that does not validate is
 /// refused and the running config kept, and an intake that cannot start on its
 /// new settings goes back to its last working ones, or stays stopped when its
-/// token, `allow_unauthenticated` or TLS changed. Not every setting takes
-/// effect without a restart.
+/// token, `allow_unauthenticated`, `allow_insecure_transport` or TLS changed.
+/// Not every setting takes effect without a restart.
 ///
 /// **Hot-reloaded:**
 /// - `scheduler.default_interval_secs`, `scheduler.jitter_percent`,
@@ -746,6 +746,7 @@ impl Config {
             let plaintext_allowed = vector.listen_tls.is_some()
                 || vector.allow_insecure_transport
                 || !scalo::env::is_production();
+            let mut bound = std::collections::BTreeSet::new();
             for listener in vector.listeners()? {
                 let Ok(address) = listener.bind_address.parse::<std::net::SocketAddr>() else {
                     return Err(Error::Config(format!(
@@ -753,6 +754,13 @@ impl Config {
                         listener.bind_address
                     )));
                 };
+                // Port 0 takes a free one each time.
+                if !bound.insert(address) && address.port() != 0 {
+                    return Err(Error::Config(format!(
+                        "extractors.vector: two listeners bind {address}. Give each instance its \
+                         own grpc_bind_address"
+                    )));
+                }
                 // scalo refuses the same listener at bind, after a reload has
                 // already stopped the running one.
                 if !plaintext_allowed && !address.ip().to_canonical().is_loopback() {
@@ -1160,7 +1168,7 @@ fn apply_nested_env(config: &mut Config, cascade: Option<&serde_json::Value>) ->
             Ok((merged, whole)) => {
                 *config = merged;
                 config.config_path = config_path;
-                let unread = unknown::unread_merged(&whole)?;
+                let unread = unknown::unread_merged(&whole, cascade.is_some())?;
                 config.unknown_variables = unread.variables;
                 if cascade.is_some() {
                     config.unknown_keys = unread.keys;
@@ -3355,7 +3363,7 @@ pub struct SlackSourceConfig {
     /// Enable Slack source.
     pub enabled: bool,
 
-    /// Org-admin user token (xoxa-... or xoxb-...) with `auditlogs:read`.
+    /// Org-admin user token (`xoxp-...`) with `auditlogs:read`.
     /// Always redacted on serialisation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<SensitiveString>,
@@ -5542,7 +5550,7 @@ pub struct CursorConfig {
 
     /// The widest span one tick fetches, in hours, and the lookback when no
     /// cursor exists -- a source further behind than this drains a span per
-    /// tick, floored at the fetch interval.
+    /// tick, floored at the time from one tick to the next.
     pub default_window_hours: u64,
 
     /// What a tick does when its source has no cursor. A cursor never stored
@@ -6643,6 +6651,11 @@ mod tests {
         );
         cfg.extractors.vector.instances[1] = vector_instance("firewall", None);
 
+        // The shared address named outright is the same clash.
+        cfg.extractors.vector.instances[1].grpc_bind_address = Some("0.0.0.0:6000".into());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("two listeners bind 0.0.0.0:6000"), "{err}");
+
         cfg.extractors.vector.instances[1].grpc_bind_address = Some("127.0.0.1:6001".into());
         cfg.validate()
             .expect("one shared instance and one on its own listener load");
@@ -6967,10 +6980,14 @@ kafka:
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, "org_id: acme\n").unwrap();
-        for (var, want) in cases {
-            with_env(&[(var, "123456")], || {
+        // A map in one variable sets every key in it.
+        let map = "DFE_FETCHER_SOURCES__AWS";
+        let maps = [("{regoin=\"x\"}", &[map][..]), ("{region=\"x\"}", &[])];
+        let one = cases.iter().map(|(var, want)| (*var, "123456", *want));
+        for (var, value, want) in one.chain(maps.map(|(value, want)| (map, value, want))) {
+            with_env(&[(var, value)], || {
                 let config = Config::load_from_file(path.to_str().unwrap()).unwrap();
-                assert_eq!(config.unknown_variables, *want, "{var}");
+                assert_eq!(config.unknown_variables, want, "{var}={value}");
                 assert_eq!(config.unknown_keys, [] as [String; 0], "{var}");
             });
         }
