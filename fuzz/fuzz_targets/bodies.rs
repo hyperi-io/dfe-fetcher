@@ -531,6 +531,8 @@ pub fn hooks(data: &[u8]) {
         .map(Bytes::copy_from_slice)
         .collect();
     let _ = builder.fold(&rows, &ctx);
+    let page = futures::stream::iter(rows.into_iter().map(Ok)).boxed();
+    let _ = block_on(builder.expand_stream(page, ctx.clone()).count());
     if let Ok(Value::Array(ids)) = serde_json::from_slice::<Value>(rest) {
         let _ = builder.request_ids(&ids, &ctx);
     }

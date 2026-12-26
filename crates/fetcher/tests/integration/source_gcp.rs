@@ -404,7 +404,12 @@ async fn every_logging_unit_sends_its_documented_filter() {
     for row in rows.iter().map(enriched) {
         let audit = !["gcp.vpc_flow_logs", "gcp.dns_queries"].contains(&&*row.source_fetcher);
         let label = &row.row["labels"]["payload"];
-        assert_eq!(label.is_string(), audit, "{}: {label}", row.source_fetcher);
+        let landed = if audit {
+            json!(APPLIED)
+        } else {
+            json!({"kind": "Pod"})
+        };
+        assert_eq!(*label, landed, "{}", row.source_fetcher);
     }
     let mut clauses: Vec<String> = requests_to(&server, ENTRIES)
         .await
@@ -505,7 +510,7 @@ async fn test_gcp_fetch_cloud_logging_success() {
     mount_entries(
         &server,
         vec![
-            json!({"severity": "WARNING", "textPayload": "disk nearly full", "insertId": "w"}),
+            json!({"severity": "WARNING", "textPayload": "disk nearly full", "insertId": "w", "labels": {"payload": APPLIED}}),
             json!({"severity": "ERROR", "textPayload": "connection timeout", "insertId": "e"}),
         ],
     )
@@ -514,6 +519,7 @@ async fn test_gcp_fetch_cloud_logging_success() {
     outcome.expect("fetch");
     assert_eq!(insert_ids(&rows), ["w", "e"]);
     assert_eq!(enriched(&rows[0]).source_fetcher, "gcp.cloud_logging");
+    assert_eq!(rows[0].record["labels"]["payload"], APPLIED);
     let body = body_of(&requests_to(&server, ENTRIES).await[0]);
     assert!(
         body["filter"]

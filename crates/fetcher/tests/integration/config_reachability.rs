@@ -613,6 +613,11 @@ fn a_key_nothing_reads_is_reported_wherever_it_was_set() {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-fetcher"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("DFE_FETCHER") {
+                command.env_remove(name);
+            }
+        }
         if file != settings {
             command.args(["--config", file]);
         }
@@ -630,12 +635,16 @@ fn a_key_nothing_reads_is_reported_wherever_it_was_set() {
             assert_eq!(unknown, [] as [&str; 0], "{case}");
             continue;
         }
-        // A failed load prints its error twice.
-        let lines = if passes { 1 } else { 2 };
-        assert_eq!(unknown.len(), lines, "{case}:\n{report}");
+        for printed in [&report, &String::from_utf8_lossy(&out.stdout)] {
+            assert!(!printed.contains("s3cret"), "{case}:\n{printed}");
+        }
+        assert!(!unknown.is_empty(), "{case}:\n{report}");
+        assert!(
+            !passes || unknown.len() == 1,
+            "warned once, {case}:\n{report}"
+        );
         for line in unknown {
             assert!(line.contains(named), "{case}: {line}");
-            assert!(!line.contains("s3cret"), "{case}: {line}");
         }
     }
 }

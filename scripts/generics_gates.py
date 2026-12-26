@@ -323,9 +323,12 @@ def check_budgets(report: Report) -> None:
         print(f"     {lines:4} / {cap:3} {state:4} {rel}")
         if lines > cap:
             report.fail(f"{rel} is {lines} lines against a budget of {cap}")
-    for path in sorted((REPO / "crates/rest/src/hooks").glob("*.rs")):
-        rel = path.relative_to(REPO).as_posix()
-        if path.name != "mod.rs" and rel not in BUDGETS:
+    hooks = "crates/rest/src/hooks"
+    done = run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", hooks])
+    if done.returncode != 0:
+        report.fail(f"git ls-files failed for the hook budgets: {done.stderr.strip()}")
+    for rel in sorted(set(done.stdout.splitlines())):
+        if rel.endswith(".rs") and rel != f"{hooks}/mod.rs" and rel not in BUDGETS:
             report.fail(f"{rel} has no line budget in BUDGETS")
     auth = rust_lines(REPO / "crates/rest/src/auth.rs")
     print(f"     {auth:4} / --- info crates/rest/src/auth.rs (signers, accepted over budget)")

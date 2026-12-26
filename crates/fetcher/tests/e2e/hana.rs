@@ -295,7 +295,7 @@ const AUDIT_QUERY: &str = "SELECT COALESCE(TIMESTAMP, '1970-01-01 00:00:00') AS 
     AS ROW_HASH, USER_NAME, EVENT_ACTION, EVENT_STATUS, STATEMENT_STRING FROM SYS.AUDIT_LOG";
 
 #[tokio::test]
-#[ignore = "needs a live HANA system: see the module doc"]
+#[ignore = "needs a live HANA system with an entry in its audit log: see the module doc"]
 async fn sys_audit_log_is_read_in_key_order_and_a_one_row_page_resume_reads_what_one_read_does() {
     let keys = ["TIMESTAMP", "CONNECTION_ID", "ROW_HASH"];
     let audit = store(AUDIT_QUERY, &keys);
@@ -323,6 +323,14 @@ async fn sys_audit_log_is_read_in_key_order_and_a_one_row_page_resume_reads_what
         assert_eq!(keys_of(&page[0]), key, "each distinct key once, in order");
         after = Some(key);
     }
+    let last = after.clone();
+    let past = rows(audit.tail(after, 1))
+        .await
+        .expect("the page past them");
+    assert!(
+        past.iter().all(|row| Some(keys_of(row)) != last),
+        "the last key is not read again"
+    );
     for row in &all {
         let json = json_of(row);
         assert!(
