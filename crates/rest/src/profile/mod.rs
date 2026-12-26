@@ -1432,8 +1432,8 @@ pub struct RowsSpec {
     pub header: bool,
     /// How an XML body becomes rows (`xml` only).
     pub xml: XmlConfig,
-    /// Each framed row is a JSON string whose content is the row; it is
-    /// unquoted before it is a row.
+    /// Each framed row is a JSON string holding the row, unquoted
+    /// before the row builder runs.
     pub quoted: bool,
     /// A transform each framed row goes through before it is a row.
     pub builder: Option<RowBuilderKind>,

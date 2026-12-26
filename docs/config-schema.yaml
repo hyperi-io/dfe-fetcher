@@ -4464,8 +4464,8 @@ $defs:
               detail: Detail
       quoted:
         description: |-
-          Each framed row is a JSON string whose content is the row; it is
-          unquoted before it is a row.
+          Each framed row is a JSON string holding the row, unquoted
+          before the row builder runs.
         type: boolean
         default: false
       builder:
@@ -6512,8 +6512,9 @@ $defs:
       paths:
         description: |-
           Globs of the files to read. A symbolic link that leads to nothing or out
-          of the directory a glob starts in is skipped. Anything else a glob
-          reaches and can't read fails the tick, so no file is passed over.
+          of the directory a glob starts in is skipped, and so is a volume's
+          `lost+found` that can't be read. Anything else a glob reaches and can't
+          read fails the tick, so no file is passed over.
         type: array
         items:
           type: string

@@ -170,12 +170,14 @@ A dump scoped per tick opens its snapshot before the first row, so an empty stor
 
 ## Interfaces
 
+What each kind of unit marks as read, and the topic its rows land on:
+
 | Reader and unit | Checkpoint mark | Lands on |
 |---|---|---|
 | REST, incremental | The unit's position in the scheduler's cursor. A manifest unit marks each item | `<topic>` |
-| REST, dump | None | `<topic>-<unit>` |
+| REST, dump | - | `<topic>-<unit>` |
 | REST, queue | Ack id per row | `<topic>` |
-| DB dump | None | `<topic>-<unit>` |
+| DB dump | - | `<topic>-<unit>` |
 | DB tail | Key tuple per row, or the resume token on a MongoDB change stream | `<topic>` |
 | File dump | Path and change time per file | `<topic>-<unit>` |
 | File tail | Fingerprint and end offset per line | `<topic>` |
@@ -184,7 +186,9 @@ The topic suffix (`_land` by default) is appended to every topic. `topic_per_dum
 
 A REST profile describes an API with no identity, and an instance binds it to one deployment's credentials, `vars`, topic and interval. Every struct rejects unknown keys and every enum is closed, so a typo fails the load with its YAML line. The grammar is in [reference/profile-grammar.md](reference/profile-grammar.md).
 
-A DB tail selects rows past the last committed key tuple, in key order. A file dump reads each matched file once (NDJSON, a JSON array, CSV or XML, gzip by magic) and reads it again if it changes in place. A symbolic link that leads to nothing or out of the directory its glob starts in is skipped with a warning. Any other file, link or folder the glob reaches and can't read fails the tick, so the saved position never passes a file that wasn't read. A file tail follows growing files through rotation and truncation on Vector's file tailer, behind the `file-tail` feature. It follows symbolic links wherever they lead because Kubernetes's `/var/log/containers` is made of them. The engines and their drivers are in [reference/db-drivers.md](reference/db-drivers.md).
+A DB tail selects rows past the last committed key tuple, in key order. A file dump reads each matched file once (NDJSON, a JSON array, CSV or XML, gzip by magic) and reads it again if it changes in place. A symbolic link that leads to nothing or out of the directory its glob starts in is skipped with a warning, and a volume's `lost+found` that can't be read is skipped. Any other file, link or folder the glob reaches and can't read fails the tick, so the saved position never passes a file that wasn't read.
+
+A file tail follows growing files through rotation and truncation on Vector's file tailer, behind the `file-tail` feature. It follows symbolic links wherever they lead because Kubernetes's `/var/log/containers` is made of them. The engines and their drivers are in [reference/db-drivers.md](reference/db-drivers.md).
 
 A dump's rows travel as a `begin` frame, a frame per row and an `end` frame with the row count, under one UUIDv7 `snapshot_id`. A consumer rebuilds the store by `snapshot_id`, and a dump with no `end` was cut short. The frames are in [reference/snapshot-envelope.md](reference/snapshot-envelope.md). A single-destination route moves a dump's matching rows to that destination's table but leaves `begin` and `end` behind, so neither table holds a dump that can be reassembled.
 
@@ -200,11 +204,13 @@ Each windowed unit has a separate position in the source's cursor. It moves to t
 
 The cursor's `last_fetch_end` is the oldest position and `units` names the units past it. A unit added to a source starts at the oldest position. A unit that leaves the profile or the config leaves the cursor. Where a profile sets `window.retention`, a unit that reads its window and is further behind than that skips to it, logs one warning when it next reads and records the gap in `dfe_fetcher_window_expired_seconds`.
 
-A source with no cursor is a cold start. `cursor.on_missing_cursor: lookback` (the default) fetches the last `default_window_hours`, so a lost cursor skips anything older. `refuse` fetches nothing until a cursor exists, so a new source never starts unaided. A cursor read that fails is refused under either setting and tried again next tick. A unit checkpoint that can't be read logs `checkpoint read failed; starting the unit over` and the unit starts from empty.
+A source with no cursor is a cold start. `cursor.on_missing_cursor: lookback` (the default) fetches the last `default_window_hours`, so a lost cursor skips anything older. `refuse` fetches nothing until a cursor exists, so a new source never starts unaided. A cursor read that fails is rejected under either setting and tried again next tick. A unit checkpoint that can't be read logs `checkpoint read failed; starting the unit over` and the unit starts from empty.
 
 A cursor directory with no volume behind it loses every cursor on a restart. The chart mounts a persistent 1 GiB volume for it.
 
 ## Key metrics
+
+The framework's series on `/metrics`:
 
 | Metric | Healthy when |
 |---|---|

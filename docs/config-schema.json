@@ -5063,7 +5063,7 @@
           }
         },
         "quoted": {
-          "description": "Each framed row is a JSON string whose content is the row; it is\nunquoted before it is a row.",
+          "description": "Each framed row is a JSON string holding the row, unquoted\nbefore the row builder runs.",
           "type": "boolean",
           "default": false
         },
@@ -7462,7 +7462,7 @@
       "type": "object",
       "properties": {
         "paths": {
-          "description": "Globs of the files to read. A symbolic link that leads to nothing or out\nof the directory a glob starts in is skipped. Anything else a glob\nreaches and can't read fails the tick, so no file is passed over.",
+          "description": "Globs of the files to read. A symbolic link that leads to nothing or out\nof the directory a glob starts in is skipped, and so is a volume's\n`lost+found` that can't be read. Anything else a glob reaches and can't\nread fails the tick, so no file is passed over.",
           "type": "array",
           "items": {
             "type": "string"

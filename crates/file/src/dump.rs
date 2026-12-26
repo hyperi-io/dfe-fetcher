@@ -123,8 +123,9 @@ impl DumpDecoder {
 #[serde(default, deny_unknown_fields)]
 pub struct DumpSpec {
     /// Globs of the files to read. A symbolic link that leads to nothing or out
-    /// of the directory a glob starts in is skipped. Anything else a glob
-    /// reaches and can't read fails the tick, so no file is passed over.
+    /// of the directory a glob starts in is skipped, and so is a volume's
+    /// `lost+found` that can't be read. Anything else a glob reaches and can't
+    /// read fails the tick, so no file is passed over.
     pub paths: Vec<String>,
     /// How each file is framed.
     pub decoder: DumpDecoder,
@@ -260,9 +261,19 @@ fn watched_dir(pattern: &str) -> std::io::Result<PathBuf> {
 /// A path a pattern matched, or one the walk could not look into.
 type Matched = std::result::Result<PathBuf, (PathBuf, std::io::Error)>;
 
+/// The folder `fsck` keeps at the root of an ext4 volume, which only root can
+/// enter.
+const LOST_AND_FOUND: &str = "lost+found";
+
+/// Whether `path` is a folder this process may not read.
+fn is_locked(path: &Path) -> bool {
+    path.is_dir()
+        && std::fs::read_dir(path).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 /// Push each path under `at` that `parts` match, and each folder on the way that
-/// can't be read. The glob crate's own walk says nothing of a folder it can't
-/// enter to look for a plain name.
+/// can't be read, but for a locked [`LOST_AND_FOUND`]. The glob crate's own walk
+/// says nothing of a folder it can't enter to look for a plain name.
 fn walk(at: &Path, parts: &[glob::Pattern], matched: &mut Vec<Matched>) {
     let Some((part, rest)) = parts.split_first() else {
         matched.push(Ok(at.to_owned()));
@@ -299,6 +310,9 @@ fn walk(at: &Path, parts: &[glob::Pattern], matched: &mut Vec<Matched>) {
             continue;
         };
         let path = at.join(name);
+        if name == LOST_AND_FOUND && is_locked(&path) {
+            continue;
+        }
         if !any_depth {
             if part.matches(name) {
                 walk(&path, rest, matched);
@@ -1221,6 +1235,31 @@ mod tests {
             for id in ["old", "new"] {
                 let row = format!("{{\"id\":\"{id}\"}}");
                 assert!(read.contains(&row), "{case}: {id} in {read:?}");
+            }
+        }
+    }
+
+    /// `lost+found` is passed over where it can't be entered and read where it
+    /// can. Any other folder a wildcard can't enter fails the listing.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_locked_lost_and_found_is_passed_over() {
+        for pattern in ["*/*.json", "*/a.json", "**/*.json"] {
+            for (folder, mode, listed) in [
+                ("lost+found", 0o000, Some(1)),
+                ("lost+found", 0o755, Some(2)),
+                ("lost", 0o000, None),
+            ] {
+                let dir = tempfile::TempDir::new().unwrap();
+                for name in ["app", folder] {
+                    std::fs::create_dir(dir.path().join(name)).unwrap();
+                    std::fs::write(dir.path().join(name).join("a.json"), "[]").unwrap();
+                }
+                set_mode(&dir.path().join(folder), mode);
+                let found = list(&[format!("{}/{pattern}", dir.path().display())], None);
+                set_mode(&dir.path().join(folder), 0o755);
+                let found = found.ok().map(|found| found.len());
+                assert_eq!(found, listed, "{pattern}, {folder} at {mode:o}");
             }
         }
     }
