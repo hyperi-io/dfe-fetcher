@@ -160,7 +160,6 @@ impl Envelope {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     id: Uuid,
-    at: DateTime<Utc>,
     store: Arc<str>,
     seq: u64,
     /// `"snapshot_id":"..","snapshot_at":"..","timestamp":"..","store":"..","seq":`
@@ -198,7 +197,6 @@ impl Snapshot {
         head.extend_from_slice(b",\"seq\":");
         Self {
             id,
-            at,
             store: Arc::from(store),
             seq: 0,
             head,
@@ -209,12 +207,6 @@ impl Snapshot {
     #[must_use]
     pub fn id(&self) -> Uuid {
         self.id
-    }
-
-    /// When the dump started.
-    #[must_use]
-    pub fn started_at(&self) -> DateTime<Utc> {
-        self.at
     }
 
     /// The `store` every frame carries.
@@ -366,7 +358,6 @@ pub enum Status {
 struct Partial {
     rows: BTreeMap<u64, serde_json::Value>,
     stubs: BTreeMap<u64, Option<String>>,
-    begun: bool,
     row_count: Option<u64>,
 }
 
@@ -410,7 +401,7 @@ impl Reassembler {
             .entry(envelope.head().snapshot_id)
             .or_default();
         match envelope {
-            Envelope::Begin { .. } => partial.begun = true,
+            Envelope::Begin { .. } => {}
             Envelope::Row { head, record } => {
                 partial.rows.insert(head.seq, record);
             }
@@ -420,12 +411,6 @@ impl Reassembler {
             Envelope::End { row_count, .. } => partial.row_count = Some(row_count),
         }
         Ok(kind)
-    }
-
-    /// Whether `begin` has been seen for this snapshot.
-    #[must_use]
-    pub fn has_begun(&self, id: Uuid) -> bool {
-        self.snapshots.get(&id).is_some_and(|p| p.begun)
     }
 
     /// Reassembly state of one snapshot.

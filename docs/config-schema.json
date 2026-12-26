@@ -8224,7 +8224,7 @@
       }
     },
     "KafkaConfig": {
-      "description": "Legacy Kafka producer configuration.\n\n**Deprecated:** Use `output.kafka` (scalo `KafkaConfig`) instead.\nThis struct is kept for backward compatibility with existing config files\nthat use the top-level `kafka:` section. Will be removed in next major version.\n\nMigration: move your `kafka:` settings under `output.kafka:` using scalo\n`KafkaConfig` format (profiles, `librdkafka_overrides`, standard field names).",
+      "description": "The Kafka producer. `output.kafka`, scalo's own section with its profiles,\nreplaces it whole when set.",
       "type": "object",
       "properties": {
         "brokers": {

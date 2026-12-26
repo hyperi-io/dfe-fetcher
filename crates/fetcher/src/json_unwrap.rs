@@ -210,12 +210,8 @@ mod tests {
         assert!(parsed["l1"].is_object());
         assert!(parsed["l1"]["l2"].is_object());
         assert!(parsed["l1"]["l2"]["l3"].is_object());
-        // Level 4 content (l4) reached but its nested "l5" string should
-        // not have been unwrapped -- depth limit hit
-        let l4 = &parsed["l1"]["l2"]["l3"]["l4"];
-        // Depending on where the depth kicks in, l4 may be a string or object
-        // What matters is we don't recurse indefinitely
-        let _ = l4;
+        // Level 4 is past the limit, so it stays the string it came as.
+        assert_eq!(parsed["l1"]["l2"]["l3"]["l4"], r#"{"l5":42}"#);
     }
 
     #[test]

@@ -118,8 +118,7 @@ pub(super) fn unread(content: &str, origin: &str, ignored: &[String]) -> Result<
     Ok(unread)
 }
 
-/// The `keys` of the section at `path` that `T` serialises no field for. A
-/// removed key serialises none either, and has failed the load by now.
+/// The `keys` of the section at `path` that `T` serialises no field for.
 fn unfielded<T: Default + Serialize>(path: &str, keys: &Keys) -> Result<Vec<String>> {
     let fields =
         serde_json::to_value(T::default()).map_err(|e| Error::Config(format!("{path}: {e}")))?;

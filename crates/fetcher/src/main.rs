@@ -420,13 +420,6 @@ async fn run_fetcher_service(
     // anyone reads them. See `config::resolve` for the spec syntax.
     dfe_fetcher::config::resolve::resolve_config_specs(&mut config).await?;
 
-    // Warn if using legacy kafka: config section instead of output.kafka:
-    if !config.kafka.brokers.is_empty() && config.output.kafka.is_none() {
-        warn!(
-            "Using legacy kafka: config section -- migrate to output.kafka: (scalo KafkaConfig format)"
-        );
-    }
-
     // Register config in the global config registry (enables /config debug endpoint)
     config.register_in_registry();
 
@@ -527,7 +520,6 @@ async fn run_fetcher_service(
                         let used = mg.current_bytes();
                         let limit = mg.limit_bytes();
                         let circuit_open = !state.output_healthy();
-                        // Canonical weighted pressure engine (served to KEDA).
                         scaling.set_component("buffer_depth", buffer_depth(used, limit));
                         scaling.set_memory(used, limit);
                         scaling.set_circuit_open(circuit_open);
@@ -673,13 +665,10 @@ async fn run_fetcher_service(
     Ok(())
 }
 
-/// The fetcher's scaling components, each read as a 0-1 fraction of its saturation.
+/// The fetcher's one scaling component. The memory gate and the output circuit
+/// act on the score by themselves.
 fn scaling_components() -> Vec<ScalingComponent> {
-    vec![
-        ScalingComponent::new("buffer_depth", 0.40, 1.0),
-        ScalingComponent::new("transport_errors", 0.30, 100.0),
-        ScalingComponent::new("memory", 0.30, 1.0),
-    ]
+    vec![ScalingComponent::new("buffer_depth", 1.0, 1.0)]
 }
 
 /// The share of the memory guard's limit the buffered bytes hold, 0 when it has no limit.
@@ -811,7 +800,7 @@ mod tests {
     }
 
     /// An idle fetcher reads near 0 and a buffer that fills the guard's limit
-    /// reads the component's full 40, whatever `memory.limit_bytes` is.
+    /// reads 100, whatever `memory.limit_bytes` is.
     #[test]
     fn buffer_depth_pressure_follows_the_guard_limit() {
         let cases: [(&str, u64, u64, f64); 5] = [
@@ -819,11 +808,11 @@ mod tests {
                 "idle",
                 14_225_408,
                 684_510_412,
-                40.0 * 14_225_408.0 / 684_510_412.0,
+                100.0 * 14_225_408.0 / 684_510_412.0,
             ),
-            ("half full", 50, 100, 20.0),
-            ("full", 100, 100, 40.0),
-            ("over the limit", 500, 100, 40.0),
+            ("half full", 50, 100, 50.0),
+            ("full", 100, 100, 100.0),
+            ("over the limit", 500, 100, 100.0),
             ("no limit", 14_225_408, 0, 0.0),
         ];
         for (name, used, limit, expected) in cases {

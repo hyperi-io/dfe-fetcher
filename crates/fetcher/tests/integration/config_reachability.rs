@@ -513,26 +513,22 @@ fn tls_without_sasl_selects_the_ssl_protocol() {
     );
 }
 
-/// Every TLS key the `tls` sections replaced fails the load, naming the key to
-/// set: the fetcher's own `kafka.tls` keys and scalo's under `output`, so an old
-/// config never runs with its CA or client certificate dropped.
+/// A TLS key nothing reads fails the load by name, so a config never runs with
+/// its CA or client certificate dropped. scalo names the key that replaced one
+/// of its own.
 #[test]
-fn a_removed_tls_key_fails_the_load_naming_its_replacement() {
+fn a_tls_key_nothing_reads_fails_the_load() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     for (body, replacement) in [
         (
             "kafka:\n  tls:\n    ca_file: /ca.pem\n",
-            "ca_paths with trust: bundle",
+            "kafka.tls.ca_file",
         ),
         (
             "kafka:\n  tls:\n    cert_file: /c.pem\n",
-            "client_cert_path",
+            "kafka.tls.cert_file",
         ),
-        ("kafka:\n  tls:\n    key_file: /k.pem\n", "client_key_path"),
-        (
-            "kafka:\n  tls:\n    ca_file: null\n",
-            "ca_paths with trust: bundle",
-        ),
+        ("kafka:\n  tls:\n    key_file: null\n", "kafka.tls.key_file"),
         ("kafka:\n  tls:\n    ca_path: /ca.pem\n", "ca_paths"),
         (
             "output:\n  kafka:\n    ssl_ca_location: /ca.pem\n",

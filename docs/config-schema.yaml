@@ -7178,14 +7178,8 @@ $defs:
           enabled: true
   KafkaConfig:
     description: |-
-      Legacy Kafka producer configuration.
-
-      **Deprecated:** Use `output.kafka` (scalo `KafkaConfig`) instead.
-      This struct is kept for backward compatibility with existing config files
-      that use the top-level `kafka:` section. Will be removed in next major version.
-
-      Migration: move your `kafka:` settings under `output.kafka:` using scalo
-      `KafkaConfig` format (profiles, `librdkafka_overrides`, standard field names).
+      The Kafka producer. `output.kafka`, scalo's own section with its profiles,
+      replaces it whole when set.
     type: object
     properties:
       brokers:

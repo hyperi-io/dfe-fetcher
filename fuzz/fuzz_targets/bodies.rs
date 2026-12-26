@@ -430,7 +430,6 @@ fn reassemble(lines: &[u8]) {
         }
     }
     for id in ids {
-        let _ = reassembler.has_begun(id);
         let _ = reassembler.status(id);
         let _ = reassembler.complete(id);
         let _ = reassembler.oversize_keys(id);

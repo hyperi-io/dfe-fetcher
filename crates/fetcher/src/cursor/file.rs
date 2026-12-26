@@ -19,8 +19,8 @@
 //! ```
 //!
 //! In-memory cache serves reads without file I/O. Writes update the
-//! cache then atomically and durably persist the individual file (write
-//! and sync `.tmp`, rename, sync the directory) on the blocking pool, one
+//! cache then persist the individual file with scalo's `write_durable`,
+//! so a crash leaves the old cursor or the new one, on the blocking pool, one
 //! write per key at a time, each writing the key's newest cached value so
 //! the file never ends on an older one. If the directory is not
 //! writable, the store operates in
@@ -28,7 +28,7 @@
 //! lost on restart.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -179,14 +179,6 @@ impl FileCursorStore {
             .join(format!("{normalised_key}.{CURSOR_EXTENSION}"))
     }
 
-    /// The temp file a cursor is written to before the rename: the cursor path
-    /// with `.tmp` appended. Appending, not `with_extension`, because keys carry
-    /// dots and `with_extension` would swap only the trailing `json`.
-    fn tmp_path(&self, normalised_key: &str) -> PathBuf {
-        self.directory
-            .join(format!("{normalised_key}.{CURSOR_EXTENSION}.tmp"))
-    }
-
     /// Cursor writes started and not yet on disk, for a caller that must know
     /// every commit has landed before it reads the files.
     #[must_use]
@@ -201,9 +193,8 @@ impl FileCursorStore {
     }
 
     /// Persist the key's newest cached value atomically and durably on the
-    /// blocking pool: write `.tmp` and sync it, rename it over the cursor
-    /// file, then sync the directory, so a crash leaves either the old cursor
-    /// or the new one and never an empty file that reads as a cold start.
+    /// blocking pool, so a crash leaves either the old cursor or the new one
+    /// and never an empty file that reads as a cold start.
     ///
     /// The key's write lock moves into the blocking task, so a caller that is
     /// cancelled mid-write still leaves the next writer waiting for this one.
@@ -216,11 +207,11 @@ impl FileCursorStore {
         let json = serde_json::to_string_pretty(&value)
             .map_err(|e| Error::Cursor(format!("failed to serialise cursor: {e}")))?;
         let path = self.cursor_path(normalised_key);
-        let tmp_path = self.tmp_path(normalised_key);
-        let directory = self.directory.clone();
         tokio::task::spawn_blocking(move || {
             let _turn = turn;
-            persist_durably(&tmp_path, &path, &directory, &json)
+            scalo::io::write_durable(&path, json.as_bytes()).map_err(|e| {
+                Error::Cursor(format!("failed to write cursor '{}': {e}", path.display()))
+            })
         })
         .await
         .map_err(|e| Error::Cursor(format!("cursor write task failed: {e}")))?
@@ -263,55 +254,6 @@ impl Drop for Pending {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
-}
-
-/// Write `json` to `tmp` and sync it, rename `tmp` over `path`, then sync
-/// `directory` so the rename itself survives a crash.
-fn persist_durably(tmp: &Path, path: &Path, directory: &Path, json: &str) -> Result<()> {
-    write_synced(tmp, json.as_bytes()).map_err(|e| {
-        let _ = std::fs::remove_file(tmp);
-        Error::Cursor(format!(
-            "failed to write cursor temp file '{}': {e}",
-            tmp.display()
-        ))
-    })?;
-
-    std::fs::rename(tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(tmp);
-        Error::Cursor(format!(
-            "failed to rename '{}' -> '{}': {e}",
-            tmp.display(),
-            path.display()
-        ))
-    })?;
-
-    sync_directory(directory).map_err(|e| {
-        Error::Cursor(format!(
-            "failed to sync cursor directory '{}': {e}",
-            directory.display()
-        ))
-    })
-}
-
-/// Create `path`, write `bytes` and sync them to disk before returning.
-fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-/// Sync a directory's entries, so a rename inside it is durable.
-#[cfg(unix)]
-fn sync_directory(directory: &Path) -> std::io::Result<()> {
-    std::fs::File::open(directory)?.sync_all()
-}
-
-/// `File::open` refuses a directory on Windows, which is not a deployment target.
-#[cfg(not(unix))]
-fn sync_directory(_directory: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 impl CursorStore for FileCursorStore {
@@ -541,32 +483,6 @@ mod tests {
         assert!(store.get("test.key").await.unwrap().is_some());
     }
 
-    /// The temp file is the cursor file's own path with `.tmp` appended. A
-    /// directory squatting on that exact path makes the write fail, which is the
-    /// only way to observe where the store writes before it renames.
-    #[tokio::test]
-    async fn test_temp_file_is_the_cursor_path_plus_tmp() {
-        let tmp = TempDir::new().unwrap();
-        let store = FileCursorStore::new(tmp.path().to_str().unwrap()).unwrap();
-        let blocked = tmp.path().join("gcp.audit.cursor.json.tmp");
-        std::fs::create_dir(&blocked).unwrap();
-
-        let err = store
-            .set("gcp.audit", &make_cursor("gcp.audit"))
-            .await
-            .expect_err("set() must write its temp file at gcp.audit.cursor.json.tmp")
-            .to_string();
-
-        assert!(
-            err.contains("gcp.audit.cursor.json.tmp"),
-            "error must name the temp path it could not write: {err}"
-        );
-        assert!(
-            !tmp.path().join("gcp.audit.cursor.json").exists(),
-            "a failed temp write must not produce a cursor file"
-        );
-    }
-
     /// After the rename, the write opens and syncs the cursor directory, and a
     /// sync it cannot make fails the write rather than reporting a cursor
     /// durable that a crash could still lose. A directory the store can write
@@ -592,7 +508,7 @@ mod tests {
         let err = outcome
             .expect_err("a directory that cannot be synced fails the write")
             .to_string();
-        assert!(err.contains("failed to sync cursor directory"), "{err}");
+        assert!(err.contains("gcp.audit.cursor.json"), "{err}");
         assert!(
             tmp.path().join("gcp.audit.cursor.json").exists(),
             "the synced temp file was renamed into place before the directory sync"
@@ -904,61 +820,30 @@ mod tests {
         }
     }
 
-    /// A write's disk work runs off the runtime thread: its temp file is a
-    /// FIFO with no reader, which blocks the open until one arrives, and a
-    /// second task on the same single-threaded runtime still runs meanwhile.
-    #[cfg(unix)]
+    /// A write's disk work runs on the blocking pool, so a slow disk never holds
+    /// the runtime thread: with the pool's only thread taken, the write waits.
     #[test]
     fn a_write_does_not_block_the_runtime_thread() {
-        use std::io::Read as _;
-
         let tmp = TempDir::new().unwrap();
-        let fifo = tmp.path().join("k.cursor.json.tmp");
-        let made = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
+        let file = tmp.path().join("k.cursor.json");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
             .unwrap();
-        assert!(made.success());
-        let store =
-            std::sync::Arc::new(FileCursorStore::new(tmp.path().to_str().unwrap()).unwrap());
-        let (ran, ran_rx) = std::sync::mpsc::channel();
-        let runtime = std::thread::spawn({
-            let store = std::sync::Arc::clone(&store);
-            move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                rt.block_on(async move {
-                    let write = tokio::spawn({
-                        let store = std::sync::Arc::clone(&store);
-                        async move { store.set("k", &make_cursor("k")).await }
-                    });
-                    tokio::task::yield_now().await;
-                    ran.send(()).unwrap();
-                    write.await.unwrap()
-                })
+        runtime.block_on(async {
+            let store = FileCursorStore::new(tmp.path().to_str().unwrap()).unwrap();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || held.recv());
+            let write = tokio::spawn(async move { store.set("k", &make_cursor("k")).await });
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
             }
+            assert!(!write.is_finished() && !file.exists());
+            release.send(()).unwrap();
+            busy.await.unwrap().unwrap();
+            write.await.unwrap().unwrap();
         });
-
-        // Bounded so a blocked runtime fails the test rather than hanging it.
-        let other_task_ran = ran_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .is_ok();
-        let mut written = String::new();
-        std::fs::File::open(&fifo)
-            .unwrap()
-            .read_to_string(&mut written)
-            .unwrap();
-        // A FIFO refuses the sync (EINVAL), so the write's own result says
-        // nothing here; the bytes reaching the reader do.
-        let _ = runtime.join().unwrap();
-
-        assert!(
-            other_task_ran,
-            "the runtime thread was free while the write waited on disk"
-        );
-        assert!(written.contains("\"cursor_key\": \"k\""), "{written}");
+        assert!(file.exists());
     }
 
     /// Writes of one key racing each other leave the file on the newest

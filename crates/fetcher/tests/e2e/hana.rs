@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 
 use dfe_fetcher_core::batch::{Lease, NoLease};
 use dfe_fetcher_core::error::Error;
-use dfe_fetcher_core::secret::ScaloSecret;
+use dfe_fetcher_core::secret::Secret;
 use dfe_fetcher_core::{Mark, Row};
 use dfe_fetcher_db::hana::HanaStore;
 use dfe_fetcher_db::{BatchSpec, Store};
@@ -75,7 +75,7 @@ fn store_with(url: &str, query: &str, keys: &[&str], batch: BatchSpec) -> HanaSt
     let lease: Arc<dyn Lease> = Arc::new(NoLease);
     HanaStore::new(
         "e2e",
-        Arc::new(ScaloSecret::new(SensitiveString::from(url.to_owned()))),
+        Arc::new(Secret::new(SensitiveString::from(url.to_owned()))),
         query.to_owned(),
         keys.iter().map(|k| (*k).to_owned()).collect(),
         batch,

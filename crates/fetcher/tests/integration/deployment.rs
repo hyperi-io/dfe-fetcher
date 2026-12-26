@@ -108,7 +108,6 @@ fn test_output_legacy_kafka_config_mapping() {
                 ca_paths: vec!["/etc/ssl/ca.pem".into()],
                 ..Default::default()
             },
-            ..KafkaTlsConfig::default()
         },
         allow_insecure_transport: true,
         producer: ProducerConfig {

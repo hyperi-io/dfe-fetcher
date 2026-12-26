@@ -63,6 +63,7 @@ use scalo::SensitiveString;
 use scalo::auth::{
     AuthError, BasicPlacement, Cached, ClientCredentials, Credential, CredentialSource, Exchange,
     HeaderPlacement, MetadataServer, Placement, QueryPlacement, TokenPost, TokenReading,
+    endpoint_name,
 };
 use scalo::http_client::{RequestSigner, SignError, Unsigned};
 use scalo::response_body::read_capped;
@@ -71,7 +72,7 @@ use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 use dfe_fetcher_core::error::{Error, Result};
-use dfe_fetcher_core::secret::{ResolveSecret, ScaloSecrets, Secret as SecretCell};
+pub use dfe_fetcher_core::secret::Secret;
 
 use crate::profile::template::{Template, TemplateCtx};
 use crate::profile::{
@@ -94,9 +95,6 @@ const CLIENT_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type
 /// A credential acquisition's own result: scalo's error rather than the
 /// framework's, so a refusal keeps its status all the way to the executor.
 type Acquired<T> = std::result::Result<T, AuthError>;
-
-/// A credential spec resolved on first use.
-pub type Secret = SecretCell<ScaloSecrets>;
 
 /// A failure the fetcher raised on its way into a credential acquisition.
 ///
@@ -125,17 +123,14 @@ fn acquisition_error(error: AuthError) -> Error {
 /// pointer clone. A spec that does not resolve is tried again by the next
 /// request rather than answered from the last refusal, because the cell holds
 /// values and not failures and the resolver is local.
-///
-/// The resolver stays core's type parameter, defaulted to this crate's, so a
-/// test can count how often a spec is read from its store.
 #[derive(Debug)]
-struct Resolved<R = ScaloSecrets> {
-    spec: SecretCell<R>,
+struct Resolved {
+    spec: Secret,
     credential: OnceCell<Arc<Credential>>,
 }
 
-impl<R: ResolveSecret> Resolved<R> {
-    fn new(spec: SecretCell<R>) -> Arc<Self> {
+impl Resolved {
+    fn new(spec: Secret) -> Arc<Self> {
         Arc::new(Self {
             spec,
             credential: OnceCell::new(),
@@ -143,7 +138,7 @@ impl<R: ResolveSecret> Resolved<R> {
     }
 }
 
-impl<R: ResolveSecret> CredentialSource for Resolved<R> {
+impl CredentialSource for Resolved {
     async fn credential(&self) -> Acquired<Arc<Credential>> {
         self.credential
             .get_or_try_init(|| async {
@@ -251,11 +246,11 @@ fn basic_username_issue(username: &str) -> Option<String> {
 /// One piece of a composed credential value: text the profile wrote, or a
 /// resolved credential substituted for its name.
 #[derive(Debug)]
-enum ComposedPart<R = ScaloSecrets> {
+enum ComposedPart {
     /// Literal text the profile wrote.
     Text(Box<str>),
     /// The credential substituted here.
-    Credential(Arc<Resolved<R>>),
+    Credential(Arc<Resolved>),
 }
 
 /// One piece of a composed value with its credential in hand, so the value can
@@ -286,12 +281,12 @@ impl Piece<'_> {
 /// credential, so no context reaches the value and no expression runs over a
 /// secret.
 #[derive(Debug)]
-struct Composed<R = ScaloSecrets> {
-    parts: Vec<ComposedPart<R>>,
+struct Composed {
+    parts: Vec<ComposedPart>,
     value: OnceCell<Arc<Credential>>,
 }
 
-impl<R: ResolveSecret> CredentialSource for Composed<R> {
+impl CredentialSource for Composed {
     async fn credential(&self) -> Acquired<Arc<Credential>> {
         self.value
             .get_or_try_init(|| async {
@@ -325,14 +320,14 @@ impl<R: ResolveSecret> CredentialSource for Composed<R> {
 /// What one placement of the `credentials` mode puts on the request: a resolved
 /// spec, or several composed into one value.
 #[derive(Debug)]
-enum Sourced<R = ScaloSecrets> {
+enum Sourced {
     /// One named credential, as it resolved.
-    One(Arc<Resolved<R>>),
+    One(Arc<Resolved>),
     /// Several, composed into one value by the profile's placement.
-    Composed(Arc<Composed<R>>),
+    Composed(Arc<Composed>),
 }
 
-impl<R: ResolveSecret> CredentialSource for Sourced<R> {
+impl CredentialSource for Sourced {
     async fn credential(&self) -> Acquired<Arc<Credential>> {
         match self {
             Sourced::One(source) => source.credential().await,
@@ -349,12 +344,12 @@ impl<R: ResolveSecret> CredentialSource for Sourced<R> {
 /// placement that reads it, so a credential carried in two places -- or composed
 /// into a value and also placed on its own -- resolves once.
 #[derive(Debug)]
-pub struct Credentials<R = ScaloSecrets> {
-    placements: Vec<Placement<Sourced<R>>>,
-    named: Vec<Arc<Resolved<R>>>,
+pub struct Credentials {
+    placements: Vec<Placement<Sourced>>,
+    named: Vec<Arc<Resolved>>,
 }
 
-impl<R: ResolveSecret> Credentials<R> {
+impl Credentials {
     /// Resolve every named spec without sending a request; a composed value is
     /// composed from these, so the composing itself cannot fail. What no probe
     /// reaches is scalo's own header-value check, which a resolved credential
@@ -457,22 +452,6 @@ impl fmt::Debug for OAuth2Client {
             .field("scope", &self.scope)
             .finish_non_exhaustive()
     }
-}
-
-/// A token endpoint as a render may name it: scheme, host, port and path. The
-/// query and any userinfo are dropped, because a provider that wants its
-/// credential in the URL puts it in one of them.
-fn endpoint_name(url: &str) -> String {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return "an unparseable endpoint".to_owned();
-    };
-    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-    format!(
-        "{}://{}{port}{}",
-        parsed.scheme(),
-        parsed.host_str().unwrap_or_default(),
-        parsed.path()
-    )
 }
 
 impl OAuth2Client {
@@ -1803,19 +1782,19 @@ fn compile_at_bind(field: &str, template: &str) -> Result<Template> {
 ///
 /// Returns [`Error::Config`] naming the field when the instance supplies no
 /// credential of that name.
-fn named_credential<'a, R: ResolveSecret>(
-    named: &mut std::collections::BTreeMap<&'a str, Arc<Resolved<R>>>,
+fn named_credential<'a>(
+    named: &mut std::collections::BTreeMap<&'a str, Arc<Resolved>>,
     identity: &'a InstanceAuth,
     name: &str,
     field: &str,
-) -> Result<Arc<Resolved<R>>> {
+) -> Result<Arc<Resolved>> {
     let (key, spec) = identity.credentials.get_key_value(name).ok_or_else(|| {
         Error::Config(format!(
             "{field}: the instance supplies no credential `{name}`"
         ))
     })?;
     Ok(Arc::clone(named.entry(key.as_str()).or_insert_with(|| {
-        Resolved::new(SecretCell::new(spec.clone()))
+        Resolved::new(Secret::new(spec.clone()))
     })))
 }
 
@@ -1829,10 +1808,7 @@ fn named_credential<'a, R: ResolveSecret>(
 /// reading a credential the instance does not supply. A typed block binds a
 /// shipped profile without validating it, so this is where that profile's
 /// placements are refused.
-fn build_credentials<R: ResolveSecret>(
-    spec: &AuthSpec,
-    identity: &InstanceAuth,
-) -> Result<Credentials<R>> {
+fn build_credentials(spec: &AuthSpec, identity: &InstanceAuth) -> Result<Credentials> {
     if let Some(issue) = crate::profile::credential_placement_issues(&spec.credentials)
         .into_iter()
         .next()
@@ -2657,20 +2633,6 @@ mod tests {
                 .map(|(name, spec)| ((*name).to_owned(), SensitiveString::from(*spec)))
                 .collect(),
             ..InstanceAuth::default()
-        }
-    }
-
-    /// Every spec the counting resolver has been asked for.
-    static READS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-    /// Resolves a spec to its own text and records the read, so a test can count
-    /// what a store is asked for rather than inspect how a source is held.
-    struct Counting;
-
-    impl ResolveSecret for Counting {
-        fn resolve(spec: &str) -> impl Future<Output = Result<SensitiveString>> + Send {
-            READS.lock().expect("the read log").push(spec.to_owned());
-            std::future::ready(Ok(SensitiveString::from(spec)))
         }
     }
 
@@ -4279,9 +4241,11 @@ mod tests {
 
     /// One name read by two placements is one resolved spec, so a credential
     /// placed on its own and also composed into a value with another is read
-    /// from its store once.
+    /// from its store once: a store changed in between is not seen.
     #[tokio::test]
     async fn a_credential_two_placements_read_is_resolved_once() {
+        let store = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(store.path(), "api-s3cr3t").unwrap();
         let mut both = spec(&[AuthKind::Credentials]);
         both.credentials = vec![
             placed_in("X-Api-Key", "api_key"),
@@ -4290,14 +4254,20 @@ mod tests {
                 "accessKey={{ credentials.api_key }};secretKey={{ credentials.secret_key }}",
             ),
         ];
-        let built: Credentials<Counting> = build_credentials(
+        let from_file = format!("file:{}", store.path().display());
+        let built = build_credentials(
             &both,
-            &credentials(&[("api_key", "api-s3cr3t"), ("secret_key", "secret-s3cr3t")]),
+            &credentials(&[
+                ("api_key", from_file.as_str()),
+                ("secret_key", "secret-s3cr3t"),
+            ]),
         )
         .unwrap();
 
         let mut req = request();
-        built.placements.sign(&mut req).await.unwrap();
+        built.placements[0].sign(&mut req).await.unwrap();
+        std::fs::write(store.path(), "rotated").unwrap();
+        built.placements[1].sign(&mut req).await.unwrap();
 
         assert_eq!(
             req.headers().get("x-api-key").unwrap().to_str().unwrap(),
@@ -4307,14 +4277,6 @@ mod tests {
             req.headers().get(AUTHORIZATION).unwrap().to_str().unwrap(),
             "accessKey=api-s3cr3t;secretKey=secret-s3cr3t"
         );
-        let reads = READS.lock().expect("the read log");
-        for spec in ["api-s3cr3t", "secret-s3cr3t"] {
-            assert_eq!(
-                reads.iter().filter(|read| read.as_str() == spec).count(),
-                1,
-                "read from its store once, however many placements carry it"
-            );
-        }
     }
 
     /// A typed block binds a shipped profile without validating it, so the mode

@@ -153,7 +153,7 @@ impl DbShape {
         if !issues.is_empty() {
             return Err(Error::Config(issues.join("; ")));
         }
-        let secret = Arc::new(dfe_fetcher_core::secret::ScaloSecret::new(
+        let secret = Arc::new(dfe_fetcher_core::secret::Secret::new(
             instance.connection_string.clone(),
         ));
         let mut bound = Vec::with_capacity(instance.stores.len());
@@ -190,7 +190,7 @@ impl DbShape {
 fn build_store(
     instance: &DbInstance,
     spec: &crate::config::StoreSpec,
-    secret: &Arc<dfe_fetcher_core::secret::ScaloSecret>,
+    secret: &Arc<dfe_fetcher_core::secret::Secret>,
     lease: &Arc<dyn Lease>,
 ) -> Result<StoreKind> {
     #[cfg(not(any(

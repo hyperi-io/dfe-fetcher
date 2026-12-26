@@ -75,7 +75,7 @@ use crate::config::{BatchSpec, url_part_decoded};
 use crate::keyset;
 use crate::lines::{LeasedBlock, rows_of_blocks};
 use crate::store::{Dialect, Store};
-use dfe_fetcher_core::secret::ScaloSecret;
+use dfe_fetcher_core::secret::Secret;
 
 /// The driver crate, re-exported so a caller can seed or inspect a system
 /// with the client the engine itself speaks through.
@@ -409,7 +409,7 @@ struct Statement {
 
 /// One store on a HANA system.
 pub struct HanaStore {
-    url: Arc<ScaloSecret>,
+    url: Arc<Secret>,
     query: String,
     /// The key columns as configured, written into the SQL.
     keys: Vec<String>,
@@ -428,7 +428,7 @@ impl HanaStore {
     #[must_use]
     pub fn new(
         unit: &str,
-        url: Arc<ScaloSecret>,
+        url: Arc<Secret>,
         query: String,
         keys: Vec<String>,
         batch: BatchSpec,
@@ -736,7 +736,7 @@ mod tests {
     fn store(keys: &[&str]) -> HanaStore {
         HanaStore::new(
             "audit",
-            Arc::new(ScaloSecret::new(SensitiveString::from(
+            Arc::new(Secret::new(SensitiveString::from(
                 "hdbsql://u:p@h:1".to_owned(),
             ))),
             "SELECT TIMESTAMP, CONNECTION_ID, USER_NAME FROM SYS.AUDIT_LOG".into(),

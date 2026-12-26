@@ -72,7 +72,7 @@ use crate::config::url_part_decoded;
 use crate::keyset;
 use crate::lines::{LeasedBlock, rows_of_blocks};
 use crate::store::{Dialect, Store};
-use dfe_fetcher_core::secret::ScaloSecret;
+use dfe_fetcher_core::secret::Secret;
 
 /// Largest `DESCRIBE` answer read, room for tens of thousands of columns.
 const MAX_DESCRIBE_BYTES: usize = 1024 * 1024;
@@ -367,7 +367,7 @@ fn parameter_value(placeholder: &str, value: Value) -> Result<Value> {
 
 /// One store on a ClickHouse HTTP endpoint.
 pub struct ChStore {
-    url: Arc<ScaloSecret>,
+    url: Arc<Secret>,
     tls: Option<ClientTlsConfig>,
     /// Whether an http URL off loopback may be dialled.
     plaintext_permitted: bool,
@@ -390,7 +390,7 @@ impl ChStore {
     #[must_use]
     pub fn new(
         unit: &str,
-        url: Arc<ScaloSecret>,
+        url: Arc<Secret>,
         tls: Option<ClientTlsConfig>,
         plaintext_permitted: bool,
         query: String,
@@ -585,7 +585,7 @@ mod tests {
         ] {
             let store = ChStore::new(
                 "audit",
-                Arc::new(ScaloSecret::new(scalo::SensitiveString::from(url))),
+                Arc::new(Secret::new(scalo::SensitiveString::from(url))),
                 None,
                 permitted,
                 "SELECT 1".into(),
@@ -607,9 +607,7 @@ mod tests {
         use scalo::SensitiveString;
         let store = ChStore::new(
             "audit",
-            Arc::new(ScaloSecret::new(SensitiveString::from(
-                "http://x".to_owned(),
-            ))),
+            Arc::new(Secret::new(SensitiveString::from("http://x".to_owned()))),
             None,
             true,
             "SELECT ts, id, body FROM audit".into(),

@@ -74,7 +74,7 @@ use crate::keyset;
 use crate::lines::{LeasedBlock, rows_of_blocks};
 use crate::pump::{classify_sqlstate, pump};
 use crate::store::{Dialect, Store};
-use dfe_fetcher_core::secret::ScaloSecret;
+use dfe_fetcher_core::secret::Secret;
 
 /// RFC 3339 with the fraction the value carries and an explicit UTC marker.
 const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.fZ";
@@ -348,7 +348,7 @@ impl Job {
 
 /// One store on an ODBC connection.
 pub struct OdbcStore {
-    connection_string: Arc<ScaloSecret>,
+    connection_string: Arc<Secret>,
     dialect: Dialect,
     query: String,
     /// The key columns as configured, written into the SQL.
@@ -370,7 +370,7 @@ impl OdbcStore {
     #[must_use]
     pub fn new(
         unit: &str,
-        connection_string: Arc<ScaloSecret>,
+        connection_string: Arc<Secret>,
         dialect: Dialect,
         query: String,
         keys: Vec<String>,
@@ -597,7 +597,7 @@ mod tests {
     fn the_tail_statement_wraps_the_query_and_binds_in_dialect_order() {
         let store = OdbcStore::new(
             "events",
-            Arc::new(ScaloSecret::new(SensitiveString::from("x".to_owned()))),
+            Arc::new(Secret::new(SensitiveString::from("x".to_owned()))),
             Dialect::Postgres,
             "SELECT ts, id, body FROM events".into(),
             vec!["ts".into(), "id".into()],
@@ -619,7 +619,7 @@ mod tests {
     fn a_delimited_key_is_written_as_given_and_its_mark_read_under_the_bare_column() {
         let store = OdbcStore::new(
             "events",
-            Arc::new(ScaloSecret::new(SensitiveString::from("x".to_owned()))),
+            Arc::new(Secret::new(SensitiveString::from("x".to_owned()))),
             Dialect::Mssql,
             "SELECT * FROM events".into(),
             vec!["[Order Date]".into(), "id".into()],

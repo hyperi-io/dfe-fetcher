@@ -1015,9 +1015,8 @@ version_check:
 # =============================================================================
 # Served at /scaling/pressure on the metrics listener for an external
 # autoscaler to read. The chart declares none: the fetcher polls its providers
-# and does not scale out. The pressure follows the buffered bytes against the
-# memory guard's limit and the memory in use, and reads 0 while every output
-# is down. `enabled` and `memory_gate_threshold` are its only keys.
+# and does not scale out. The pressure is the buffered bytes as a percentage of
+# the memory guard's limit, and reads 0 while every output is down. `enabled` and `memory_gate_threshold` are its only keys.
 scaling:
   enabled: true
   memory_gate_threshold: 0.8  # pressure jumps to 100 at this memory ratio

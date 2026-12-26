@@ -66,7 +66,7 @@ use dfe_fetcher_core::{Mark, Row, RowStream};
 use crate::config::{BatchSpec, StoreSpec, TailMode, mongodb_uri_issue};
 use crate::lines::{LeasedBlock, rows_of_blocks};
 use crate::store::Store;
-use dfe_fetcher_core::secret::ScaloSecret;
+use dfe_fetcher_core::secret::Secret;
 
 /// The driver crate, re-exported so a caller can seed or inspect a
 /// deployment with the client the engine itself speaks through.
@@ -196,7 +196,7 @@ fn resume_token_of(value: &Value) -> Result<ResumeToken> {
 
 /// One store on a MongoDB deployment.
 pub struct MongoStore {
-    uri: Arc<ScaloSecret>,
+    uri: Arc<Secret>,
     client: OnceCell<Client>,
     database: String,
     collection: String,
@@ -216,7 +216,7 @@ impl MongoStore {
     /// its filter is not a BSON document.
     pub fn new(
         spec: &StoreSpec,
-        uri: Arc<ScaloSecret>,
+        uri: Arc<Secret>,
         batch: BatchSpec,
         lease: Arc<dyn Lease>,
     ) -> Result<Self> {
@@ -459,7 +459,7 @@ mod tests {
             scalo::yaml::from_str(spec_yaml, "source.yaml", scalo::yaml::Profile::Config).unwrap();
         MongoStore::new(
             &spec,
-            Arc::new(ScaloSecret::new(SensitiveString::from(
+            Arc::new(Secret::new(SensitiveString::from(
                 "mongodb://localhost:27017".to_owned(),
             ))),
             BatchSpec::default(),
@@ -582,9 +582,7 @@ mod tests {
         .unwrap();
         let Err(err) = MongoStore::new(
             &spec,
-            Arc::new(ScaloSecret::new(SensitiveString::from(
-                "mongodb://x".to_owned(),
-            ))),
+            Arc::new(Secret::new(SensitiveString::from("mongodb://x".to_owned()))),
             BatchSpec::default(),
             Arc::new(NoLease),
         ) else {
@@ -610,7 +608,7 @@ mod tests {
         .unwrap();
         let s = MongoStore::new(
             &spec,
-            Arc::new(ScaloSecret::new(SensitiveString::from(
+            Arc::new(Secret::new(SensitiveString::from(
                 "mongodb://h/?authMechanism=GSSAPI".to_owned(),
             ))),
             BatchSpec::default(),

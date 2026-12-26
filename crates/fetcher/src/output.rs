@@ -451,13 +451,6 @@ impl OutputManager {
         }
     }
 
-    /// Whether a named destination exists.
-    pub fn has_destination(&self, name: &str) -> bool {
-        self.destinations
-            .as_ref()
-            .is_some_and(|set| set.sender.has_route(name))
-    }
-
     /// Send a message to all configured transports, as [`Self::send_all_but`] does.
     ///
     /// # Errors
@@ -571,15 +564,6 @@ impl OutputManager {
             .into_iter()
             .map(|failure| failure.map_or(Ok(()), Err))
             .collect()
-    }
-
-    /// Check if all transports and named destinations are healthy.
-    pub fn all_healthy(&self) -> bool {
-        self.transports.iter().all(OutputTransport::is_healthy)
-            && self
-                .destinations
-                .as_ref()
-                .is_none_or(|set| set.sender.is_healthy())
     }
 
     /// Whether every default transport is healthy, which is what
