@@ -3165,15 +3165,16 @@ async fn an_exposed_credential_field_permits_the_host_it_names() {
     );
 }
 
-/// One tick of a lister unit from `checkpoint`: the objects read, and the
-/// checkpoint the driver would fold from their marks.
+/// One tick of a lister unit over `window` from `checkpoint`: the objects
+/// read, and the checkpoint the driver would fold from their marks.
 async fn lister_tick(
     shape: &RestShape,
+    window: Option<&FetchWindow>,
     checkpoint: Option<dfe_fetcher_core::CheckpointValue>,
 ) -> (Vec<String>, Option<dfe_fetcher_core::CheckpointValue>) {
     let spec = shape.units()[0].clone();
     let tick = TickCtx {
-        window: None,
+        window,
         connection_id: "conn",
         unit: &spec,
         checkpoint: checkpoint.as_ref(),
@@ -3183,9 +3184,12 @@ async fn lister_tick(
     let mut rows = shape.rows(tick);
     while let Some(row) = rows.next().await {
         let row = row.unwrap();
-        let value: Value = serde_json::from_slice(&row.payload).unwrap();
-        read.push(value["object"].as_str().unwrap().to_owned());
-        if let Some(mark) = row.mark {
+        if !row.is_mark_only() {
+            let value: Value = serde_json::from_slice(&row.payload).unwrap();
+            read.push(value["object"].as_str().unwrap().to_owned());
+        }
+        // The driver keeps the unit's window for a cap and folds the rest.
+        if let Some(mark) = row.mark.filter(|mark| *mark != Mark::Capped) {
             fold.fold(mark);
         }
     }
@@ -3209,14 +3213,29 @@ async fn an_object_from_a_multipart_upload_is_read_not_skipped() {
             "refused",
             vec![vec![], vec![], vec!["old.jsonl", "newer.jsonl"]],
         ),
+        // One object a tick, and the oldest holds no rows.
+        ("blank", vec![vec![], vec![], vec!["newer.jsonl"]]),
     ] {
+        let p = if bucket == "blank" {
+            format!("{p}        max_items: 1\n")
+        } else {
+            p.to_owned()
+        };
         let i = format!(
             "profile: x\ntopic: t\nauth: {{ mode: sigv4, access_key_id: AKIATEST, secret_access_key: sekrit }}\nvars: {{ bucket: {bucket} }}\n"
         );
-        let s = shape(&fx, p, &i);
+        let s = shape(&fx, &p, &i);
         let mut checkpoint = None;
         for (n, want) in ticks.iter().enumerate() {
-            let (read, next) = lister_tick(&s, checkpoint).await;
+            // The scheduler's window moves on after a tick that read nothing.
+            let now = chrono::Utc::now();
+            let start = if n == 0 {
+                now - chrono::Duration::days(3650)
+            } else {
+                now
+            };
+            let window = FetchWindow { start, end: now };
+            let (read, next) = lister_tick(&s, Some(&window), checkpoint).await;
             assert_eq!(&read, want, "{bucket}: tick {n}");
             checkpoint = next;
         }

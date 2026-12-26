@@ -1264,7 +1264,9 @@ impl WindowSpec {
     pub(crate) fn issue(&self) -> Option<Issue> {
         let of = |d: Option<DurationText>| d.map_or(Duration::ZERO, |d| d.0);
         let retention = self.retention?.0;
-        let unread = of(self.delay) + of(self.overlap) + dfe_fetcher_core::RETENTION_MARGIN;
+        let unread = of(self.delay)
+            .saturating_add(of(self.overlap))
+            .saturating_add(dfe_fetcher_core::RETENTION_MARGIN);
         (retention <= unread).then(|| {
             Issue::new(
                 "window.retention",
@@ -5854,6 +5856,7 @@ units: { assets: { query: { fields: "id,alive" } }, nope: {} }
         for none_left in [
             "lookback: 1h, retention: 3m, delay: 2m }",
             "lookback: 1h, retention: 4m, delay: 2m, overlap: 1m }",
+            "lookback: 1h, retention: 4m, delay: 18446744073709551615s }",
         ] {
             let issues = with(none_left);
             assert_eq!(issues.len(), 1, "{issues:?}");

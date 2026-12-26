@@ -22,6 +22,9 @@ use crate::error::{Error, Result};
 /// Pause before a container that is still up is stopped or killed again: the
 /// runtime can do neither until it has created the container.
 const STOP_AGAIN: Duration = Duration::from_secs(1);
+/// How long the runtime gets to answer an inspect or a removal, so a daemon
+/// that hangs is a failed start and not a silent wait.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Longest stderr line passed on, and a longer one is discarded to its newline.
 const STDERR_LINE_MAX: usize = 16 * 1024;
@@ -88,12 +91,14 @@ pub(super) fn run_args(container: &str) -> Vec<String> {
 /// someone else's.
 pub(super) async fn remove_leftover(runtime: &str, container: &str) -> Result<()> {
     let run = async |args: &[&str]| {
-        Command::new(runtime)
+        let answer = Command::new(runtime)
             .args(args)
             .arg(container)
             .kill_on_drop(true)
-            .output()
+            .output();
+        tokio::time::timeout(ANSWER_TIMEOUT, answer)
             .await
+            .unwrap_or_else(|e| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, e)))
             .map_err(|e| {
                 Error::Source(format!(
                     "cannot run the container runtime '{runtime}' for '{container}': {e}"

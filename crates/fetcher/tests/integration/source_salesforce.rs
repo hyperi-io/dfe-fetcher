@@ -760,7 +760,7 @@ fn soql_time(q: &str, clause: &str) -> Option<DateTime<Utc>> {
 async fn a_file_visible_after_a_newer_one_is_still_read() {
     let server = MockServer::start().await;
     let app = connected_app(&server, &server.uri()).await;
-    let newer = Utc::now().trunc_subsecs(0) - chrono::Duration::minutes(1);
+    let newer = Utc::now().trunc_subsecs(0) - chrono::Duration::minutes(4);
     let file = |id: &str, created: DateTime<Utc>| {
         let created = created.format("%Y-%m-%dT%H:%M:%S.000+0000").to_string();
         json!({"Id": id, "EventType": "Login", "LogDate": "2026-05-21T00:00:00.000+0000", "CreatedDate": created, "Sequence": 1, "LogFileLength": 1.0, "Interval": "Hourly"})
@@ -799,8 +799,8 @@ async fn a_file_visible_after_a_newer_one_is_still_read() {
 
     for (tick, landed) in [(1, 0), (2, 2)] {
         if tick == 2 {
-            // Both files as a listing six minutes later has them.
-            let newer = newer - chrono::Duration::minutes(6);
+            // Both files as a listing two minutes later has them.
+            let newer = newer - chrono::Duration::minutes(2);
             let older = newer - chrono::Duration::seconds(1);
             *visible.lock().expect("lock") = vec![
                 (older, file("0ATold", older)),

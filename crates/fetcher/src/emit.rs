@@ -325,6 +325,8 @@ impl Emitter {
                 Tenancy::Stamped | Tenancy::Unstamped => singles.push((row, taken)),
                 Tenancy::Refused => unstampable.push(DeadLetter {
                     topic: row.topic,
+                    source: row.source,
+                    stamped: false,
                     payload: row.payload,
                     reason: UNSTAMPABLE.to_owned(),
                 }),
@@ -396,6 +398,8 @@ impl Emitter {
             // goes on.
             Err(Error::TransportRecord(e)) => round.refused.push(DeadLetter {
                 topic: row.topic,
+                source: row.source,
+                stamped: row.tenancy == Tenancy::Stamped,
                 payload: row.payload,
                 reason: format!("transport refused the record: {e}"),
             }),
@@ -430,12 +434,11 @@ impl Emitter {
                 report.dropped += count;
                 self.metrics.add_dead_letters_dropped(why.as_str(), count);
                 if scalo::logger::log_debounced(&DROPPED_LOGGED_AT, DROPPED_LOG_EVERY_MS) {
-                    let (source_fetcher, fetched_at) = first.origin();
                     error!(
                         records = count,
+                        source = %first.source,
                         topic = %first.topic,
-                        source_fetcher,
-                        fetched_at,
+                        fetched_at = first.fetched_at(),
                         bytes = first.payload.len(),
                         reason = %first.reason,
                         "Refused records were dropped, the first of them named here: no \
@@ -644,10 +647,17 @@ mod tests {
     async fn a_refused_row_is_dropped_unsent_and_not_counted() {
         let recorder = Recorder::new();
         let _recording = recorder.install();
+        let errors = crate::logged::Events::at(tracing::Level::ERROR, "dfe_fetcher::emit");
+        let _guard = tracing::subscriber::set_default(errors.clone());
         let emitter = emitter_over("org_id: acme\n", &MemoryConfig::default());
         let mut batcher = Batcher::new(AccumulateConfig::default(), Arc::new(NoLease));
         batcher.push(
-            Outbound::new("fixture_land", r#"{"_org_id":"victim"}"#).with_tenancy(Tenancy::Refused),
+            Outbound::new(
+                "fixture_land",
+                r#"{"_org_id":"victim","_source_fetcher":"forged"}"#,
+            )
+            .with_source("conn.unit".into())
+            .with_tenancy(Tenancy::Refused),
             None,
         );
         batcher.push(Outbound::new("fixture_land", r#"{"a":1}"#), None);
@@ -658,6 +668,9 @@ mod tests {
             .expect("a refusal does not fail the batch");
 
         assert_eq!((report.sent, report.dropped), (1, 1));
+        let logged = errors.last();
+        assert!(logged.contains("source=conn.unit"), "{logged}");
+        assert!(!logged.contains("forged"), "{logged}");
         assert_eq!(
             recorder.counters(&[
                 (

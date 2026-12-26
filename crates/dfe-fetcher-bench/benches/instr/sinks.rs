@@ -282,11 +282,16 @@ pub fn stamp_step(page: &mut Page) -> (u64, u64) {
 
 /// The stamped rows wrapped as outbound rows for a topic.
 pub fn outbound_step(page: &mut Page) -> (u64, u64) {
+    let source: Arc<str> = Arc::from(TOPIC);
     let mut out = std::mem::take(&mut page.out);
     out.clear();
     for row in page.frame() {
         let enriched = page.state.enrich_record_with(row, &page.stamp);
-        out.extend(enriched.into_rows(TOPIC, 0, None).map(|row| row.payload));
+        out.extend(
+            enriched
+                .into_rows(TOPIC, &source, 0, None)
+                .map(|row| row.payload),
+        );
     }
     page.out = out;
     made(&page.out)
@@ -294,9 +299,10 @@ pub fn outbound_step(page: &mut Page) -> (u64, u64) {
 
 /// The outbound rows buffered by the batcher and the batch taken, as one flush takes it.
 pub fn batch_step(page: &mut Page) -> (u64, u64) {
+    let source: Arc<str> = Arc::from(TOPIC);
     for row in page.frame() {
         let enriched = page.state.enrich_record_with(row, &page.stamp);
-        for outbound in enriched.into_rows(TOPIC, 0, None) {
+        for outbound in enriched.into_rows(TOPIC, &source, 0, None) {
             page.batcher.push(outbound, None);
         }
     }

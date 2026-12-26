@@ -436,7 +436,7 @@ mod tests {
     async fn a_span_past_the_retention_is_reported_once() {
         let recorder = Recorder::new();
         let _recording = recorder.install();
-        let warnings = crate::logged::Events::at(tracing::Level::WARN, "dfe_fetcher::scheduler");
+        let warnings = crate::logged::Events::at(tracing::Level::WARN, "dfe_fetcher::driver");
         let _guard = tracing::subscriber::set_default(warnings.clone());
         let from = Utc::now() - Duration::hours(10);
         let mut source = Source::at(from).await;
@@ -444,13 +444,18 @@ mod tests {
 
         source.refuse(&["a"]);
         source.run(&["a"], 3).await;
-        assert_eq!(warnings.count(), 0, "nothing is skipped while refused");
-        assert_eq!(recorder.histograms(&[EXPIRED]), [false]);
+        assert_eq!(
+            recorder.histograms(&[EXPIRED]),
+            [false],
+            "nothing is skipped while refused"
+        );
+        let refused = warnings.count();
         assert_eq!(source.stored(from).await, (0, vec![]));
 
         source.refuse(&[]);
         source.run(&["a"], 3).await;
-        assert_eq!(warnings.count(), 1);
+        assert_eq!(warnings.count() - refused, 1);
+        assert!(warnings.last().contains("skipped_secs="));
         assert_eq!(recorder.histograms(&[EXPIRED]), [true]);
         assert_eq!(
             source.asked("a", from)[3..],

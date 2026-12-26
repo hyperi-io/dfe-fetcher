@@ -31,11 +31,11 @@ use tracing::{debug, error, info, warn};
 use crate::config::resolve::resolve_source_specs;
 use crate::config::{Config, MissingCursor, SchedulerConfig, SharedConfig};
 use crate::cursor::{CursorStore, CursorValue};
-use crate::driver::Driver;
+use crate::driver::{Driver, report_expired};
 use crate::error::Error;
 use crate::metrics::Metrics;
 use crate::permit::TickPermit;
-use dfe_fetcher_core::{SourceMaturity, UnitSpec, metric_names};
+use dfe_fetcher_core::{SourceMaturity, UnitSpec};
 use scalo::secrets::CredentialError;
 
 use self::positions::{Bounds, UnitWindow};
@@ -449,7 +449,11 @@ impl Scheduler {
                     };
                     moved = true;
                     positions.insert(unit.to_string(), planned.window.end);
-                    report_expired(label, unit, planned);
+                    // Said once the unit has read past it, so a unit refused for
+                    // weeks says so once.
+                    if planned.expired() > chrono::Duration::zero() {
+                        report_expired(label, unit, planned.position, planned.window.start);
+                    }
                 }
                 let (end, ahead) = positions::split(positions).unwrap_or_else(|| {
                     // A source of dumps alone has no window to hold it back.
@@ -985,28 +989,6 @@ async fn read_cursor(
     }
 }
 
-/// Log and count the span `unit` skipped because its provider no longer serves
-/// it. Called once the unit has read past it, so a unit refused for weeks says
-/// so once.
-fn report_expired(source: &str, unit: &str, planned: &UnitWindow) {
-    let expired = planned.expired();
-    if expired <= chrono::Duration::zero() {
-        return;
-    }
-    let skipped_secs = expired.num_seconds();
-    metrics::histogram!(metric_names::WINDOW_EXPIRED_SECONDS, "source" => source.to_owned(), "unit" => unit.to_owned())
-        .record(skipped_secs as f64);
-    warn!(
-        source,
-        unit,
-        skipped_from = %planned.position,
-        skipped_to = %planned.window.start,
-        skipped_secs,
-        "Records skipped: the provider no longer serves them. \
-         Counted in dfe_fetcher_window_expired_seconds"
-    );
-}
-
 /// Write where the source's units have read to: `end`, the oldest of them, and
 /// `units`, the ones past it. Logs warning on failure but does not propagate
 /// the error -- cursor failures must not block the pipeline.
@@ -1154,6 +1136,7 @@ mod tests {
         units: Vec<UnitSpec>,
         fits: chrono::Duration,
         overlap: std::time::Duration,
+        retention: Option<std::time::Duration>,
         seen_by_dense: Arc<Mutex<Vec<FetchWindow>>>,
         seen_by_sibling: Arc<Mutex<Vec<FetchWindow>>>,
     }
@@ -1170,6 +1153,9 @@ mod tests {
         }
         fn window_overlap(&self) -> std::time::Duration {
             self.overlap
+        }
+        fn window_retention(&self, _: &UnitSpec) -> Option<std::time::Duration> {
+            self.retention
         }
         fn rows<'a>(&'a self, tick: TickCtx<'a>) -> RowStream<'a> {
             let Some(window) = tick.window.cloned() else {
@@ -1209,15 +1195,17 @@ mod tests {
         metrics: &Arc<Metrics>,
         fits: chrono::Duration,
     ) -> (Arc<Driver>, DenseSeen) {
-        dense_driver_overlapping(shared, metrics, fits, std::time::Duration::ZERO)
+        dense_driver_with(shared, metrics, fits, std::time::Duration::ZERO, None)
     }
 
-    /// `dense_driver` over a shape that reads `overlap` before every window.
-    fn dense_driver_overlapping(
+    /// `dense_driver` over a shape that reads `overlap` before every window and
+    /// serves `retention` back.
+    fn dense_driver_with(
         shared: &SharedConfig,
         metrics: &Arc<Metrics>,
         fits: chrono::Duration,
         overlap: std::time::Duration,
+        retention: Option<std::time::Duration>,
     ) -> (Arc<Driver>, DenseSeen) {
         let dense_seen = Arc::new(Mutex::new(Vec::new()));
         let sibling_seen = Arc::new(Mutex::new(Vec::new()));
@@ -1232,6 +1220,7 @@ mod tests {
                 ],
                 fits,
                 overlap,
+                retention,
                 seen_by_dense: Arc::clone(&dense_seen),
                 seen_by_sibling: Arc::clone(&sibling_seen),
             }),
@@ -3184,11 +3173,12 @@ mod tests {
         let metrics = Arc::new(Metrics::new());
         let fits = chrono::Duration::minutes(10);
         let overlap = chrono::Duration::minutes(30);
-        let (driver, (dense_seen, sibling_seen)) = dense_driver_overlapping(
+        let (driver, (dense_seen, sibling_seen)) = dense_driver_with(
             &shared,
             &metrics,
             fits,
             overlap.to_std().expect("a positive overlap"),
+            None,
         );
         let start = Utc::now() - chrono::Duration::hours(6);
         let window = FetchWindow {
@@ -3222,6 +3212,39 @@ mod tests {
             window.start - overlap,
             "every unit reads from the widened start"
         );
+    }
+
+    /// A half asked for after the provider stopped serving its start moves up to
+    /// what is still served, and one it no longer serves at all is not asked for.
+    #[tokio::test]
+    async fn a_half_the_provider_stopped_serving_moves_up() {
+        let recorder = Recorder::new();
+        let _recording = recorder.install();
+        let shared = SharedConfig::new(test_config_no_jitter());
+        let metrics = Arc::new(Metrics::new());
+        let (driver, (dense_seen, _)) = dense_driver_with(
+            &shared,
+            &metrics,
+            chrono::Duration::minutes(20),
+            std::time::Duration::ZERO,
+            Some(std::time::Duration::from_hours(4)),
+        );
+        let limit = Utc::now() - chrono::Duration::hours(4);
+        let window = FetchWindow {
+            start: limit - chrono::Duration::minutes(45),
+            end: limit + chrono::Duration::minutes(15),
+        };
+
+        driver
+            .run_tick(Some(&window))
+            .await
+            .expect("the tick reads on");
+
+        let asked = dense_seen.lock().unwrap().clone();
+        assert_eq!(asked[0], window, "the first run is asked as planned");
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[1].start >= limit + chrono::Duration::minutes(1));
+        assert_eq!(asked[1].end, window.end);
     }
 
     /// A window that is still over the ceiling at one second cannot be split

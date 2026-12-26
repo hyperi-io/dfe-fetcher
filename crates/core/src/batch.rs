@@ -133,6 +133,9 @@ pub enum Tenancy {
 pub struct Outbound {
     /// Topic the row lands on, suffix included.
     pub topic: Arc<str>,
+    /// The connection and unit, or the intake, the row came from: the
+    /// `_source_fetcher` a stamped row carries.
+    pub source: Arc<str>,
     /// The row's bytes.
     pub payload: Bytes,
     /// Named destinations a route chose, or `None` for the default transports.
@@ -152,11 +155,19 @@ impl Outbound {
         let payload: Bytes = payload.into();
         Self {
             topic: Arc::from(topic),
+            source: Arc::default(),
             ingested_bytes: payload.len() as u64,
             payload,
             route: None,
             tenancy: Tenancy::Stamped,
         }
+    }
+
+    /// Name the connection and unit, or the intake, the row came from.
+    #[must_use]
+    pub fn with_source(mut self, source: Arc<str>) -> Self {
+        self.source = source;
+        self
     }
 
     /// Record what became of the row's org stamp.

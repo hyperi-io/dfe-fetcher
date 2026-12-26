@@ -784,6 +784,22 @@ fn bind_endpoint(
             )));
         }
     }
+    if endpoint.lister.is_some()
+        && let Some(manifest) = &lookup
+    {
+        // One checkpoint holds the unit's place, so a prefix cut short would be
+        // passed over by the next one's objects.
+        if manifest.item_mark.is_some() && keyset.is_some() {
+            return Err(Error::Config(at(
+                "construct.manifest: a lister with `key` and `position` takes no keyset; give each prefix a unit",
+            )));
+        }
+        if manifest.item_mark.is_none() && manifest.max_items.is_some() {
+            return Err(Error::Config(at(
+                "construct.manifest.max_items on a lister needs `key` and `position`, or the objects past it are never read",
+            )));
+        }
+    }
     let windowed = request.references("window")
         || lookup
             .as_ref()

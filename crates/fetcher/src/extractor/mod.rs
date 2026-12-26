@@ -118,7 +118,7 @@ impl ExtractorSink {
         let ingested = payload.len() as u64;
         self.state()
             .enrich_record(payload, source, fetcher_source)
-            .into_rows(topic, ingested, None)
+            .into_rows(topic, &fetcher_source.into(), ingested, None)
     }
 
     /// Emit records as one batch; every record gets a terminal outcome

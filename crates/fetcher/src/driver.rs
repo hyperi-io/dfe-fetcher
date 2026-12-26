@@ -41,7 +41,7 @@ use scalo::memory::MemoryGuard;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use dfe_fetcher_core::batch::{AccumulateConfig, Batcher, Lease, Tenancy, Trigger};
 use dfe_fetcher_core::checkpoint::{
     CHECKPOINT_CURSOR_VERSION, Checkpoint, CheckpointValue, CursorStore,
@@ -74,6 +74,23 @@ const ROW_NAME_MAX: usize = 256;
 
 /// Least time between two errors logged for rows dropped over `max_record_bytes`.
 const OVERSIZE_LOG_EVERY_MS: u64 = 10_000;
+
+/// Log and count the span from `from` to `to` that `unit` skipped because its
+/// provider no longer serves it.
+pub(crate) fn report_expired(source: &str, unit: &str, from: DateTime<Utc>, to: DateTime<Utc>) {
+    let skipped_secs = (to - from).num_seconds();
+    metrics::histogram!(metric_names::WINDOW_EXPIRED_SECONDS, "source" => source.to_owned(), "unit" => unit.to_owned())
+        .record(skipped_secs as f64);
+    warn!(
+        source,
+        unit,
+        skipped_from = %from,
+        skipped_to = %to,
+        skipped_secs,
+        "Records skipped: the provider no longer serves them. \
+         Counted in dfe_fetcher_window_expired_seconds"
+    );
+}
 
 /// `window` split at a whole second into its earlier and later halves, or
 /// `None` when a half would be under one second.
@@ -209,6 +226,8 @@ struct UnitRun {
 /// What one unit stamps on its records: its own source, or the source a
 /// route names.
 struct UnitStamps<'a> {
+    /// The unit's `_source_fetcher`.
+    source: Arc<str>,
     own: Stamp<'a>,
     /// One per route, in declared order: `Some` where the route names a source.
     routed: Vec<Option<Stamp<'a>>>,
@@ -219,6 +238,7 @@ impl<'a> UnitStamps<'a> {
     /// it cannot move a record into another org.
     fn new(rules: &'a RowRules, topic: &'a str, source_fetcher: &'a str, org: &'a str) -> Self {
         Self {
+            source: Arc::from(source_fetcher),
             own: Stamp::new(topic, source_fetcher, org),
             routed: rules
                 .routes()
@@ -553,7 +573,10 @@ impl Driver {
     /// Buffer a frame of the fetcher's own, a snapshot marker, which ingests
     /// nothing and carries no mark.
     fn push_frame(&self, frame: Bytes, run: &mut UnitRun, stamps: &UnitStamps<'_>, topic: &str) {
-        for out in self.enrich(frame, None, stamps).into_rows(topic, 0, None) {
+        let rows = self
+            .enrich(frame, None, stamps)
+            .into_rows(topic, &stamps.source, 0, None);
+        for out in rows {
             run.batch.push(out, None);
         }
     }
@@ -631,9 +654,12 @@ impl Driver {
         oversize: &OversizePolicy,
         run: &mut UnitRun,
     ) -> Result<()> {
+        let nth = run.report.rows + run.report.filtered + run.report.oversize + 1;
         run.report.oversize += 1;
         let letter = DeadLetter {
             topic: Arc::from(topic),
+            source: Arc::from(unit.store(&self.connection_id)),
+            stamped: false,
             payload: oversize.truncate(raw),
             reason: format!(
                 "row exceeds max_record_bytes ({} > {})",
@@ -650,7 +676,8 @@ impl Driver {
                     error!(
                         source = self.name,
                         unit = %unit.name,
-                        row = %row_identity(unit, raw, mark),
+                        topic,
+                        row = %row_identity(unit, raw, mark, nth),
                         bytes = raw.len(),
                         max_record_bytes = oversize.max_record_bytes,
                         "Row over max_record_bytes dropped: no dead-letter queue is configured. \
@@ -843,7 +870,9 @@ impl Driver {
                 let enriched = self.enrich(payload, route.as_ref(), &stamps);
                 (enriched, ingested, route.map(|r| r.destinations))
             };
-            let mut rows = enriched.into_rows(&topic, ingested, route).peekable();
+            let mut rows = enriched
+                .into_rows(&topic, &stamps.source, ingested, route)
+                .peekable();
             if rows.peek().is_none() {
                 self.consume(unit, &mut run, mark).await?;
                 continue;
@@ -888,14 +917,16 @@ impl Driver {
 }
 
 /// What names a row in the log without quoting it: the key its unit declares,
-/// else the item or the tail key it was read under, else nothing.
-fn row_identity(unit: &UnitSpec, raw: &Bytes, mark: Option<&Mark>) -> String {
+/// else the item, tail key or message it was read under, else its place in the
+/// run.
+fn row_identity(unit: &UnitSpec, raw: &Bytes, mark: Option<&Mark>, nth: u64) -> String {
     let declared = unit.row_key.as_deref().and_then(|p| row_key_at(raw, p));
     let mut name = declared.unwrap_or_else(|| match mark {
         Some(Mark::Item { key, .. }) => key.to_string(),
         Some(Mark::Keyset(values)) => serde_json::json!(values.as_slice()).to_string(),
         Some(Mark::Line { end_offset, .. }) => format!("line ending at byte {end_offset}"),
-        Some(Mark::Ack(_) | Mark::Capped) | None => String::new(),
+        Some(Mark::Ack(id)) => id.to_string(),
+        Some(Mark::Capped) | None => format!("row {nth} of the run"),
     });
     name.truncate(name.floor_char_boundary(ROW_NAME_MAX));
     name
@@ -1031,7 +1062,14 @@ impl Driver {
             end: w.end,
         })];
         let mut total = TickReport::default();
-        while let Some(span) = spans.pop() {
+        let mut halved = false;
+        while let Some(mut span) = spans.pop() {
+            if let Some(half) = span.as_mut().filter(|_| halved) {
+                self.keep_served(unit, half);
+                if half.start >= half.end {
+                    continue;
+                }
+            }
             let checkpoint = self.load_checkpoint(unit).await;
             let tick = TickCtx {
                 window: span.as_ref(),
@@ -1066,6 +1104,7 @@ impl Driver {
                              Counted in dfe_fetcher_windows_narrowed_total"
                         );
                     }
+                    halved = true;
                     spans.push(Some(later));
                     spans.push(Some(earlier));
                     continue;
@@ -1074,6 +1113,25 @@ impl Driver {
             total.absorb(report);
         }
         Ok(total)
+    }
+
+    /// Move the start of `span` up when the provider stopped serving it while
+    /// the runs before this one took their time.
+    fn keep_served(&self, unit: &UnitSpec, span: &mut FetchWindow) {
+        let Some(served) = self
+            .shape
+            .window_retention(unit)
+            .and_then(|retention| chrono::Duration::from_std(retention).ok())
+            .map(|retention| Utc::now() - retention)
+            .filter(|served| span.start < *served)
+        else {
+            return;
+        };
+        let margin = chrono::Duration::from_std(dfe_fetcher_core::RETENTION_MARGIN)
+            .unwrap_or_else(|_| chrono::Duration::zero());
+        let start = (served + margin).min(span.end);
+        report_expired(&self.connection_id, &unit.name, span.start, start);
+        span.start = start;
     }
 
     /// Health check: the credential resolves and the provider answers.

@@ -1329,6 +1329,8 @@ impl<'a> Tick<'a> {
             if lookup.item_mark.is_some() && self.endpoint.lister.is_some() {
                 self.current = None;
                 self.pending = None;
+                // A later window step would commit a position past the items left.
+                self.steps = Vec::new().into_iter();
                 return Ok(Some(Row::mark_only(Mark::Capped)));
             }
             if lookup.resume {
@@ -1453,6 +1455,23 @@ impl<'a> Tick<'a> {
                 .and_then(|s| s.window.as_ref())
                 .map(|w| (w.start, String::new())),
         }
+    }
+
+    /// The mark of a lister that has no checkpoint and found nothing to read:
+    /// where it started. The scheduler's window moves on, and an object held
+    /// back until its upload is over would sort before the next one.
+    fn empty_first_listing(&self, page: &Page<'_>) -> Option<Mark> {
+        let marked = self.endpoint.lister.is_some()
+            && self.endpoint.lookup.as_ref()?.item_mark.is_some()
+            && self.step.as_ref() == self.window_steps.first();
+        if !marked || page.count > 0 || self.checkpoint.is_some() {
+            return None;
+        }
+        let (position, key) = self.lister_cutoff()?;
+        Some(Mark::Item {
+            key: key.into(),
+            position,
+        })
     }
 
     /// Whether every key of the tick has been walked.
@@ -1635,9 +1654,10 @@ impl<'a> Tick<'a> {
                             }
                             Ok(None) => {
                                 // An item with no rows still moves the
-                                // checkpoint, or a resumed listing would
-                                // return it for ever.
-                                if batch.lookup.resume
+                                // checkpoint, or a listing that starts from
+                                // it would return the item for ever.
+                                if (batch.lookup.resume
+                                    || (page.count == 0 && self.endpoint.lister.is_some()))
                                     && let Some(mark) = batch.mark
                                 {
                                     return Some(Ok(Row::mark_only(mark)));
@@ -1676,7 +1696,13 @@ impl<'a> Tick<'a> {
                             continue;
                         }
                         if page.capped {
+                            // A later window step would commit a position past
+                            // the objects left.
+                            self.steps = Vec::new().into_iter();
                             return Some(Ok(Row::mark_only(Mark::Capped)));
+                        }
+                        if let Some(mark) = self.empty_first_listing(&page) {
+                            return Some(Ok(Row::mark_only(mark)));
                         }
                         match self.advance(Stage::pages(self.endpoint), &page, None) {
                             Ok(next) => self.pending = next,

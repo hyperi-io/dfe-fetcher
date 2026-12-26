@@ -46,8 +46,8 @@
 //!    `image`, else `extractors.vector.image`, and is refused when neither is
 //!    set. Either is pinned by digest. The container's stderr is forwarded to
 //!    the fetcher's log at the level Vector gave each line. A container that
-//!    cannot be spawned fails the start, and one that exits is run again on
-//!    the container extractor's backoff.
+//!    cannot start or that exits is run again on the container extractor's
+//!    backoff.
 //!
 //! 2. **Sidecar mode** -- Vector runs alongside the fetcher (e.g., in same pod),
 //!    connecting to the fetcher's gRPC endpoint.
@@ -203,7 +203,12 @@ impl ManagedContainer {
         let mut restarts = Restarts::new(default_restart_backoff_max(), default_stable_after());
         loop {
             let started = std::time::Instant::now();
-            let succeeded = match self.spawn().await {
+            let spawned = tokio::select! {
+                biased;
+                () = self.stopping.cancelled() => return,
+                spawned = self.spawn() => spawned,
+            };
+            let succeeded = match spawned {
                 Ok(child) => self.until_exit(child).await,
                 Err(e) => {
                     error!(name = %self.name, error = %e, "Failed to start the Vector container");
