@@ -943,6 +943,12 @@ fn drop_empty_query(url: &mut reqwest::Url) {
     }
 }
 
+/// Whether the provider refused the request itself, not its rate or its
+/// credential.
+fn is_refusal(e: &Error) -> bool {
+    !matches!(e, Error::Api { status: 401, .. }) && e.api_error_code() == "4xx"
+}
+
 /// The id a first-stage row carries: the row itself when it is a JSON
 /// scalar, else the value at `id_at`.
 fn row_id(payload: &[u8], id_at: Option<&str>) -> Result<Value> {
@@ -1018,6 +1024,9 @@ struct LookupBatch<'a> {
     mark: Option<Mark>,
     /// The fields stamped on every row of a manifest item.
     fields: Vec<(String, Value)>,
+    /// What the log calls this batch, on a lookup that passes over a refused
+    /// one.
+    name: Option<String>,
     bytes: metrics::Counter,
 }
 
@@ -1048,6 +1057,13 @@ impl<'a> LookupBatch<'a> {
     ) -> Result<Self> {
         let mut mark = None;
         let mut fields = Vec::with_capacity(lookup.item_fields.len());
+        let name = match &lookup.skip_refused {
+            Some(name) => {
+                ctx.set("ids", Value::Array(ids.clone()));
+                Some(name.render(&ctx)?)
+            }
+            None => None,
+        };
         if lookup.manifest {
             let item = ids.first().cloned().unwrap_or(Value::Null);
             ctx.set("item", item);
@@ -1084,8 +1100,14 @@ impl<'a> LookupBatch<'a> {
             ids,
             mark,
             fields,
+            name,
             bytes,
         })
+    }
+
+    /// The batch's name for a log line, bounded.
+    fn logged_name(&self) -> String {
+        self.name.as_deref().map(quoted).unwrap_or_default().into()
     }
 
     /// One page of the batch: the request renders `ids` as the builder
@@ -1135,6 +1157,14 @@ impl<'a> LookupBatch<'a> {
     }
 }
 
+/// What the provider made of a tick's lookups.
+enum Lookups {
+    Unasked,
+    /// None was answered. The tick fails with the last refusal passed over.
+    Refused(Error),
+    Answered,
+}
+
 /// The state the row stream of one unit's tick carries between polls: the
 /// keys still to fetch (one `None` when the unit has no keyset, resolved on
 /// the first poll when they come from a request), the window steps each key
@@ -1171,6 +1201,7 @@ struct Tick<'a> {
     skipped_named: Vec<String>,
     /// The rows of the current key, held for the fold.
     folding: Vec<Bytes>,
+    lookups: Lookups,
     finished: bool,
     records: metrics::Counter,
     bytes: metrics::Counter,
@@ -1222,10 +1253,43 @@ impl<'a> Tick<'a> {
             std::mem::take(&mut self.ids),
             self.bytes.clone(),
         )?;
-        let page = batch.page(&lookup.pager.first()).await?;
-        self.batch = Some(batch);
-        self.lookup_page = Some(page);
-        Ok(())
+        self.look_up(batch, &lookup.pager.first()).await
+    }
+
+    /// Ask for `page` of `batch`, which is then the batch in flight.
+    ///
+    /// A provider's refusal of one batch is counted, logged and passed over
+    /// where the lookup says so (`skip_refused`).
+    ///
+    /// # Errors
+    ///
+    /// The request's own error, unless it was passed over.
+    async fn look_up(&mut self, batch: LookupBatch<'a>, page: &PageState) -> Result<()> {
+        match batch.page(page).await {
+            Ok(page) => {
+                self.lookups = Lookups::Answered;
+                self.batch = Some(batch);
+                self.lookup_page = Some(page);
+                Ok(())
+            }
+            Err(e) if batch.name.is_some() && is_refusal(&e) => {
+                let source = &self.shape.bound.connection_id;
+                let unit = &self.endpoint.unit.name;
+                metrics::counter!(metric_names::LOOKUPS_REFUSED_TOTAL, "source" => source.clone(), "unit" => unit.to_string()).increment(1);
+                tracing::warn!(
+                    source,
+                    unit = %unit,
+                    lookup = %batch.logged_name(),
+                    error = %e,
+                    "lookup refused; its rows are not read this tick and the next lookup goes ahead"
+                );
+                if !matches!(self.lookups, Lookups::Answered) {
+                    self.lookups = Lookups::Refused(e);
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// A page row of a lookup unit is an id: buffer it, and flush a full
@@ -1428,8 +1492,13 @@ impl<'a> Tick<'a> {
     /// them, and the scheduler moves the unit on only once it has read the
     /// whole window. A dump fails too, so its snapshot never closes on part of the
     /// store. A unit that reads no window is the provider's current state
-    /// and is cut short.
-    fn advance(&self, stage: Stage<'a>, page: &Page<'a>) -> Result<Option<PageState>> {
+    /// and is cut short, with a warning when the page is of a lookup `batch`.
+    fn advance(
+        &self,
+        stage: Stage<'a>,
+        page: &Page<'a>,
+        batch: Option<&LookupBatch<'a>>,
+    ) -> Result<Option<PageState>> {
         if page.ignored {
             return Ok(None);
         }
@@ -1456,12 +1525,22 @@ impl<'a> Tick<'a> {
                         limit: stage.max_pages,
                     });
                 }
-                tracing::debug!(
-                    source,
-                    unit = %unit,
-                    max_pages = stage.max_pages,
-                    "page ceiling reached; the rest of the current state is cut from this tick"
-                );
+                if let Some(batch) = batch {
+                    tracing::warn!(
+                        source,
+                        unit = %unit,
+                        lookup = %batch.logged_name(),
+                        max_pages = stage.max_pages,
+                        "page ceiling reached on a lookup; the rest of its rows are cut from this tick"
+                    );
+                } else {
+                    tracing::debug!(
+                        source,
+                        unit = %unit,
+                        max_pages = stage.max_pages,
+                        "page ceiling reached; the rest of the current state is cut from this tick"
+                    );
+                }
                 Ok(None)
             }
             None => Ok(None),
@@ -1523,22 +1602,21 @@ impl<'a> Tick<'a> {
                         let Some(page) = self.lookup_page.take() else {
                             continue;
                         };
-                        let Some(batch) = &self.batch else {
+                        let Some(batch) = self.batch.take() else {
                             continue;
                         };
-                        match self.advance(Stage::lookup(batch.lookup), &page) {
-                            Ok(Some(next)) => match batch.page(&next).await {
-                                Ok(page) => self.lookup_page = Some(page),
-                                Err(e) => return Some(self.fail(e)),
-                            },
+                        match self.advance(Stage::lookup(batch.lookup), &page, Some(&batch)) {
+                            Ok(Some(next)) => {
+                                if let Err(e) = self.look_up(batch, &next).await {
+                                    return Some(self.fail(e));
+                                }
+                            }
                             Ok(None) => {
                                 // An item with no rows still moves the
                                 // checkpoint, or a resumed listing would
                                 // return it for ever.
-                                let done = self.batch.take();
-                                if let Some(mark) = done
-                                    .filter(|batch| batch.lookup.resume)
-                                    .and_then(|batch| batch.mark)
+                                if batch.lookup.resume
+                                    && let Some(mark) = batch.mark
                                 {
                                     return Some(Ok(Row::mark_only(mark)));
                                 }
@@ -1575,7 +1653,7 @@ impl<'a> Tick<'a> {
                         if self.report_skipped_items() {
                             continue;
                         }
-                        match self.advance(Stage::pages(self.endpoint), &page) {
+                        match self.advance(Stage::pages(self.endpoint), &page, None) {
                             Ok(next) => self.pending = next,
                             Err(e) => return Some(self.fail(e)),
                         }
@@ -1624,6 +1702,13 @@ impl<'a> Tick<'a> {
                 match self.step_key() {
                     Ok(true) => continue,
                     Ok(false) => {
+                        // Every lookup refused is a missing permission, not a
+                        // bad id.
+                        if let Lookups::Refused(e) =
+                            std::mem::replace(&mut self.lookups, Lookups::Unasked)
+                        {
+                            return Some(self.fail(e));
+                        }
                         self.finished = true;
                         return None;
                     }
@@ -1742,6 +1827,7 @@ impl RowSource for RestShape {
             items_skipped: 0,
             skipped_named: Vec::new(),
             folding: Vec::new(),
+            lookups: Lookups::Unasked,
             finished: false,
             records: metrics::counter!(metric_names::RECORDS_FETCHED_TOTAL, "source" => source.clone()),
             bytes: metrics::counter!(metric_names::BYTES_FETCHED_TOTAL, "source" => source),

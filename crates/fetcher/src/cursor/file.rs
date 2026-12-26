@@ -834,14 +834,17 @@ mod tests {
             let store = FileCursorStore::new(tmp.path().to_str().unwrap()).unwrap();
             let (release, held) = std::sync::mpsc::channel::<()>();
             let busy = tokio::task::spawn_blocking(move || held.recv());
-            let write = tokio::spawn(async move { store.set("k", &make_cursor("k")).await });
+            let cursor = make_cursor("k");
+            let mut write = std::pin::pin!(store.set("k", &cursor));
+            // Polled here, so disk work on this thread would show at once.
             for _ in 0..100 {
+                assert!(futures::poll!(&mut write).is_pending());
+                assert!(!file.exists());
                 tokio::task::yield_now().await;
             }
-            assert!(!write.is_finished() && !file.exists());
             release.send(()).unwrap();
             busy.await.unwrap().unwrap();
-            write.await.unwrap().unwrap();
+            write.await.unwrap();
         });
         assert!(file.exists());
     }

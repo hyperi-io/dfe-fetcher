@@ -547,6 +547,99 @@ fn a_tls_key_nothing_reads_fails_the_load() {
     }
 }
 
+/// What nothing reads outside a named file: a `kafka.tls` key or variable stops
+/// the check, and any other passes it with one warning by the name it was set
+/// under. The keys scalo and the flat variables read are never warned of.
+#[test]
+fn a_key_nothing_reads_is_reported_wherever_it_was_set() {
+    let base = "kafka:\n  brokers: [broker:9092]\n";
+    let tls = "  tls:\n    ca_file: /ca.pem\n";
+    let settings = "settings.yaml";
+    for (file, body, var, passes, named) in [
+        (
+            settings,
+            format!("{base}{tls}"),
+            None,
+            false,
+            "`kafka.tls.ca_file`",
+        ),
+        (
+            settings,
+            base.to_owned(),
+            Some("DFE_FETCHER__KAFKA__TLS__CA_FILE"),
+            false,
+            "`DFE_FETCHER__KAFKA__TLS__CA_FILE`",
+        ),
+        (
+            "named.yaml",
+            base.to_owned(),
+            Some("DFE_FETCHER_KAFKA__TLS__CA_FILE"),
+            false,
+            "`DFE_FETCHER_KAFKA__TLS__CA_FILE`",
+        ),
+        (
+            settings,
+            format!("{base}sources:\n  okta:\n    tokn: 1\n"),
+            None,
+            true,
+            "`sources.okta.tokn`",
+        ),
+        (
+            settings,
+            format!("{base}schedular: {{}}\n"),
+            None,
+            true,
+            "`schedular`",
+        ),
+        (
+            settings,
+            base.to_owned(),
+            Some("DFE_FETCHER__SOURCES__OKTA__TOKN"),
+            true,
+            "`DFE_FETCHER__SOURCES__OKTA__TOKN`",
+        ),
+        (
+            settings,
+            format!("{base}log_level: info\nlogger:\n  level: info\n"),
+            Some("DFE_FETCHER_KAFKA_CLIENT_ID"),
+            true,
+            "",
+        ),
+    ] {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join(file), &body).expect("write the config");
+        // The child process inherits this process's env at spawn.
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-fetcher"));
+        if file != settings {
+            command.args(["--config", file]);
+        }
+        let out = command
+            .arg("config-check")
+            .current_dir(dir.path())
+            .envs(var.map(|var| (var, "s3cret")))
+            .output()
+            .expect("run config-check");
+        let report = String::from_utf8_lossy(&out.stderr);
+        let case = format!("{file} {body:?} {var:?}");
+        assert_eq!(out.status.success(), passes, "{case}:\n{report}");
+        let unknown: Vec<&str> = report.lines().filter(|l| l.contains("unknown ")).collect();
+        if named.is_empty() {
+            assert_eq!(unknown, [] as [&str; 0], "{case}");
+            continue;
+        }
+        // A failed load prints its error twice.
+        let lines = if passes { 1 } else { 2 };
+        assert_eq!(unknown.len(), lines, "{case}:\n{report}");
+        for line in unknown {
+            assert!(line.contains(named), "{case}: {line}");
+            assert!(!line.contains("s3cret"), "{case}: {line}");
+        }
+    }
+}
+
 // ============================================================================
 // Kafka producer size
 // ============================================================================
@@ -756,6 +849,8 @@ fn a_misspelt_typed_key_stops_config_check_and_run() {
                 while child.try_wait()?.is_none() {
                     if std::time::Instant::now() >= deadline {
                         child.kill()?;
+                        child.wait()?;
+                        panic!("{command} started");
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }

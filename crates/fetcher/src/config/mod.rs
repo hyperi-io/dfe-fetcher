@@ -67,7 +67,8 @@ pub type SharedConfig = scalo::config::shared::SharedConfig<Config>;
 /// `config_reload_secs` when that is set. A reload that does not validate is
 /// refused and the running config kept, and an intake that cannot start on its
 /// new settings goes back to its last working ones, or stays stopped when its
-/// credential or TLS changed. Not every setting takes effect without a restart.
+/// token, `allow_unauthenticated` or TLS changed. Not every setting takes
+/// effect without a restart.
 ///
 /// **Hot-reloaded:**
 /// - `scheduler.default_interval_secs`, `scheduler.jitter_percent`,
@@ -196,12 +197,17 @@ pub struct Config {
     #[serde(skip)]
     pub config_path: Option<String>,
 
-    /// Every top-level key of the file that no section is called, and every
-    /// nested environment variable no field takes, by name (set by the loader,
-    /// not deserialized). The loader runs before the logger exists, so it keeps
+    /// Every top-level key of the file that no section is called, or every key
+    /// nothing reads when no file is named (set by the loader, not
+    /// deserialized). The loader runs before the logger exists, so it keeps
     /// them here for [`report_unknown_keys`](Self::report_unknown_keys).
     #[serde(skip)]
     pub unknown_keys: Vec<String>,
+
+    /// Every nested environment variable no field takes, by the name it was set
+    /// under, kept for [`report_unknown_keys`](Self::report_unknown_keys) too.
+    #[serde(skip)]
+    pub unknown_variables: Vec<String>,
 }
 
 /// The memory-pressure brake, `self_regulation` in the cascade.
@@ -349,6 +355,7 @@ impl Default for Config {
             rest_client: RestClientConfig::default(),
             config_path: None,
             unknown_keys: Vec::new(),
+            unknown_variables: Vec::new(),
         }
     }
 }
@@ -401,7 +408,10 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns an error when the config file cannot be read or parsed, the cascade fails, or the result fails validation.
+    /// Returns an error when the config file cannot be read or parsed, the
+    /// cascade fails, or `kafka.tls` has a key nothing reads. A key nothing
+    /// reads anywhere else fails a named file and is warned of in the cascade,
+    /// whose files can be shared with other programs.
     pub fn load(config_path: Option<&str>) -> Result<Self> {
         // If an explicit config file is provided, load it directly
         if let Some(path) = config_path {
@@ -426,10 +436,10 @@ impl Config {
         // Store config path for reload support
         config.config_path = config_path.map(String::from);
 
-        // scalo's own merge strips exactly `DFE_FETCHER_`, so the
-        // `DFE_FETCHER__...` form lands on `_sources.aws....` and is dropped.
-        // Re-run the merge with the separator trimmed so both forms reach the key.
-        apply_nested_env(&mut config)?;
+        let cascade: serde_json::Value = cfg
+            .unmarshal()
+            .map_err(|e| Error::Config(format!("failed to parse configuration: {e}")))?;
+        apply_nested_env(&mut config, Some(&cascade))?;
 
         // Apply flat env var overrides (DFE_FETCHER_*)
         config.apply_flat_env("DFE_FETCHER");
@@ -460,7 +470,7 @@ impl Config {
                 unread.nested.join("`, `")
             )));
         }
-        apply_nested_env(&mut config)?;
+        apply_nested_env(&mut config, None)?;
         config.apply_flat_env("DFE_FETCHER");
         // After the env merge: it round-trips the config through serde, which
         // drops every `#[serde(skip)]` field.
@@ -469,8 +479,8 @@ impl Config {
         Ok(config)
     }
 
-    /// Warn of every top-level key the file names that no section is called, and
-    /// of every nested environment variable no field takes.
+    /// Warn of every config key and nested environment variable that nothing
+    /// reads and that did not fail the load.
     ///
     /// The loader only records them, since it runs before the logger exists, so
     /// each caller that has a logger reports the config it loaded.
@@ -481,6 +491,12 @@ impl Config {
                 key,
                 path,
                 "unknown config key ignored -- check its spelling; it does nothing"
+            );
+        }
+        for variable in &self.unknown_variables {
+            tracing::warn!(
+                variable,
+                "unknown environment variable ignored -- check its spelling; it does nothing"
             );
         }
     }
@@ -1085,11 +1101,13 @@ impl Config {
 /// one, so a key whose field wants a string and was given digits (a numeric
 /// secret, an account id) is merged again as the exact text. An error names
 /// each key and the type it found, never the value, because the value may be
-/// a secret. A variable no field takes is left in `unknown_keys` by name.
+/// a secret. A variable no field takes is left in `unknown_variables`, and with
+/// `cascade`, the merged settings files, a key nothing reads in `unknown_keys`.
+/// Either fails the merge under `kafka.tls`.
 ///
 /// `config_path` is `#[serde(skip)]`, so the round trip through serde loses it --
 /// it is carried across by hand.
-fn apply_nested_env(config: &mut Config) -> Result<()> {
+fn apply_nested_env(config: &mut Config, cascade: Option<&serde_json::Value>) -> Result<()> {
     use figment::Figment;
     use figment::error::{Actual, Kind};
     use figment::providers::{Env, Serialized};
@@ -1123,23 +1141,36 @@ fn apply_nested_env(config: &mut Config) -> Result<()> {
                     .iter()
                     .any(|(k, _)| key.as_str().eq_ignore_ascii_case(k))
             });
-            let figment = verbatim.iter().fold(
-                Figment::from(Serialized::defaults(&*config)).merge(parsed),
-                |figment, (key, value)| figment.merge(Serialized::default(key, value)),
-            );
-            figment
-                .extract::<Config>()
-                .map(|merged| (merged, figment))
-                .map_err(Box::new)
+            let over = |base: Figment| {
+                verbatim
+                    .iter()
+                    .fold(base.merge(parsed.clone()), |figment, (key, value)| {
+                        figment.merge(Serialized::default(key, value))
+                    })
+            };
+            let figment = over(Figment::from(Serialized::defaults(&*config)));
+            let merged = figment.extract::<Config>().map_err(Box::new)?;
+            // The config itself has no trace of a key it took no field for.
+            Ok((
+                merged,
+                cascade.map_or(figment, |c| over(Figment::from(Serialized::defaults(c)))),
+            ))
         });
         let causes: Vec<figment::Error> = match extracted {
-            Ok((merged, figment)) => {
+            Ok((merged, whole)) => {
                 *config = merged;
                 config.config_path = config_path;
-                config.unknown_keys = unknown::unread_env(&figment, &env());
+                let unread = unknown::unread_merged(&whole)?;
+                config.unknown_variables = unread.variables;
+                if cascade.is_some() {
+                    config.unknown_keys = unread.keys;
+                }
                 return Ok(());
             }
-            Err(e) => (*e).into_iter().collect(),
+            Err(e) => {
+                let e: Box<figment::Error> = e;
+                (*e).into_iter().collect()
+            }
         };
         let mut retry = false;
         for cause in &causes {
@@ -5069,7 +5100,7 @@ impl IngestConfig {
 // =============================================================================
 
 /// The Kafka producer. `output.kafka`, scalo's own section with its profiles,
-/// replaces it whole when set.
+/// replaces everything here but `topic_suffix` when set.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct KafkaConfig {
@@ -5101,7 +5132,7 @@ pub struct KafkaConfig {
     /// DLQ, and a bus destination with no broker settings of its own.
     /// `message.max.bytes` here sets the producer's record ceiling, and
     /// `producer.batch_size` is held under it. Not read when `output.kafka`
-    /// is set, which replaces this section.
+    /// is set.
     pub librdkafka_overrides: HashMap<String, String>,
 }
 
@@ -6907,8 +6938,8 @@ kafka:
         }
     }
 
-    /// A nested variable no field takes is named and never its value. One the
-    /// fetcher or scalo reads isn't, nor is a flat one.
+    /// A nested variable no field takes is named as it was set, and never its
+    /// value. One the fetcher or scalo reads isn't, nor is a flat one.
     #[test]
     fn a_nested_env_var_nothing_reads_is_named_without_its_value() {
         let cases: &[(&str, &[&str])] = &[
@@ -6918,7 +6949,7 @@ kafka:
             ),
             (
                 "DFE_FETCHER__SOURCES__OKTA__TOKN",
-                &["DFE_FETCHER_SOURCES__OKTA__TOKN"],
+                &["DFE_FETCHER__SOURCES__OKTA__TOKN"],
             ),
             (
                 "DFE_FETCHER_SORCES__AWS__REGION",
@@ -6939,7 +6970,8 @@ kafka:
         for (var, want) in cases {
             with_env(&[(var, "123456")], || {
                 let config = Config::load_from_file(path.to_str().unwrap()).unwrap();
-                assert_eq!(config.unknown_keys, *want, "{var}");
+                assert_eq!(config.unknown_variables, *want, "{var}");
+                assert_eq!(config.unknown_keys, [] as [String; 0], "{var}");
             });
         }
     }
@@ -7590,7 +7622,7 @@ sources:
     fn an_output_type_set_by_env_that_names_no_transport_is_refused() {
         with_env(&[("DFE_FETCHER_OUTPUT__TYPE", "file")], || {
             let mut config = Config::default();
-            let err = apply_nested_env(&mut config).expect_err("file is no transport");
+            let err = apply_nested_env(&mut config, None).expect_err("file is no transport");
             let err = err.to_string();
             assert!(err.contains("output.type") && err.contains("grpc"), "{err}");
         });

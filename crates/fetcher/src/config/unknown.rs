@@ -118,14 +118,54 @@ pub(super) fn unread(content: &str, origin: &str, ignored: &[String]) -> Result<
     Ok(unread)
 }
 
-/// The nested variables of `env` that nothing reads in `merged`, the config with
-/// `env` laid over it. A flat one is left out: the flat overrides read those.
-pub(super) fn unread_env(merged: &figment::Figment, env: &figment::providers::Env) -> Vec<String> {
-    const ORIGIN: &str = "the environment";
+/// The config keys and environment variables of a merged config that nothing
+/// reads.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct UnreadMerged {
+    /// Dotted paths no variable set.
+    pub(super) keys: Vec<String>,
+    /// Nested variables, by the name they were set under. A flat one is left
+    /// out: the flat overrides read those.
+    pub(super) variables: Vec<String>,
+}
+
+/// What nothing reads in `merged`, a config with the environment laid over it.
+///
+/// # Errors
+///
+/// Names every key and variable under `kafka.tls`, because a producer would
+/// run without the CA or client certificate it was given.
+pub(super) fn unread_merged(merged: &figment::Figment) -> Result<UnreadMerged> {
+    const ORIGIN: &str = "the merged config";
+    let merged: serde_json::Value = merged
+        .extract()
+        .map_err(|_| Error::Config(format!("{ORIGIN} is not a config")))?;
+    let set = env_names();
+    let split = |ignored: Vec<String>| {
+        let variables = set
+            .iter()
+            .filter(|(key, _)| key.contains('.') && under_any(key, &ignored))
+            .map(|(_, name)| name.clone())
+            .collect();
+        let from_env = |path: &String| set.iter().any(|(key, _)| under(key, path));
+        let keys = ignored.into_iter().filter(|key| !from_env(key)).collect();
+        UnreadMerged { keys, variables }
+    };
+
+    if let Some(tls) = merged.pointer("/kafka/tls").and_then(|tls| tls.as_object()) {
+        let tls = tls.clone().into_iter().collect();
+        let UnreadMerged { keys, variables } =
+            split(unfielded::<KafkaTlsConfig>("kafka.tls", &tls)?);
+        let refused = [keys, variables].concat();
+        if !refused.is_empty() {
+            return Err(Error::Config(format!(
+                "unknown config key `{}`: nothing reads it, check its spelling",
+                refused.join("`, `")
+            )));
+        }
+    }
+
     let ignored = || -> Result<Vec<String>> {
-        let merged: serde_json::Value = merged
-            .extract()
-            .map_err(|_| Error::Config(format!("{ORIGIN} is not a config")))?;
         let content = merged.to_string();
         let (_, ignored) = Config::parse_yaml(&content, ORIGIN)?;
         let unread = unread(&content, ORIGIN, &ignored)?;
@@ -133,11 +173,23 @@ pub(super) fn unread_env(merged: &figment::Figment, env: &figment::providers::En
     };
     // The merge has loaded by now, so a second parse that fails costs only the
     // warning, and its error could quote a secret.
-    let ignored = ignored().unwrap_or_default();
-    env.iter()
-        .map(|(key, _)| key.to_string())
-        .filter(|key| key.contains('.') && under_any(key, &ignored))
-        .map(|key| format!("{ENV_PREFIX}_{}", key.replace('.', "__").to_uppercase()))
+    Ok(split(ignored().unwrap_or_default()))
+}
+
+/// Each variable the config reads, as the dotted key it sets and its name. An
+/// empty one counts as unset.
+fn env_names() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter(|(_, value)| !value.is_empty())
+        .filter_map(|(name, _)| {
+            let name = name.into_string().ok()?;
+            let key = name.get(ENV_PREFIX.len()..)?.strip_prefix('_')?;
+            if !name[..ENV_PREFIX.len()].eq_ignore_ascii_case(ENV_PREFIX) {
+                return None;
+            }
+            let key = key.trim_start_matches('_').replace("__", ".");
+            Some((key.to_lowercase(), name))
+        })
         .collect()
 }
 
@@ -163,8 +215,11 @@ fn dotted(path: &str) -> String {
 
 /// Whether `key` is one of `paths` or sits under one.
 fn under_any(key: &str, paths: &[String]) -> bool {
-    paths.iter().any(|path| {
-        key.strip_prefix(path.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-    })
+    paths.iter().any(|path| under(key, path))
+}
+
+/// Whether `key` is `path` or sits under it.
+fn under(key: &str, path: &str) -> bool {
+    key.strip_prefix(path)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }

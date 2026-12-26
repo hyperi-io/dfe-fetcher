@@ -105,14 +105,21 @@ impl ServiceApp for App {
                     "unknown config key `{key}` ignored -- check its spelling; it does nothing"
                 ));
             }
+            for variable in &config.unknown_variables {
+                scalo::cli::output::print_warn(&format!(
+                    "unknown environment variable `{variable}` ignored -- check its spelling; \
+                     it does nothing"
+                ));
+            }
         }
         config.validate().map_err(|e| {
-            if checking || config.unknown_keys.is_empty() {
+            let unread = [&config.unknown_keys[..], &config.unknown_variables].concat();
+            if checking || unread.is_empty() {
                 CliError::Config(format!("validation failed: {e}"))
             } else {
                 CliError::Config(format!(
                     "validation failed: {e} (unknown config keys ignored, check their spelling: {})",
-                    config.unknown_keys.join(", ")
+                    unread.join(", ")
                 ))
             }
         })?;

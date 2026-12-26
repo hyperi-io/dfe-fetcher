@@ -59,9 +59,9 @@ entry.
 |  | `lines` (plain text, one row per line) | go_modules, object_store |
 |  | `csv` (one object per record, optional header) | salesforce `event_log_file` |
 |  | `xml` (one object per record element, streamed, a SOAP envelope unwrapped and a Fault fails the unit) | object_store |
-| Row flags (`rows.*`) | `gzip` (inflate a gzip member sequence before framing), `quoted` (each row is a JSON string holding the row), `header` (CSV) | object_store, salesforce |
+| Row flags (`rows.*`) | `gzip` (inflate a gzip member sequence before framing), `header` (CSV), `quoted` (each row is a JSON string holding the row) | object_store (`gzip`), salesforce (`header`). No shipped profile sets `quoted` |
 | Construct (`construct.*`, at most one of the last three per unit) | `keyset` (one page sequence per key of a list, from a template or a first request) | aws, azure, pypi, crates_io, go_modules |
-|  | `lookup` (a second request per batch of ids the pages yield, with its rows and pager) | aws `guardduty`, aws `cloudwatch_metrics`, crowdstrike |
+|  | `lookup` (a second request per batch of ids the pages yield, with its rows and pager) | aws `guardduty`, aws `cloudwatch_metrics`, aws `config`, crowdstrike |
 |  | `manifest` (a second request per item the pages point at. `key` and `position` give each row an item checkpoint) | m365, object_store, salesforce, go_modules |
 |  | `queue` (rows have an ack id. The ack request goes out after delivery) | gcp_pubsub |
 | `prelude` | idempotent requests sent once per tick before the first page | m365 (the subscription start) |
@@ -677,7 +677,7 @@ when it renders one, with its host held to the rule under
 | Construct | Fields | Context |
 | --- | --- | --- |
 | `construct.keyset` | `from` (a template rendering the list of keys) or `request` plus `keys_at` (the keys come from one request the unit sends first). Exactly one. One page sequence per key | `{{ key }}` in the unit's templates and `add_fields` |
-| `construct.lookup` | `id_at` (pointer into each first-stage row to its id. Unset when the row is the id), `batch`, `request`, `rows`, `paginate`, `max_pages`. A second request per batch of ids. A lookup with a request that reads `key` flushes its ids before the next key | `{{ ids }}` in the batch request |
+| `construct.lookup` | `id_at` (pointer into each first-stage row to its id. Unset when the row is the id), `batch`, `request`, `rows`, `paginate`, `max_pages`, `skip_refused`. A second request per batch of ids. A batch past `max_pages` logs a warning and its other rows are cut from the tick, or the unit fails when it reads a window. `skip_refused` names a batch in the log (`"{{ ids[0].name }}"`) and passes over one the provider refuses, counted in `dfe_fetcher_lookups_refused_total`. It needs a `batch` of 1 and a unit that reads no window, and the unit still fails when every batch is refused. The `config_evaluation` builder needs a `batch` of 1 too. A lookup with a request that reads `key` flushes its ids before the next key | `{{ ids }}` in the batch request |
 | `construct.manifest` | `item_request`, `rows`, `key` and `position` (templates of the item's identity and RFC 3339 position, set together), `resume`, `max_items` (items per key per tick), `add_fields` (rendered per item). The pages' rows are pointers and the unit's rows are what each item answers ([below](#manifest-units)) | `{{ item }}` in the item request and fields |
 | `construct.queue` | `ack_at` (pointer into each framed row to its ack id), `ack_request` (POST by default), `ack_batch` (ids per acknowledgement). The ack request is sent for each batch of ids the driver hands back after the batch is delivered | `{{ ids }}` in the ack request |
 | `prelude` | A list of `LookupRequest`s sent once per tick before the unit's first page, rendered from the unit's vars alone (never the window, a key or an item) | -- |

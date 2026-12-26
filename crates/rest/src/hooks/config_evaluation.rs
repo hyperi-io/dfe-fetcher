@@ -12,15 +12,17 @@
 //! puts it there. The evaluation's bytes are otherwise as they came.
 //!
 //! [`rule`] drops a rule whose `CreatedBy` is set: a service made it, and AWS
-//! refuses to give its evaluations to anyone else, which would fail the unit.
+//! refuses to give its evaluations to anyone else.
 
 use bytes::Bytes;
+use futures::StreamExt;
 use scalo::grippo::json::{Edit, KeyIndex, Park, Spliced, Text};
 use serde::Deserialize;
 use serde_json::Value;
 
 use dfe_fetcher_core::error::{Error, Result};
 
+use crate::decode::RowBytes;
 use crate::profile::template::TemplateCtx;
 
 /// Where the rule goes on an evaluation.
@@ -38,35 +40,54 @@ fn failed(problem: impl std::fmt::Display) -> Error {
 }
 
 /// The rule as it came, or nothing for a service's own.
-pub(super) fn rule(row: &[u8]) -> Result<Vec<Bytes>> {
+pub(super) fn rule(row: &Bytes) -> Result<Vec<Bytes>> {
     let rule: Rule = serde_json::from_slice(row).map_err(failed)?;
     if rule.created_by.is_some_and(|by| !by.is_empty()) {
         return Ok(Vec::new());
     }
-    Ok(vec![Bytes::copy_from_slice(row)])
+    Ok(vec![row.clone()])
 }
 
-/// The evaluation with the rule the lookup asked about under `ConfigRuleInfo`.
-pub(super) fn evaluation(row: &[u8], ctx: &TemplateCtx) -> Result<Vec<Bytes>> {
-    let rule = ctx
-        .get("ids")
+/// The one rule the lookup asked about, as JSON.
+fn asked(ctx: &TemplateCtx) -> Result<String> {
+    ctx.get("ids")
         .and_then(Value::as_array)
         .and_then(|ids| ids.first())
-        .ok_or_else(|| failed("the lookup names no rule"))?
-        .to_string();
-    let mut index = KeyIndex::new();
+        .map(Value::to_string)
+        .ok_or_else(|| failed("the lookup names no rule"))
+}
+
+/// One evaluation with `rule` under `ConfigRuleInfo`.
+fn with_rule(index: &mut KeyIndex, row: &Bytes, rule: &str) -> Result<Bytes> {
     let mut members = index.read(row).map_err(failed)?;
     let edits = [Edit::set(
         RULE_KEY,
-        Text::json(&rule).map_err(failed)?,
+        Text::json(rule).map_err(failed)?,
         Park::Never,
     )];
     let mut out = Vec::with_capacity(row.len() + rule.len() + RULE_KEY.len() + 4);
-    let unchanged = match members.splice(&edits, &mut out).map_err(failed)? {
-        Spliced::Written(_) => None,
-        Spliced::Unchanged(row) => Some(Bytes::copy_from_slice(row)),
+    match members.splice(&edits, &mut out).map_err(failed)? {
+        Spliced::Written(_) => {}
+        Spliced::Unchanged(_) => return Ok(row.clone()),
+    }
+    Ok(Bytes::from(out))
+}
+
+/// The evaluation with the rule the lookup asked about under `ConfigRuleInfo`.
+pub(super) fn evaluation(row: &Bytes, ctx: &TemplateCtx) -> Result<Vec<Bytes>> {
+    Ok(vec![with_rule(&mut KeyIndex::new(), row, &asked(ctx)?)?])
+}
+
+/// Each evaluation of a page as [`evaluation`] makes it, the rule written out
+/// once for them all.
+pub(super) fn evaluations<'a>(rows: RowBytes<'a>, ctx: &TemplateCtx) -> RowBytes<'a> {
+    let rule = match asked(ctx) {
+        Ok(rule) => rule,
+        Err(e) => return futures::stream::once(async move { Err(e) }).boxed(),
     };
-    Ok(vec![unchanged.unwrap_or_else(|| Bytes::from(out))])
+    let mut index = KeyIndex::new();
+    rows.map(move |row| with_rule(&mut index, &row?, &rule))
+        .boxed()
 }
 
 #[cfg(test)]
@@ -79,30 +100,52 @@ mod tests {
         let mut ctx = TemplateCtx::new();
         let rule = json!({"ConfigRuleName": "a", "InputParameters": "{\"days\":\"90\"}"});
         ctx.set("ids", json!([rule]));
-        let row = r#"{"ComplianceType":"COMPLIANT",  "ResultRecordedTime":1742799480.0610}"#;
-        let rows = evaluation(row.as_bytes(), &ctx).unwrap();
-        assert_eq!(
-            std::str::from_utf8(&rows[0]).unwrap(),
-            r#"{"ComplianceType":"COMPLIANT",  "ResultRecordedTime":1742799480.0610,"ConfigRuleInfo":{"ConfigRuleName":"a","InputParameters":"{\"days\":\"90\"}"}}"#
-        );
+        let page = ["COMPLIANT", "NON_COMPLIANT"].map(|kind| {
+            format!(r#"{{"ComplianceType":"{kind}",  "ResultRecordedTime":1742799480.0610}}"#)
+        });
+        let expected = page.clone().map(|row| {
+            let row = row.trim_end_matches('}');
+            Bytes::from(format!(
+                r#"{row},"ConfigRuleInfo":{{"ConfigRuleName":"a","InputParameters":"{{\"days\":\"90\"}}"}}}}"#
+            ))
+        });
+        for (row, expected) in page.iter().zip(&expected) {
+            let rows = evaluation(&row.clone().into(), &ctx).unwrap();
+            assert_eq!(rows, std::slice::from_ref(expected));
+        }
+        assert_eq!(streamed(&page, &ctx).unwrap(), expected);
         for (row, ids) in [("7", json!([rule])), ("{}", json!([]))] {
             ctx.set("ids", ids);
-            assert!(evaluation(row.as_bytes(), &ctx).is_err(), "{row}");
+            assert!(evaluation(&row.into(), &ctx).is_err(), "{row}");
+            assert!(streamed(&[row.to_owned()], &ctx).is_err(), "{row}");
         }
+    }
+
+    /// A page of evaluations as the shape streams it.
+    fn streamed(page: &[String], ctx: &TemplateCtx) -> Result<Vec<Bytes>> {
+        let rows = page.iter().map(|row| Ok(Bytes::from(row.clone())));
+        let rows = futures::stream::iter(rows.collect::<Vec<_>>()).boxed();
+        futures::executor::block_on_stream(evaluations(rows, ctx)).collect()
     }
 
     #[test]
     fn a_rule_a_service_made_is_dropped() {
         for (row, kept) in [
-            (r#"{"ConfigRuleName":"a"}"#, 1),
-            (r#"{"ConfigRuleName":"a","CreatedBy":""}"#, 1),
+            (r#"{"ConfigRuleName":"a",  "Threshold":1.50}"#, true),
+            (r#"{"ConfigRuleName":"a","CreatedBy":""}"#, true),
             (
                 r#"{"ConfigRuleName":"a","CreatedBy":"securityhub.amazonaws.com"}"#,
-                0,
+                false,
             ),
         ] {
-            assert_eq!(rule(row.as_bytes()).unwrap().len(), kept, "{row}");
+            let row = Bytes::from(row);
+            let expected: &[Bytes] = if kept {
+                std::slice::from_ref(&row)
+            } else {
+                &[]
+            };
+            assert_eq!(rule(&row).unwrap(), expected, "{row:?}");
         }
-        assert!(rule(b"7").is_err());
+        assert!(rule(&Bytes::from("7")).is_err());
     }
 }

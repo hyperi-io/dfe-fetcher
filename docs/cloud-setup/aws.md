@@ -49,7 +49,7 @@ permission.
 | CloudTrail | `cloudtrail:LookupEvents` (or managed policy `AWSCloudTrail_ReadOnlyAccess`) | `LookupEvents` covers the last 90 days of management events |
 | GuardDuty | `guardduty:ListDetectors`, `guardduty:ListFindings`, `guardduty:GetFindings` | One detector per region. The fetcher walks all detectors and looks findings up under the detector that listed them |
 | SecurityHub | `securityhub:GetFindings` | Needs SecurityHub enabled in the account. Fetches every finding with a record changed in the window, in any workflow status, so a finding's resolution arrives as an update. The `workflow_status` knob narrows it |
-| Config | `config:DescribeConfigRules`, `config:GetComplianceDetailsByConfigRule` | Needs AWS Config recording and at least one rule in the account |
+| Config | `config:DescribeConfigRules`, `config:GetComplianceDetailsByConfigRule` | Needs AWS Config recording and at least one rule in the account that no AWS service made |
 | CloudWatch Logs | `logs:FilterLogEvents` | Per-service config must set `log_group_name`. Each event has `logGroupName` and `awsRegion` from the call, and `awsAccountId` when the connection sets `assume_role_arn` (the role's account) |
 | CloudWatch Metrics | `cloudwatch:ListMetrics`, `cloudwatch:GetMetricData` | Per-service config must set `namespaces` |
 | Inspector | `inspector2:ListFindings` (or managed policy `AmazonInspector2ReadOnlyAccess`) | Inspector v2, which returns empty unless enabled tenant-side |
@@ -275,7 +275,11 @@ Notes: `inspector` calls the Inspector v2 REST API (`inspector2`), and
 `health` is region-locked to `us-east-1` regardless of the configured
 `region`.
 
-`config` lists the account's Config rules with `DescribeConfigRules` and reads each one's evaluations with `GetComplianceDetailsByConfigRule`. A row is one evaluation: the resource, its `ComplianceType` and the times, with the rule under `ConfigRuleInfo`. That is the row Elastic's `aws.config` pipeline reads. The API has no time filter, so every tick lands the current result of every rule and resource. A rule another AWS service made (`CreatedBy` is set) is skipped, because AWS refuses to return its evaluations.
+`config` lists the account's Config rules with `DescribeConfigRules` and reads each one's evaluations with `GetComplianceDetailsByConfigRule`. A row is one evaluation: the resource, its `ComplianceType` and the times, with the rule under `ConfigRuleInfo`. That is the row Elastic's `aws.config` pipeline reads. The API has no time filter, so every tick lands the current result of every rule and resource, up to 100,000 results a rule. Past that the rest of the rule's results are left out of every tick: a warning names the rule and `dfe_fetcher_pages_truncated_total` counts it.
+
+A rule another AWS service made (`CreatedBy` is set, as Security Hub's are) is skipped, because AWS answers `AccessDeniedException` for its evaluations. A rule AWS refuses for any other reason, such as one deleted since the listing, is passed over with a warning and counted in `dfe_fetcher_lookups_refused_total`. The unit fails when AWS refuses every rule.
+
+`config` runs after the account's other services at 1 request a second, because AWS publishes no rate for `GetComplianceDetailsByConfigRule`. One tick takes at least a second for each rule, and an account can have 1,000. Read an account with many rules through its own `sources.rest` instance of the `aws` profile with a longer `interval_secs`, so the other services aren't held up.
 
 Raw resource configuration (`SelectResourceConfig`) isn't fetched. It can be a separate source later.
 
@@ -340,8 +344,8 @@ The vault secret must be JSON with these keys (PascalCase `AccessKeyId` /
      fresh account.
    - `AccessDeniedException` on Config: `config:DescribeConfigRules` or
      `config:GetComplianceDetailsByConfigRule` is not granted.
-   - No rows from Config: the account has no rule, or AWS Config isn't
-     recording in the region.
+   - No rows from Config: the account has no rule of its own (a rule an AWS
+     service made is skipped), or AWS Config isn't recording in the region.
    - `SubscriptionRequiredException` on Health: account is below Business
      support tier.
    - ``sources.aws: `cloudwatch_logs log_group_name` is required`` or ``sources.aws: `cloudwatch_metrics` needs `namespaces` in its config``: the per-service `config` block is missing a required key, and the config is rejected at load.

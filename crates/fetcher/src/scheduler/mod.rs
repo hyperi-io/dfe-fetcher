@@ -1110,7 +1110,10 @@ mod tests {
             }
             if self.ticks.fetch_add(1, Ordering::Relaxed) < self.fail_ticks {
                 return futures::stream::once(async {
-                    Err(dfe_fetcher_core::Error::Source("recording: refused".into()))
+                    let body = "x".repeat(1 << 20);
+                    Err(dfe_fetcher_core::Error::Source(format!(
+                        "recording: {body}"
+                    )))
                 })
                 .boxed();
             }
@@ -2725,6 +2728,22 @@ mod tests {
 
         let windows = seen.lock().unwrap().clone();
         (windows, store)
+    }
+
+    /// A failed tick's error can quote the provider at any length, so the line
+    /// logged for it is cut.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_tick_logs_a_bounded_error() {
+        let errors = scheduler_events(tracing::Level::ERROR);
+        let _guard = tracing::subscriber::set_default(errors.clone());
+        let last_end = Utc::now() - chrono::Duration::minutes(30);
+
+        run_recorded_ticks(Some(last_end), 1, Duration::ZERO, 2).await;
+
+        assert_eq!(errors.count(), 1);
+        let logged = errors.last();
+        assert!(logged.contains("recording: xxx"), "{logged:.200}");
+        assert!(logged.len() < 5000, "{} bytes", logged.len());
     }
 
     /// A unit that lists five items, two a tick, from its item checkpoint or

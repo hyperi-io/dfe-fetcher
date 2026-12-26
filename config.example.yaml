@@ -835,7 +835,8 @@ extractors:
 # Ingest server -- HOT-RELOADED: a change closes the listener and starts it again
 # =============================================================================
 # A listener that can't bind stops the process at startup. A reload to one goes
-# back to the settings that last worked.
+# back to the settings that last worked, unless it changed `auth_token` or
+# `allow_unauthenticated`: then the listener stays stopped and is tried again.
 # Off by default for two reasons. The listener counts as work, so turning it on
 # holds this fetcher out of idle whether or not anything ever posts to it. And
 # `/ingest/{source}/{topic}` takes its destination from the URL, so an enabled
@@ -1016,7 +1017,7 @@ version_check:
 # Served at /scaling/pressure on the metrics listener for an external
 # autoscaler to read. The chart declares none: the fetcher polls its providers
 # and does not scale out. The pressure is the buffered bytes as a percentage of
-# the memory guard's limit, and reads 0 while every output is down. `enabled` and `memory_gate_threshold` are its only keys.
+# the memory guard's limit, and reads 0 while any default output is down. `enabled` and `memory_gate_threshold` are its only keys.
 scaling:
   enabled: true
   memory_gate_threshold: 0.8  # pressure jumps to 100 at this memory ratio

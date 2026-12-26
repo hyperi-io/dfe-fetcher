@@ -300,9 +300,11 @@ async fn sys_audit_log_is_read_in_key_order_and_a_one_row_page_resume_reads_what
     let keys = ["TIMESTAMP", "CONNECTION_ID", "ROW_HASH"];
     let audit = store(AUDIT_QUERY, &keys);
 
-    let all = rows(audit.tail(None, 10_000))
+    // The oldest entries, which one written while the test runs is never among.
+    let all = rows(audit.tail(None, 200))
         .await
         .expect("read the audit log");
+    assert!(!all.is_empty(), "the audit log has no entry to read");
     let marks: Vec<Vec<Value>> = all.iter().map(keys_of).collect();
     assert!(
         marks
@@ -311,26 +313,16 @@ async fn sys_audit_log_is_read_in_key_order_and_a_one_row_page_resume_reads_what
         "rows come back in timestamp order"
     );
 
-    // Page through it a row at a time, resuming from each row's own mark.
-    let mut paged: Vec<Vec<Value>> = Vec::new();
-    let mut after: Option<Vec<Value>> = None;
-    loop {
-        let page = rows(audit.tail(after.clone(), 1))
-            .await
-            .expect("a one-row page");
-        let Some(row) = page.last() else { break };
-        assert_eq!(page.len(), 1, "the page is capped at one row");
-        let mark = keys_of(row);
-        paged.push(mark.clone());
-        after = Some(mark);
-        assert!(paged.len() <= marks.len() + 1, "the resume never loops");
-    }
-    let mut unique = marks.clone();
+    // Page through them a row at a time, resuming from each row's own mark.
+    let mut unique = marks;
     unique.dedup();
-    assert_eq!(
-        paged, unique,
-        "resuming one row at a time reads each distinct key once, in order"
-    );
+    let mut after: Option<Vec<Value>> = None;
+    for key in unique {
+        let page = rows(audit.tail(after, 1)).await.expect("a one-row page");
+        assert_eq!(page.len(), 1, "the page is capped at one row");
+        assert_eq!(keys_of(&page[0]), key, "each distinct key once, in order");
+        after = Some(key);
+    }
     for row in &all {
         let json = json_of(row);
         assert!(

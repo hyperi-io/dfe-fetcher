@@ -299,6 +299,9 @@ pub struct BoundLookup {
     pub pager: Pager,
     /// Page ceiling per batch.
     pub max_pages: u32,
+    /// The name of a batch in the log, on a lookup that passes over one the
+    /// provider refuses.
+    pub skip_refused: Option<Template>,
 }
 
 /// The health-check request with its templates compiled.
@@ -656,6 +659,12 @@ fn bind_endpoint(
                 pager: Pager::build(&spec.paginate.clone().unwrap_or_default())
                     .map_err(|e| Error::Config(format!("{}: {e}", lat("paginate"))))?,
                 max_pages: spec.max_pages.unwrap_or(super::DEFAULT_MAX_PAGES),
+                skip_refused: spec
+                    .skip_refused
+                    .as_deref()
+                    .map(Template::compile)
+                    .transpose()
+                    .map_err(|e| Error::Config(format!("{}: {e}", lat("skip_refused"))))?,
             })
         }
         (None, Some(spec)) => {
@@ -696,6 +705,7 @@ fn bind_endpoint(
                 builder: RowBuilder::build(spec.rows.builder),
                 pager: Pager::None,
                 max_pages: 1,
+                skip_refused: None,
             })
         }
         (None, None) => None,
@@ -750,6 +760,12 @@ fn bind_endpoint(
         || lookup
             .as_ref()
             .is_some_and(|l| l.request.references("window"));
+    // Such a unit moves past the rows it did not read.
+    if (windowed || unit.is_dump()) && lookup.as_ref().is_some_and(|l| l.skip_refused.is_some()) {
+        return Err(Error::Config(at(
+            "construct.lookup.skip_refused needs a unit that reads no window and is no dump",
+        )));
+    }
     Ok(BoundEndpoint {
         unit,
         request,

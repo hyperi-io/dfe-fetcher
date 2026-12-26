@@ -106,7 +106,9 @@ The file is the one `--config` names, else the one `DFE_FETCHER_CONFIG` names. W
 
 Validation binds every profile, database and file instance. A bad field fails the load with its path rather than the first tick. Every `credential_secret` and `private_key_secret` takes a secret reference (`vault:`, `bao:`, `openbao:`, `env:` or `file:`) and a literal in one fails the load. So does a key in a listed service's `config` map that the service doesn't read. Both hold on a disabled source.
 
-Outside the profile grammar, a key inside one of the fetcher's sections of the named file that neither the fetcher nor the scalo runtime reads fails the load, named by its dotted path. A top-level key that no section is called logs a warning and is otherwise ignored. Keys inside a section only scalo reads aren't checked. A nested environment variable (one with `__` between levels) that nothing reads logs the same warning by name. With no file named the unread-key check of the file is skipped and the rest of validation still runs.
+Outside the profile grammar, a key inside one of the fetcher's sections of the named file that neither the fetcher nor the scalo runtime reads fails the load, named by its dotted path. A top-level key that no section is called logs a warning and is otherwise ignored. Keys inside a section only scalo reads aren't checked. A nested environment variable (one with `__` between levels) that nothing reads logs a warning with its name. With no file named, a key nothing reads in the cascade logs a warning at any level.
+
+`kafka.tls` is stricter: a key or variable under it that nothing reads fails the load however it was set, so the producer never runs without the CA or client certificate it was given.
 
 ## REST client TLS
 
@@ -196,7 +198,7 @@ The file is polled for a change every 5 s, or every `config_reload_secs` where t
 
 Each source reads its filter, the routes, the topic suffix, the org, `unwrap_nested_json`, its batch bounds, the oversize policy and the memory brake once per tick. The scheduler re-reads the interval, the jitter and the `cursor` window settings. A reload that adds, removes or changes a source starts, stops or rebuilds that source as a restart would, its `env:` and `vault:` specs resolved first.
 
-A reload that changes `ingest` closes the listener and starts it again. One that adds, removes or changes a container extractor starts, stops or replaces that container. One that changes `extractors.vector` or the topic suffix rebuilds the Vector extractor. A listener that can't bind stops the process at startup. So does a container runtime that can't run for managed Vector. A reload to such settings goes back to the last working ones instead, unless it changed the listener's token or TLS ([Extractors](../extractors.md#scaling-and-failure)).
+A reload that changes `ingest` closes the listener and starts it again. One that adds, removes or changes a container extractor starts, stops or replaces that container. One that changes `extractors.vector` or the topic suffix rebuilds the Vector extractor. A listener that can't bind stops the process at startup. So does a container runtime that can't run for managed Vector. A reload to such settings goes back to the last working ones instead, unless it changed the listener's token, `allow_unauthenticated` or TLS ([Extractors](../extractors.md#scaling-and-failure)).
 
 These are read once and need a restart: the outputs, the DLQ, the memory guard, the cursor store, `metrics`, `rest_client`, `scheduler.max_concurrent_fetches`, `config_reload_secs` and the instance id. On Kubernetes the chart rolls the pod for any config edit outside the deployment contract's `hot_paths` (`crates/fetcher/src/deployment.rs`), so there most edits restart the pod whatever the process could have reloaded.
 

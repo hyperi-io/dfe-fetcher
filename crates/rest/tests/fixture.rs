@@ -2246,6 +2246,77 @@ async fn a_lookup_batch_follows_its_own_pages_and_the_builder_joins_them() {
     );
 }
 
+/// The WARN lines the shape logs, each as its fields.
+#[derive(Clone, Default)]
+struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::field::Visit for Warnings {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let mut lines = self.0.lock().unwrap();
+        let line = lines.last_mut().unwrap();
+        line.push_str(&format!("{}={value:?} ", field.name()));
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        *meta.level() == tracing::Level::WARN && meta.target() == "dfe_fetcher_rest::shape"
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.0.lock().unwrap().push(String::new());
+        event.record(&mut self.clone());
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A lookup cut at its page ceiling on a unit that reads no window warns once
+/// a batch, naming it. A unit that reads one can't pass over a refused lookup,
+/// because its next window starts past the rows.
+#[tokio::test]
+async fn a_lookup_cut_at_its_page_ceiling_warns_by_name() {
+    let warnings = Warnings::default();
+    let _guard = tracing::subscriber::set_default(warnings.clone());
+    let fx = common::start().await;
+    let p = format!(
+        "{PLAIN}retry: {{ retry_non_idempotent: true }}\nvars: {{ stat: Maximum }}\nendpoints:\n  - unit: metrics\n    method: POST\n    path: /metrics/list\n    body: {{ Namespace: AWS/EC2 }}\n    rows: {{ decoder: json_at, at: /Metrics }}\n    construct:\n      lookup:\n        batch: 1\n        request:\n          path: /metrics/data\n          body: {{ MetricDataQueries: \"{{{{ ids }}}}\" }}\n        rows: {{ decoder: document, builder: cloudwatch_metrics }}\n        paginate: {{ strategy: cursor, from: \"body:/NextToken\", into: \"body:/NextToken\" }}\n        max_pages: 1\n        skip_refused: \"{{{{ ids[0].MetricName }}}}\"\n"
+    );
+    let i = "profile: x\ntopic: t\nauth: { mode: none }\n";
+    let s = shape(&fx, &p, i);
+    let rows = fetch(&s, "metrics", None).await.unwrap();
+    assert_eq!(rows.len(), 2, "the first page of each metric: {rows:?}");
+    assert_eq!(fx.requests_to("/metrics/data").len(), 2);
+    let warned = warnings.0.lock().unwrap().clone();
+    assert_eq!(warned.len(), 2, "{warned:?}");
+    for (line, row) in warned.iter().zip(&rows) {
+        let name = row["metric_name"].as_str().unwrap();
+        for part in [&format!("lookup={name} "), "unit=metrics ", "max_pages=1 "] {
+            assert!(line.contains(part), "{part} in {line}");
+        }
+    }
+
+    let windowed = p.replace(
+        "body: { MetricDataQueries",
+        "body: { StartTime: \"{{ int(window.start) }}\", MetricDataQueries",
+    );
+    let bound = RestShape::from_instance(
+        &profile(&windowed.replace("vars:", "window: { format: epoch_secs }\nvars:")),
+        &instance(&fx, i),
+        "conn",
+        reqwest::Client::new(),
+        &exchange(),
+    );
+    let Err(error) = bound else {
+        panic!("a windowed unit passes over a refused lookup");
+    };
+    assert!(error.to_string().contains("skip_refused"), "{error}");
+}
+
 /// The profile's base URL is rendered per unit, so a unit var may pick
 /// the host path, and a SigV4 unit's scope follows its own vars.
 #[tokio::test]

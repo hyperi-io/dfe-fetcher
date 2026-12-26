@@ -179,12 +179,19 @@ async fn aws_fetch_securityhub() {
     aws_fetch("securityhub", HashMap::new()).await;
 }
 
-/// `config` -- every rule's current evaluations; the key needs
-/// `config:DescribeConfigRules` and `config:GetComplianceDetailsByConfigRule`.
+/// `config` -- the current evaluations of every rule no AWS service made. The
+/// key needs `config:DescribeConfigRules` and
+/// `config:GetComplianceDetailsByConfigRule`, and the account one such rule with
+/// an evaluation.
 #[tokio::test]
 #[ignore = "requires live AWS credentials AND the two AWS Config read actions"]
 async fn aws_fetch_config() {
-    aws_fetch("config", HashMap::new()).await;
+    let rows = aws_fetch("config", HashMap::new()).await;
+    assert!(!rows.is_empty(), "no rule of the account has an evaluation");
+    for row in &rows {
+        assert!(row["ConfigRuleInfo"]["ConfigRuleName"].is_string(), "{row}");
+        assert!(row["ComplianceType"].is_string(), "{row}");
+    }
 }
 
 // =============================================================================

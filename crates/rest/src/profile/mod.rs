@@ -1432,8 +1432,8 @@ pub struct RowsSpec {
     pub header: bool,
     /// How an XML body becomes rows (`xml` only).
     pub xml: XmlConfig,
-    /// Each framed row is a JSON string whose content is the row (AWS
-    /// Config's `SelectResourceConfig`); it is unquoted before it is a row.
+    /// Each framed row is a JSON string whose content is the row; it is
+    /// unquoted before it is a row.
     pub quoted: bool,
     /// A transform each framed row goes through before it is a row.
     pub builder: Option<RowBuilderKind>,
@@ -1678,8 +1678,15 @@ pub struct LookupSpec {
     pub rows: RowsSpec,
     /// Pagination of one batch's response; one page when unset.
     pub paginate: Option<PaginateSpec>,
-    /// Page ceiling per batch.
+    /// Page ceiling per batch. Past it the batch's other rows are cut from the
+    /// tick with a warning, or the unit fails when it reads a window.
     pub max_pages: Option<u32>,
+    /// Pass over a batch the provider refuses (a 4xx other than a 401, a
+    /// timeout or a throttle) rather than failing the unit. The value is a
+    /// template over `ids` for the name the warning gives. Needs a `batch` of
+    /// 1 and a unit that reads no window. The unit still fails when every
+    /// batch is refused.
+    pub skip_refused: Option<String>,
 }
 
 impl Default for LookupSpec {
@@ -1691,6 +1698,7 @@ impl Default for LookupSpec {
             rows: RowsSpec::default(),
             paginate: None,
             max_pages: None,
+            skip_refused: None,
         }
     }
 }
@@ -3197,6 +3205,21 @@ fn construct_issues(field: &str, construct: &ConstructSpec) -> Vec<Issue> {
         }
         if lookup.max_pages == Some(0) {
             issues.push(Issue::new(lat("max_pages"), "must be at least 1"));
+        }
+        if lookup.batch > 1 {
+            // Each evaluation takes the one rule its request asked about.
+            if lookup.rows.builder == Some(RowBuilderKind::ConfigEvaluation) {
+                issues.push(Issue::new(
+                    lat("batch"),
+                    "must be 1 with the `config_evaluation` builder",
+                ));
+            }
+            if lookup.skip_refused.is_some() {
+                issues.push(Issue::new(lat("batch"), "must be 1 with `skip_refused`"));
+            }
+        }
+        if let Some(name) = &lookup.skip_refused {
+            issues.extend(template_issue(&lat("skip_refused"), name));
         }
     }
     if let Some(manifest) = &construct.manifest {
@@ -5276,6 +5299,28 @@ endpoints:
             "{:?}",
             bad.validate()
         );
+        // Both read the one id a batch of one holds.
+        for one_id in [
+            "        skip_refused: \"{{ ids[0] }}\"\n",
+            "        rows: { decoder: json_at, at: /resources, builder: config_evaluation }\n",
+        ] {
+            for (batch, taken) in [("batch: 1", true), ("batch: 2", false)] {
+                let mut yaml = yaml.replace("batch: 1000", batch);
+                if one_id.contains("rows:") {
+                    let rows = yaml.rfind("        rows:").unwrap();
+                    yaml.truncate(rows);
+                }
+                yaml.push_str(one_id);
+                let issues = parse(&yaml).validate();
+                assert_eq!(
+                    !issues
+                        .iter()
+                        .any(|i| i.field.ends_with("construct.lookup.batch")),
+                    taken,
+                    "{batch}, {one_id}: {issues:?}"
+                );
+            }
+        }
         let no_path = parse(&yaml.replace("path: /alerts/entities/alerts/v2, ", ""));
         assert!(
             no_path

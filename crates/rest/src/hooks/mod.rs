@@ -95,7 +95,7 @@ impl RowBuilder {
     ///
     /// Returns [`dfe_fetcher_core::error::Error::Decode`] when the row does
     /// not have the shape the builder expects, or the builder is a fold.
-    pub fn expand(self, row: &[u8], ctx: &TemplateCtx) -> Result<Vec<Bytes>> {
+    pub fn expand(self, row: &Bytes, ctx: &TemplateCtx) -> Result<Vec<Bytes>> {
         match self {
             RowBuilder::ColumnarTable => columnar_table::expand(row),
             RowBuilder::CloudwatchLogs => cloudwatch_logs::expand(row, ctx),
@@ -160,6 +160,9 @@ impl RowBuilder {
 
     /// Every row of a framed stream, expanded in order against `ctx`.
     pub fn expand_stream(self, rows: RowBytes<'_>, ctx: TemplateCtx) -> RowBytes<'_> {
+        if self == RowBuilder::ConfigEvaluation {
+            return config_evaluation::evaluations(rows, &ctx);
+        }
         rows.map(move |row| row.and_then(|row| self.expand(&row, &ctx)))
             .flat_map(|expanded| match expanded {
                 Ok(rows) => futures::stream::iter(rows.into_iter().map(Ok)).boxed(),

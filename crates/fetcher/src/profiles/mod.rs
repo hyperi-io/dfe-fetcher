@@ -1842,11 +1842,11 @@ mod tests {
                 ("cloudtrail", "cloudtrail"),
                 ("guardduty", "guardduty"),
                 ("securityhub", "securityhub"),
-                ("config", "config"),
                 ("cloudwatch_logs", "logs"),
                 ("cloudwatch_metrics", "monitoring"),
                 ("inspector", "inspector2"),
                 ("health", "health"),
+                ("config", "config"),
             ]
         );
         for endpoint in &profile.endpoints {
@@ -1995,6 +1995,10 @@ mod tests {
             Some(RowBuilderKind::ConfigEvaluation)
         );
         assert_eq!(evaluations.max_pages, Some(1000));
+        assert_eq!(
+            profile.rate_of(config).map(|r| r.requests_per_sec),
+            Some(1.0)
+        );
 
         let logs = unit("cloudwatch_logs");
         assert_eq!(

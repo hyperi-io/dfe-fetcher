@@ -107,27 +107,14 @@ impl Intakes {
         self.apply_vector(&config.extractors.vector).await
     }
 
-    /// [`Intakes::apply`] for a reload: an intake whose new settings cannot start
-    /// goes back to the ones it last ran on, and holds up no other. One whose
-    /// credential or TLS changed is left stopped, so what the reload replaced is
-    /// never served again. Returns `false` when one is left stopped, which a
-    /// later try may start.
+    /// [`Intakes::apply`] for a reload, whose specs are not resolved yet: an
+    /// intake whose new settings cannot start goes back to the ones it last ran
+    /// on, and holds up no other. One whose credential or TLS changed is left
+    /// stopped, so what the reload replaced is never served again. Returns
+    /// `false` when one is held back or left stopped, which a later try may
+    /// start.
     async fn reload(&mut self, config: &Config) -> bool {
-        let mut serving = true;
-        if let Err(e) = self.apply_ingest(&config.ingest).await {
-            let access = |c: &IngestConfig| {
-                let token = c.auth_token.as_ref().map(|t| t.expose().to_owned());
-                (token, c.allow_unauthenticated)
-            };
-            let back = match self.last_ingest.clone() {
-                Some(last) if access(&last) == access(&config.ingest) => {
-                    self.apply_ingest(&last).await
-                }
-                Some(_) => Err(anyhow::anyhow!("the reload changed who may send")),
-                None => Err(anyhow::anyhow!("it has not run yet")),
-            };
-            serving &= gone_back("ingest listener", &e, back);
-        }
+        let mut serving = self.reload_ingest(config.ingest.clone()).await;
         if let Err(e) = self.apply_containers(&config.extractors.containers) {
             error!(error = %e, "the reloaded container extractors cannot be read, so they are unchanged");
         }
@@ -145,6 +132,30 @@ impl Intakes {
             serving &= gone_back("Vector extractor", &e, back);
         }
         serving
+    }
+
+    async fn reload_ingest(&mut self, mut config: IngestConfig) -> bool {
+        if let Err(e) = resolve_ingest_specs(&mut config).await {
+            error!(
+                error = %e,
+                retry_secs = RELOAD_RETRY.as_secs(),
+                "the reloaded ingest.auth_token does not resolve, so the ingest listener is unchanged"
+            );
+            return false;
+        }
+        let Err(e) = self.apply_ingest(&config).await else {
+            return true;
+        };
+        let access = |c: &IngestConfig| {
+            let token = c.auth_token.as_ref().map(|t| t.expose().to_owned());
+            (token, c.allow_unauthenticated)
+        };
+        let back = match self.last_ingest.clone() {
+            Some(last) if access(&last) == access(&config) => self.apply_ingest(&last).await,
+            Some(_) => Err(anyhow::anyhow!("the reload changed who may send")),
+            None => Err(anyhow::anyhow!("it has not run yet")),
+        };
+        gone_back("ingest listener", &e, back)
     }
 
     async fn apply_ingest(&mut self, config: &IngestConfig) -> anyhow::Result<()> {
@@ -339,16 +350,7 @@ impl Intakes {
                 }
                 () = tokio::time::sleep(RELOAD_RETRY), if retry => {}
             }
-            let mut live = shared.get();
-            if let Err(e) = resolve_ingest_specs(&mut live.ingest).await {
-                error!(
-                    error = %e,
-                    retry_secs = RELOAD_RETRY.as_secs(),
-                    "the reloaded ingest.auth_token does not resolve, so the intakes are unchanged"
-                );
-                retry = true;
-                continue;
-            }
+            let live = shared.get();
             retry = !self.reload(&live).await;
         };
         if failed.is_some() {
@@ -915,19 +917,15 @@ exit 0
             }),
         ];
         for (case, ingest, change) in cases {
-            let address = free_address();
             let mut config = Config::default();
             config.ingest.enabled = ingest;
-            config.ingest.bind_address.clone_from(&address);
             config.ingest.auth_token = Some(SensitiveString::from("first"));
             config.ingest.allow_unauthenticated = true;
             let vector = &mut config.extractors.vector;
             vector.enabled = !ingest;
-            vector.grpc_bind_address.clone_from(&address);
             vector.allow_insecure_transport = true;
             let (mut intakes, shutdown) = intakes(&config);
-            intakes.apply(&config).await.unwrap();
-            assert!(listening(&address), "{case}");
+            reload_on_a_free_port(&mut intakes, &mut config).await;
 
             let mut next = config.clone();
             change(&mut next);
@@ -936,16 +934,72 @@ exit 0
             next.extractors.vector.grpc_bind_address.clone_from(&held);
             for attempt in ["reload", "retry"] {
                 assert!(!intakes.reload(&next).await, "{case}: {attempt}");
-                assert!(!listening(&address), "{case}: {attempt}");
+                let stopped = if ingest {
+                    intakes.ingest.is_none()
+                } else {
+                    intakes.vector.is_none()
+                };
+                assert!(stopped, "{case}: {attempt}");
             }
 
             // TLS has no certificate to start on, so there the old config is
             // what a later reload brings.
-            let good = if case == "TLS" { config } else { moved };
-            assert!(intakes.reload(&good).await, "{case}: a later one starts");
-            assert!(listening(&address), "{case}");
+            let mut good = if case == "TLS" { config } else { moved };
+            reload_on_a_free_port(&mut intakes, &mut good).await;
             shutdown.cancel();
             intakes.close().await.unwrap();
         }
+    }
+
+    /// Reload to `config` with its one listener on a free port, and return the
+    /// address. Another process can take the port before the listener does.
+    async fn reload_on_a_free_port(intakes: &mut Intakes, config: &mut Config) -> String {
+        for _ in 0..5 {
+            let address = free_address();
+            config.ingest.bind_address.clone_from(&address);
+            config
+                .extractors
+                .vector
+                .grpc_bind_address
+                .clone_from(&address);
+            if intakes.reload(config).await {
+                assert!(listening(&address), "{address}");
+                return address;
+            }
+        }
+        panic!("no free port took the listener");
+    }
+
+    /// A token that does not resolve holds back the ingest listener alone, which
+    /// takes the reload once the token is there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_token_that_does_not_resolve_holds_back_the_ingest_listener_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let token = dir.path().join("token");
+        let mut config = Config::default();
+        config.ingest.enabled = true;
+        config.ingest.auth_token = Some(SensitiveString::from("first"));
+        let (mut intakes, shutdown) = intakes(&config);
+        let address = reload_on_a_free_port(&mut intakes, &mut config).await;
+
+        config.ingest.auth_token = Some(format!("file:{}", token.display()).into());
+        config.extractors.vector.enabled = true;
+        config.extractors.vector.allow_insecure_transport = true;
+        for _ in 0..5 {
+            config.extractors.vector.grpc_bind_address = free_address();
+            assert!(!intakes.reload(&config).await, "the token is missing");
+            if intakes.vector.is_some() {
+                break;
+            }
+        }
+        assert!(intakes.vector.is_some(), "the Vector extractor started");
+        assert!(!post_status(&address, "first").contains("401"));
+
+        std::fs::write(&token, "second").unwrap();
+        assert!(intakes.reload(&config).await, "the token is there");
+        assert!(!post_status(&address, "second").contains("401"));
+        assert!(post_status(&address, "first").contains("401"));
+        shutdown.cancel();
+        intakes.close().await.unwrap();
     }
 }

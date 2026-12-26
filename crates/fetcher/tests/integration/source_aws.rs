@@ -1130,6 +1130,7 @@ async fn test_aws_fetch_config_evaluations() {
     assert_eq!(body_of(&listed[0]), json!({}));
     assert_eq!(body_of(&listed[1])["NextToken"], "rules-2");
     assert_signed(&listed[0], ACCESS_KEY, "us-east-1", "config");
+    assert_eq!(header_of(&listed[0], "content-type"), Some(JSON_1_1));
     let asked = requests_targeting(&server, COMPLIANCE_DETAILS).await;
     assert_eq!(asked.len(), 3, "never for the service's own rule");
     assert_eq!(header_of(&asked[0], "content-type"), Some(JSON_1_1));
@@ -1144,6 +1145,142 @@ async fn test_aws_fetch_config_evaluations() {
         expected["ConfigRuleInfo"] = config_rule(rule);
         assert_landed(row, &expected, "config");
     }
+}
+
+/// A rule AWS refuses to answer for is passed over and the rules after it are
+/// read. A failure that isn't about one rule fails the unit after the rows
+/// before it.
+#[tokio::test]
+async fn test_aws_config_passes_over_a_refused_rule_and_fails_on_the_rest() {
+    let deleted = || (400, json!({"__type": "NoSuchConfigRuleException"}));
+    let denied = || (400, json!({"__type": "AccessDeniedException"}));
+    let found = |resource: &str| {
+        (
+            200,
+            json!({"EvaluationResults": [evaluation("r", resource)]}),
+        )
+    };
+    let more = |resource: &str| {
+        let results = [evaluation("r", resource)];
+        (
+            200,
+            json!({"EvaluationResults": results, "NextToken": "more"}),
+        )
+    };
+    let next = json!({"ConfigRules": [config_rule("d")], "NextToken": "never"});
+    let last = json!({"ConfigRules": [config_rule("d")]});
+    // Each rule's answers by page, the listing's second page, the resources
+    // that land and whether the unit is read.
+    let cases = [
+        (
+            "one rule deleted",
+            [vec![found("a1")], vec![deleted()], vec![found("c1")]],
+            (200, last.clone()),
+            &["a1", "c1", "d1"][..],
+            true,
+        ),
+        (
+            "a later page refused",
+            [
+                vec![more("a1"), denied()],
+                vec![found("b1")],
+                vec![found("c1")],
+            ],
+            (200, last.clone()),
+            &["a1", "b1", "c1", "d1"],
+            true,
+        ),
+        (
+            "every rule refused",
+            [vec![denied()], vec![denied()], vec![denied()]],
+            (200, json!({"ConfigRules": []})),
+            &[],
+            false,
+        ),
+        (
+            "a rule's lookup fails",
+            [vec![found("a1")], vec![(500, json!({}))], vec![found("c1")]],
+            (200, last),
+            &["a1"],
+            false,
+        ),
+        (
+            "the credential refused part way",
+            [vec![found("a1")], vec![(401, json!({}))], vec![found("c1")]],
+            (200, next),
+            &["a1"],
+            false,
+        ),
+        (
+            "the listing refused part way",
+            [vec![found("a1")], vec![found("b1")], vec![found("c1")]],
+            denied(),
+            &["a1", "b1", "c1"],
+            false,
+        ),
+    ];
+    let runs = cases.map(|(case, answers, listing, landed, read)| async move {
+        let server = MockServer::start().await;
+        let rules = ["a", "b", "c"].map(config_rule);
+        let first = json!({"ConfigRules": rules, "NextToken": "rules-2"});
+        let reply = |(status, body): &(u16, Value)| {
+            ResponseTemplate::new(*status).set_body_json(body.clone())
+        };
+        for (body, answer) in [
+            (json!({}), &(200, first)),
+            (json!({"NextToken": "rules-2"}), &listing),
+        ] {
+            json_target(DESCRIBE_CONFIG_RULES)
+                .and(wiremock::matchers::body_json(body))
+                .respond_with(reply(answer))
+                .mount(&server)
+                .await;
+        }
+        let fourth = [(200, json!({"EvaluationResults": [evaluation("r", "d1")]}))];
+        let answers = answers.iter().map(Vec::as_slice).chain([&fourth[..]]);
+        for (rule, pages) in ["a", "b", "c", "d"].into_iter().zip(answers) {
+            for (page, answer) in pages.iter().enumerate() {
+                let mut body = json!({"ConfigRuleName": rule, "Limit": 100});
+                if page > 0 {
+                    body["NextToken"] = json!("more");
+                }
+                json_target(COMPLIANCE_DETAILS)
+                    .and(wiremock::matchers::body_json(body))
+                    .respond_with(reply(answer))
+                    .mount(&server)
+                    .await;
+            }
+        }
+        let mut config = one(&server, "config");
+        // A failed unit drops the batch it was filling.
+        config.accumulate.max_rows = 1;
+        let (outcome, rows) = run(config, None).await;
+        assert_eq!(outcome.is_ok(), read, "{case}: {outcome:?}");
+        let resources: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| {
+                row.record["EvaluationResultIdentifier"]["EvaluationResultQualifier"]["ResourceId"]
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(resources, landed, "{case}");
+    });
+    // The cases run together because the unit is paced at a request a second.
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let _recording = metrics::set_default_local_recorder(&recorder);
+    futures::future::join_all(runs).await;
+    let refused: u64 = recorder
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == "dfe_fetcher_lookups_refused_total")
+        .map(|(.., value)| match value {
+            metrics_util::debugging::DebugValue::Counter(n) => n,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(refused, 5, "one, one and three rules passed over");
 }
 
 /// An account with no rule lands nothing and asks for no evaluation.

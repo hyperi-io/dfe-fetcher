@@ -505,7 +505,7 @@ pub fn hooks(data: &[u8]) {
     let Some(([mode], rest)) = selectors::<1>(data) else {
         return;
     };
-    let builder = [
+    let builders = [
         RowBuilder::ColumnarTable,
         RowBuilder::CloudwatchLogs,
         RowBuilder::CloudwatchMetrics,
@@ -514,14 +514,18 @@ pub fn hooks(data: &[u8]) {
         RowBuilder::PubsubMessage,
         RowBuilder::CloudtrailEvent,
         RowBuilder::EventTime,
-    ][usize::from(mode & 7)];
+        RowBuilder::ConfigRule,
+        RowBuilder::ConfigEvaluation,
+    ];
+    let pick = usize::from(mode & 7) + usize::from(mode >> 4 & 1) * 8;
+    let builder = builders[pick % builders.len()];
     let ids = vec![
         json!({"Namespace": "AWS/EC2", "MetricName": "CPUUtilization", "Unit": "Percent"}),
         json!({"Namespace": "AWS/EC2", "MetricName": "NetworkIn", "Dimensions": []}),
     ];
     let ctx = hook_context(mode & 8 != 0, ids);
 
-    let _ = builder.expand(rest, &ctx);
+    let _ = builder.expand(&Bytes::copy_from_slice(rest), &ctx);
     let rows: Vec<Bytes> = rest
         .split(|b| *b == b'\n')
         .map(Bytes::copy_from_slice)

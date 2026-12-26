@@ -9,7 +9,8 @@ description: |-
   `config_reload_secs` when that is set. A reload that does not validate is
   refused and the running config kept, and an intake that cannot start on its
   new settings goes back to its last working ones, or stays stopped when its
-  credential or TLS changed. Not every setting takes effect without a restart.
+  token, `allow_unauthenticated` or TLS changed. Not every setting takes
+  effect without a restart.
 
   **Hot-reloaded:**
   - `scheduler.default_interval_secs`, `scheduler.jitter_percent`,
@@ -4463,8 +4464,8 @@ $defs:
               detail: Detail
       quoted:
         description: |-
-          Each framed row is a JSON string whose content is the row (AWS
-          Config's `SelectResourceConfig`); it is unquoted before it is a row.
+          Each framed row is a JSON string whose content is the row; it is
+          unquoted before it is a row.
         type: boolean
         default: false
       builder:
@@ -5198,12 +5199,25 @@ $defs:
         - type: "null"
         default: null
       max_pages:
-        description: Page ceiling per batch.
+        description: |-
+          Page ceiling per batch. Past it the batch's other rows are cut from the
+          tick with a warning, or the unit fails when it reads a window.
         type:
         - integer
         - "null"
         format: uint32
         minimum: 0
+        default: null
+      skip_refused:
+        description: |-
+          Pass over a batch the provider refuses (a 4xx other than a 401, a
+          timeout or a throttle) rather than failing the unit. The value is a
+          template over `ids` for the name the warning gives. Needs a `batch` of
+          1 and a unit that reads no window. The unit still fails when every
+          batch is refused.
+        type:
+        - string
+        - "null"
         default: null
     additionalProperties: false
   ManifestSpec:
@@ -7191,7 +7205,7 @@ $defs:
   KafkaConfig:
     description: |-
       The Kafka producer. `output.kafka`, scalo's own section with its profiles,
-      replaces it whole when set.
+      replaces everything here but `topic_suffix` when set.
     type: object
     properties:
       brokers:
@@ -7252,7 +7266,7 @@ $defs:
           DLQ, and a bus destination with no broker settings of its own.
           `message.max.bytes` here sets the producer's record ceiling, and
           `producer.batch_size` is held under it. Not read when `output.kafka`
-          is set, which replaces this section.
+          is set.
         type: object
         additionalProperties:
           type: string
