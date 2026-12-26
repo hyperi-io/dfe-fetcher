@@ -6497,8 +6497,9 @@ $defs:
     properties:
       paths:
         description: |-
-          Globs of the files to read. A symbolic link that leads out of the
-          directory a glob starts in, or that can't be followed, is skipped.
+          Globs of the files to read. A symbolic link that leads to nothing or out
+          of the directory a glob starts in is skipped. Anything else a glob
+          reaches and can't read fails the tick, so no file is passed over.
         type: array
         items:
           type: string

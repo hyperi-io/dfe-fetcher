@@ -2125,6 +2125,7 @@ dependencies = [
  "flate2",
  "futures",
  "glob",
+ "libc",
  "scalo",
  "schemars 1.2.3",
  "serde",

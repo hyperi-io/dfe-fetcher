@@ -1225,6 +1225,7 @@ dependencies = [
  "dfe-fetcher-core",
  "futures",
  "glob",
+ "libc",
  "schemars",
  "serde",
  "tokio",

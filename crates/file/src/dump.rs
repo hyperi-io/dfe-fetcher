@@ -26,7 +26,7 @@
 //! again as a new snapshot.
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -122,8 +122,9 @@ impl DumpDecoder {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DumpSpec {
-    /// Globs of the files to read. A symbolic link that leads out of the
-    /// directory a glob starts in, or that can't be followed, is skipped.
+    /// Globs of the files to read. A symbolic link that leads to nothing or out
+    /// of the directory a glob starts in is skipped. Anything else a glob
+    /// reaches and can't read fails the tick, so no file is passed over.
     pub paths: Vec<String>,
     /// How each file is framed.
     pub decoder: DumpDecoder,
@@ -235,26 +236,138 @@ fn change_time(meta: &std::fs::Metadata) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+/// Whether a glob component has a wildcard in it.
+fn is_wild(part: &str) -> bool {
+    part.contains(['*', '?', '['])
+}
+
 /// The directory `pattern` watches, with every link resolved: the path up to
-/// its first wildcard component, or a plain file's own directory. `None` when
-/// it does not exist.
-fn watched_dir(pattern: &str) -> Option<PathBuf> {
-    let path = Path::new(pattern);
-    let fixed: PathBuf = path
-        .components()
-        .take_while(|part| !part.as_os_str().to_string_lossy().contains(['*', '?', '[']))
-        .collect();
-    let dir = if fixed == path {
-        fixed.parent()?
+/// its first wildcard component, or a plain file's own directory.
+fn watched_dir(pattern: &str) -> std::io::Result<PathBuf> {
+    let base = glob_base(pattern);
+    let dir = if base == Path::new(pattern) {
+        base.parent().unwrap_or(&base)
     } else {
-        &fixed
+        &base
     };
-    let dir = if dir.as_os_str().is_empty() {
+    if dir.as_os_str().is_empty() {
+        Path::new(".").canonicalize()
+    } else {
+        dir.canonicalize()
+    }
+}
+
+/// A path a pattern matched, or one the walk could not look into.
+type Matched = std::result::Result<PathBuf, (PathBuf, std::io::Error)>;
+
+/// Push each path under `at` that `parts` match, and each folder on the way that
+/// can't be read. The glob crate's own walk says nothing of a folder it can't
+/// enter to look for a plain name.
+fn walk(at: &Path, parts: &[glob::Pattern], matched: &mut Vec<Matched>) {
+    let Some((part, rest)) = parts.split_first() else {
+        matched.push(Ok(at.to_owned()));
+        return;
+    };
+    if !is_wild(part.as_str()) {
+        walk(&at.join(part.as_str()), rest, matched);
+        return;
+    }
+    let any_depth = part.as_str() == "**";
+    if any_depth {
+        if rest.is_empty() {
+            return;
+        }
+        walk(at, rest, matched);
+    }
+    let here = if at.as_os_str().is_empty() {
         Path::new(".")
     } else {
-        dir
+        at
     };
-    dir.canonicalize().ok()
+    let entries =
+        match std::fs::read_dir(here).and_then(Iterator::collect::<std::io::Result<Vec<_>>>) {
+            Ok(entries) => entries,
+            Err(e) => {
+                matched.push(Err((at.to_owned(), e)));
+                return;
+            }
+        };
+    for entry in entries {
+        let name = entry.file_name();
+        let plain_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        let Some(name) = name.to_str().filter(|_| rest.is_empty() || !plain_file) else {
+            continue;
+        };
+        let path = at.join(name);
+        if !any_depth {
+            if part.matches(name) {
+                walk(&path, rest, matched);
+            }
+            continue;
+        }
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => walk(&path, parts, matched),
+            Ok(_) => {}
+            Err(e) => matched.push(Err((path, e))),
+        }
+    }
+}
+
+/// Every path `pattern` matches right now.
+fn matches(pattern: &str) -> Result<Vec<Matched>> {
+    let bad = |e| Error::Config(format!("file dump glob `{pattern}`: {e}"));
+    let mut at = PathBuf::new();
+    let mut parts = Vec::new();
+    for part in Path::new(pattern).components() {
+        match part {
+            Component::Prefix(_) | Component::RootDir => at.push(part),
+            _ => parts.push(glob::Pattern::new(&part.as_os_str().to_string_lossy()).map_err(bad)?),
+        }
+    }
+    let mut matched = Vec::new();
+    walk(&at, &parts, &mut matched);
+    Ok(matched)
+}
+
+/// Links followed on one path before it counts as a loop, as Linux has it.
+const MAX_LINKS: usize = 40;
+
+/// Where `path` leads, by the links that can be read and the names past them.
+/// `None` for a loop.
+fn leads_to(path: &Path) -> Option<PathBuf> {
+    let mut real = PathBuf::new();
+    let mut ahead: Vec<PathBuf> = vec![std::path::absolute(path).ok()?];
+    let mut links = 0;
+    while let Some(next) = ahead.pop() {
+        let mut parts = next.components();
+        let Some(part) = parts.next() else { continue };
+        ahead.push(parts.as_path().to_owned());
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                real.pop();
+            }
+            Component::Prefix(_) | Component::RootDir => real.push(part),
+            Component::Normal(name) => {
+                real.push(name);
+                if let Ok(target) = real.read_link() {
+                    links += 1;
+                    if links > MAX_LINKS {
+                        return None;
+                    }
+                    real.pop();
+                    ahead.push(target);
+                }
+            }
+        }
+    }
+    Some(real)
+}
+
+/// Whether nothing is at `path`, by the `error` reading it gave.
+fn is_absent(path: &Path, error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory) || leads_to(path).is_none()
 }
 
 /// Where `path` leads with every link resolved, or `None` when that is out of
@@ -283,45 +396,54 @@ fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
 /// the ones at or before `marker` in that same order.
 ///
 /// The ordering and the exclusion read the one key [`Candidate::key`] defines,
-/// so the marker folded from a tick is the last file that tick listed. A
-/// symbolic link that leads out of the watched directory, or cannot be
-/// followed, is skipped.
+/// so the marker folded from a tick is the last file that tick listed. A link
+/// to nothing, to itself or out of the watched directory is skipped.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Config`] for a glob that does not parse and
-/// [`Error::Source`] for a directory that cannot be read.
+/// [`Error::Source`] for a file, link or folder of the watched directory that
+/// is there and cannot be read.
 pub fn list(
     patterns: &[String],
     marker: Option<&(DateTime<Utc>, String)>,
 ) -> Result<Vec<Candidate>> {
     let mut found = Vec::new();
     for pattern in patterns {
-        let entries = glob::glob(pattern)
-            .map_err(|e| Error::Config(format!("file dump glob `{pattern}`: {e}")))?;
-        // With no such directory the glob matches nothing.
-        let Some(watched) = watched_dir(pattern).map(Arc::<Path>::from) else {
-            continue;
+        let watched: Arc<Path> = match watched_dir(pattern) {
+            Ok(watched) => watched.into(),
+            Err(e) if is_absent(&glob_base(pattern), &e) => continue,
+            Err(e) => {
+                return Err(Error::Source(format!(
+                    "file dump: cannot read the directory of `{pattern}`: {e}"
+                )));
+            }
         };
         let mut outside: Vec<PathBuf> = Vec::new();
         let mut unread: Vec<(PathBuf, std::io::Error)> = Vec::new();
-        for entry in entries {
-            let path = entry.map_err(|e| {
-                Error::Source(format!(
-                    "file dump: cannot read {}: {}",
-                    e.path().display(),
-                    e.error()
-                ))
-            })?;
-            let meta = match std::fs::metadata(&path) {
-                Ok(meta) => meta,
-                Err(e) if path.is_symlink() => {
-                    unread.push((path, e));
+        // Any other failure ends the listing: the files past it would carry the
+        // marker over one that was not read.
+        let mut pass_over = |path: PathBuf, e: std::io::Error| {
+            let elsewhere = || leads_to(&path).is_some_and(|real| !real.starts_with(&watched));
+            if !is_absent(&path, &e) && !elsewhere() {
+                let at = path.display();
+                return Err(Error::Source(format!("file dump: cannot read {at}: {e}")));
+            }
+            if path.is_symlink() {
+                unread.push((path, e));
+            }
+            Ok(())
+        };
+        for path in matches(pattern)? {
+            let stat = |path: PathBuf| match std::fs::metadata(&path) {
+                Ok(meta) => Ok((path, meta)),
+                Err(e) => Err((path, e)),
+            };
+            let (path, meta) = match path.and_then(stat) {
+                Ok(found) => found,
+                Err((path, e)) => {
+                    pass_over(path, e)?;
                     continue;
-                }
-                Err(e) => {
-                    let at = path.display();
-                    return Err(Error::Source(format!("file dump: cannot stat {at}: {e}")));
                 }
             };
             if !meta.is_file() {
@@ -336,10 +458,10 @@ pub fn list(
                 continue;
             }
             // A link planted in the directory must not name a file outside it.
-            if inside(&candidate.path, &watched).is_ok_and(|real| real.is_some()) {
-                found.push(candidate);
-            } else {
-                outside.push(candidate.path);
+            match inside(&candidate.path, &watched) {
+                Ok(Some(_)) => found.push(candidate),
+                Ok(None) => outside.push(candidate.path),
+                Err(e) => pass_over(candidate.path, e)?,
             }
         }
         if let Some(first) = outside.first() {
@@ -373,13 +495,17 @@ type Reader = Box<dyn AsyncRead + Send + Unpin>;
 /// since the listing.
 ///
 /// The check reads the file already open, because one made on the path before
-/// opening it can be raced.
+/// opening it can be raced. A named pipe with no writer opens at once here and
+/// is then refused.
 async fn open(candidate: &Candidate) -> Result<Option<Reader>> {
     let path = &candidate.path;
     let failed = |e: std::io::Error| {
         Error::Source(format!("file dump: cannot open {}: {e}", path.display()))
     };
-    let file = tokio::fs::File::open(path).await.map_err(failed)?;
+    let mut options = tokio::fs::OpenOptions::new();
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.read(true).open(path).await.map_err(failed)?;
     let opened = file.metadata().await.map_err(failed)?;
     let (at, watched) = (path.clone(), Arc::clone(&candidate.watched));
     let named = tokio::task::spawn_blocking(move || {
@@ -391,7 +517,7 @@ async fn open(candidate: &Candidate) -> Result<Option<Reader>> {
     .map_err(|e| Error::Source(format!("file dump: open task failed: {e}")))?
     .map_err(failed)?;
     match named {
-        Some(named) if same_file(&opened, &named) => {}
+        Some(named) if opened.is_file() && same_file(&opened, &named) => {}
         Some(_) => {
             return Err(Error::Source(format!(
                 "file dump: {} was replaced as it was opened, so it is read next tick",
@@ -636,7 +762,7 @@ pub fn glob_base(pattern: &str) -> PathBuf {
     let mut base = PathBuf::new();
     for component in Path::new(pattern).components() {
         let text = component.as_os_str().to_string_lossy();
-        if text.contains(['*', '?', '[']) {
+        if is_wild(&text) {
             break;
         }
         base.push(component);
@@ -978,21 +1104,155 @@ mod tests {
         }
     }
 
-    /// A link that can't be read is passed over and the files beside it are read.
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A link to nothing, to itself or out of the watched directory is passed
+    /// over, whether or not what it names can be reached, and the files beside
+    /// it are read.
     #[cfg(unix)]
     #[test]
-    fn a_link_that_cannot_be_read_does_not_fail_the_listing() {
+    fn a_link_that_leads_nowhere_or_outside_does_not_fail_the_listing() {
         use std::os::unix::fs::symlink;
 
-        for (case, target) in [("dangling", "gone.json"), ("looping", "bad.json")] {
+        for (case, target) in [
+            ("dangling", "gone.json"),
+            ("looping", "bad.json"),
+            ("out of reach outside", "../locked/secret.json"),
+            ("outside through a link", "door/secret.json"),
+        ] {
             let dir = tempfile::TempDir::new().unwrap();
-            std::fs::write(dir.path().join("good.json"), "[]").unwrap();
-            symlink(target, dir.path().join("bad.json")).unwrap();
-            let listed = list(&[format!("{}/*.json", dir.path().display())], None)
-                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            let (watched, locked) = (dir.path().join("watched"), dir.path().join("locked"));
+            std::fs::create_dir(&watched).unwrap();
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::write(locked.join("secret.json"), "[]").unwrap();
+            std::fs::write(watched.join("good.json"), "[]").unwrap();
+            symlink(&locked, watched.join("door")).unwrap();
+            symlink(target, watched.join("bad.json")).unwrap();
+            set_mode(&locked, 0o000);
+            let listed = list(&[format!("{}/*.json", watched.display())], None);
+            set_mode(&locked, 0o755);
+            let listed = listed.unwrap_or_else(|e| panic!("{case}: {e}"));
             assert_eq!(listed.len(), 1, "{case}");
             assert!(listed[0].path.ends_with("good.json"), "{case}");
         }
+    }
+
+    /// A file that can't be reached holds the marker where it is, so a newer
+    /// file never carries it past the older one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_out_of_reach_is_read_once_it_is_back() {
+        use std::os::unix::fs::symlink;
+
+        for (case, old, link, locked, patterns) in [
+            (
+                "behind a link",
+                "w/sub/old",
+                Some("w/in.jsonl"),
+                "w/sub",
+                &["w/*.jsonl"][..],
+            ),
+            (
+                "in one of two directories",
+                "locked/a/old.jsonl",
+                None,
+                "locked",
+                &["locked/a/*.jsonl", "w/*.jsonl"],
+            ),
+            (
+                "under a wildcard",
+                "w/app/logs/old.jsonl",
+                None,
+                "w/app",
+                &["w/*/logs/*.jsonl"],
+            ),
+            (
+                "at any depth",
+                "w/app/old.jsonl",
+                None,
+                "w/app",
+                &["w/**/*.jsonl"],
+            ),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let at = |name: &str| dir.path().join(name);
+            for folder in ["w/new/logs", old.rsplit_once('/').unwrap().0] {
+                std::fs::create_dir_all(at(folder)).unwrap();
+            }
+            std::fs::write(at(old), "{\"id\":\"old\"}\n").unwrap();
+            if let Some(link) = link {
+                symlink(at(old), at(link)).unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            for new in ["w/new.jsonl", "w/new/logs/new.jsonl"] {
+                std::fs::write(at(new), "{\"id\":\"new\"}\n").unwrap();
+            }
+            let dump = FileDump::new(
+                "u",
+                DumpSpec {
+                    paths: patterns
+                        .iter()
+                        .map(|p| at(p).display().to_string())
+                        .collect(),
+                    ..DumpSpec::default()
+                },
+                no_lease(),
+            );
+
+            let (mut marker, mut read) = (None, Vec::new());
+            for mode in [0o000, 0o755] {
+                set_mode(&at(locked), mode);
+                let mut rows = dump.rows(marker.as_ref());
+                let mut last = None;
+                while let Some(Ok(row)) = rows.next().await {
+                    if let Some(Mark::Item { key, position }) = row.mark {
+                        let key = key.into();
+                        last = Some(CheckpointValue::Item { key, position });
+                    }
+                    read.push(String::from_utf8(row.payload.to_vec()).unwrap());
+                }
+                drop(rows);
+                marker = last.or(marker);
+            }
+            for id in ["old", "new"] {
+                let row = format!("{{\"id\":\"{id}\"}}");
+                assert!(read.contains(&row), "{case}: {id} in {read:?}");
+            }
+        }
+    }
+
+    /// Opening a named pipe waits for its writer, so a file swapped for one
+    /// after the listing fails the read at once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_swapped_for_a_named_pipe_does_not_hold_the_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for name in ["a.jsonl", "b.jsonl"] {
+            std::fs::write(dir.path().join(name), "{\"id\":1}\n").unwrap();
+        }
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("pipe"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let dump = FileDump::new(
+            "u",
+            DumpSpec {
+                paths: vec![format!("{}/*.jsonl", dir.path().display())],
+                ..DumpSpec::default()
+            },
+            no_lease(),
+        );
+        let mut rows = dump.rows(None);
+        rows.next().await.unwrap().unwrap();
+        std::fs::rename(dir.path().join("pipe"), dir.path().join("b.jsonl")).unwrap();
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), rows.next()).await;
+        let error = next.expect("the read is held").unwrap().unwrap_err();
+        assert!(error.to_string().contains("b.jsonl"), "{error}");
     }
 
     /// A file swapped after the listing for a link out of the directory isn't

@@ -41,6 +41,9 @@ scalo = { workspace = true, features = ["logger"], optional = true }
 file-source = { path = "../../third-party/vector-file-source", optional = true }
 file-source-common = { path = "../../third-party/vector-file-source-common", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 flate2 = { workspace = true }
 scalo = { workspace = true, features = ["yaml"] }
