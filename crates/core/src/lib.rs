@@ -64,6 +64,10 @@ pub struct FetchWindow {
     pub end: DateTime<Utc>,
 }
 
+/// How far inside a provider's retention a unit that has fallen behind it
+/// starts, so the request still arrives in time.
+pub const RETENTION_MARGIN: std::time::Duration = std::time::Duration::from_mins(1);
+
 /// Release-maturity stage of a source, used for runtime warnings and docs.
 ///
 /// New sources start at `Alpha` until explicitly promoted; the orchestrator
@@ -115,6 +119,9 @@ pub enum Mark {
         /// Byte offset just past this line.
         end_offset: u64,
     },
+    /// The unit left items of its window unread at its item cap, for the next
+    /// tick to list from the item checkpoint.
+    Capped,
 }
 
 /// One JSON object as the provider sent it (or as a hook built it), plus the
@@ -184,6 +191,9 @@ pub enum RowContent {
     /// One JSON object per row: enriched, filtered, routed and unwrapped.
     #[default]
     Json,
+    /// `Json`, but a string field that holds JSON is left a string whatever the
+    /// deployment's `unwrap_nested_json`, for a reader that parses it itself.
+    JsonVerbatim,
     /// Opaque bytes (an OTLP protobuf): emitted verbatim, so the identity a
     /// JSON row carries in `_source*` and `_timestamp*` is the topic's alone.
     Binary,
@@ -195,9 +205,10 @@ impl std::str::FromStr for RowContent {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s {
             "json" => Ok(RowContent::Json),
+            "json_verbatim" => Ok(RowContent::JsonVerbatim),
             "binary" => Ok(RowContent::Binary),
             other => Err(format!(
-                "`{other}` is not a row content kind (json, binary)"
+                "`{other}` is not a row content kind (json, json_verbatim, binary)"
             )),
         }
     }
@@ -322,6 +333,9 @@ pub struct TickReport {
     pub oversize: u64,
     /// Batches flushed to the transport.
     pub flushes: u64,
+    /// Whether a unit left items of the window unread at its item cap, so the
+    /// window is not one to advance past.
+    pub capped: bool,
 }
 
 impl TickReport {
@@ -332,6 +346,7 @@ impl TickReport {
         self.filtered += other.filtered;
         self.oversize += other.oversize;
         self.flushes += other.flushes;
+        self.capped |= other.capped;
     }
 }
 
@@ -370,6 +385,15 @@ pub trait RowSource: Send + Sync {
         std::time::Duration::ZERO
     }
 
+    /// How far back the provider still serves the records of `unit`, when it
+    /// refuses a request for older ones. A unit further behind starts
+    /// [`RETENTION_MARGIN`] inside it. A unit that asks for no window has no
+    /// such limit.
+    fn window_retention(&self, unit: &UnitSpec) -> Option<std::time::Duration> {
+        let _ = unit;
+        None
+    }
+
     /// The rows of one unit for one tick.
     fn rows<'a>(&'a self, tick: TickCtx<'a>) -> RowStream<'a>;
 
@@ -385,16 +409,12 @@ pub trait RowSource: Send + Sync {
     fn probe(&self) -> BoxFuture<'_, Result<()>>;
 
     /// Stop what the source runs between ticks and wait for it to finish.
-    /// Its driver calls this when it stops, possibly more than once.
-    fn stop(&self) -> BoxFuture<'_, ()> {
-        Box::pin(std::future::ready(()))
-    }
-
-    /// [`stop`](Self::stop), given each unit's last committed checkpoint by
-    /// unit name, for a source that writes a final one of its own.
-    fn stop_at<'a>(&'a self, committed: &'a HashMap<String, CheckpointValue>) -> BoxFuture<'a, ()> {
+    /// Its driver calls this when it stops, possibly more than once, with
+    /// each unit's last committed checkpoint by unit name, for a source that
+    /// writes a final one of its own.
+    fn stop<'a>(&'a self, committed: &'a HashMap<String, CheckpointValue>) -> BoxFuture<'a, ()> {
         let _ = committed;
-        self.stop()
+        Box::pin(std::future::ready(()))
     }
 }
 
@@ -483,6 +503,10 @@ mod tests {
         };
         assert!(binary.is_binary());
         assert_eq!("json".parse::<RowContent>(), Ok(RowContent::Json));
+        assert_eq!(
+            "json_verbatim".parse::<RowContent>(),
+            Ok(RowContent::JsonVerbatim)
+        );
         assert_eq!("binary".parse::<RowContent>(), Ok(RowContent::Binary));
         let err = "protobuf".parse::<RowContent>().unwrap_err();
         assert!(
@@ -510,6 +534,7 @@ mod tests {
             filtered: 3,
             oversize: 4,
             flushes: 5,
+            capped: true,
         });
         total.absorb(TickReport {
             rows: 10,
@@ -517,6 +542,7 @@ mod tests {
             filtered: 30,
             oversize: 40,
             flushes: 50,
+            capped: false,
         });
         assert_eq!(
             total,
@@ -526,6 +552,7 @@ mod tests {
                 filtered: 33,
                 oversize: 44,
                 flushes: 55,
+                capped: true,
             }
         );
     }

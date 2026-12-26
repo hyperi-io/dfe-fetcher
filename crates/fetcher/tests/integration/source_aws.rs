@@ -42,7 +42,8 @@ const FILTER_LOG_EVENTS: &str = "Logs_20140328.FilterLogEvents";
 const LIST_METRICS: &str = "GraniteServiceVersion20100801.ListMetrics";
 const GET_METRIC_DATA: &str = "GraniteServiceVersion20100801.GetMetricData";
 const DESCRIBE_EVENTS: &str = "AWSHealth_20160804.DescribeEvents";
-const SELECT_RESOURCE_CONFIG: &str = "StarlingDoveService.SelectResourceConfig";
+const DESCRIBE_CONFIG_RULES: &str = "StarlingDoveService.DescribeConfigRules";
+const COMPLIANCE_DETAILS: &str = "StarlingDoveService.GetComplianceDetailsByConfigRule";
 
 /// A deployment config carrying `aws` as its one source, landing on
 /// `<topic>_land`, no dead-letter queue. The broker is named so `validate`
@@ -187,7 +188,8 @@ fn ids(rows: &[Landed], key: &str) -> Vec<String> {
 }
 
 /// The CloudTrail event a `LookupEvents` record carries, as CloudTrail
-/// delivers it to S3, with documentation addresses and a made-up account.
+/// delivers it to S3, with documentation addresses and a made-up account. The
+/// policy is JSON text, so every landed event shows it stays a string.
 fn cloudtrail_event(id: &str) -> Value {
     json!({
         "eventVersion": "1.08",
@@ -197,6 +199,7 @@ fn cloudtrail_event(id: &str) -> Value {
         "awsRegion": "ap-southeast-2",
         "sourceIPAddress": "203.0.113.7",
         "userIdentity": {"type": "IAMUser", "accountId": "123456789012"},
+        "requestParameters": {"policyDocument": "{\"Version\":\"2012-10-17\"}"},
         "eventID": id,
         "recipientAccountId": "123456789012"
     })
@@ -400,9 +403,8 @@ async fn test_aws_default_lookback_is_one_hour() {
 }
 
 /// LookupEvents answers `NextToken` when more than a page of events match.
-/// The legacy source never sent it back (one request, the first 50 landed,
-/// the rest of the window was lost); the profile feeds the token back in
-/// the body beside the unchanged window until the API stops answering one.
+/// The profile feeds the token back in the body beside the unchanged window
+/// until the API stops answering one.
 #[tokio::test]
 async fn test_aws_fetch_cloudtrail_pagination() {
     let server = MockServer::start().await;
@@ -605,8 +607,7 @@ async fn test_aws_cloudtrail_window_wider_than_the_default_ceiling_drains() {
 }
 
 /// A 5xx from the provider is retried, then fails the tick, so the
-/// scheduler does not advance past the window (the legacy swallowed it
-/// after one request and reported a clean tick).
+/// scheduler does not advance past the window.
 #[tokio::test]
 async fn test_aws_fetch_error_500() {
     let server = MockServer::start().await;
@@ -734,8 +735,7 @@ async fn test_aws_two_connections_sign_with_their_own_keys() {
 }
 
 /// A service the block lists but the profile has no unit for is refused
-/// when the block is mapped (the legacy warned every tick and fetched
-/// nothing).
+/// when the block is mapped.
 #[tokio::test]
 async fn test_aws_unknown_service_is_refused() {
     let server = MockServer::start().await;
@@ -759,9 +759,7 @@ async fn test_aws_unknown_service_is_refused() {
 /// The documented REST-JSON chain: `GET /detector` for the detector ids,
 /// `POST /detector/{id}/findings` for each detector's finding ids, and
 /// `POST /detector/{id}/findings/get` for the findings, every call signed
-/// for `guardduty`. (The legacy sent three JSON-1.1 targets to the service
-/// root, which GuardDuty answers with a 403 "Unable to determine
-/// service/operation name".)
+/// for `guardduty`.
 #[tokio::test]
 async fn test_aws_fetch_guardduty_chain() {
     let server = MockServer::start().await;
@@ -778,7 +776,8 @@ async fn test_aws_fetch_guardduty_chain() {
     Mock::given(method("POST"))
         .and(path("/detector/detector-1/findings/get"))
         .respond_with(ok(json!({"findings": [
-            {"id": "finding-1", "severity": 8.0, "type": "Recon:EC2/PortProbeUnprotectedPort"},
+            {"id": "finding-1", "severity": 8.0, "type": "Recon:EC2/PortProbeUnprotectedPort",
+             "service": {"additionalInfo": {"value": "{\"sample\":true}"}}},
             {"id": "finding-2", "severity": 5.0, "type": "UnauthorizedAccess:EC2/SSHBruteForce"}
         ]})))
         .mount(&server)
@@ -790,6 +789,10 @@ async fn test_aws_fetch_guardduty_chain() {
     for row in &rows {
         assert_eq!(enriched(row).source_fetcher, "aws.guardduty");
     }
+    assert_eq!(
+        rows[0].record["service"]["additionalInfo"]["value"], "{\"sample\":true}",
+        "JSON text stays text"
+    );
     let detectors = requests_to(&server, "/detector").await;
     assert_eq!(detectors.len(), 1);
     assert_signed(&detectors[0], ACCESS_KEY, "us-east-1", "guardduty");
@@ -810,8 +813,7 @@ async fn test_aws_fetch_guardduty_chain() {
     );
 }
 
-/// ListFindings pages by `nextToken` (the legacy never followed it, so a
-/// detector with more than 50 findings lost the rest); every page's ids
+/// ListFindings pages by `nextToken`, and every page's ids
 /// are looked up under the detector that listed them, 50 a call.
 #[tokio::test]
 async fn test_aws_fetch_guardduty_pagination() {
@@ -1003,7 +1005,7 @@ async fn test_aws_securityhub_workflow_status_narrows_the_request() {
     );
 }
 
-/// GetFindings pages by `NextToken` (the legacy never followed it): the
+/// GetFindings pages by `NextToken`: the
 /// token is fed back beside the unchanged filter.
 #[tokio::test]
 async fn test_aws_fetch_securityhub_pagination() {
@@ -1043,82 +1045,270 @@ async fn test_aws_fetch_securityhub_pagination() {
 }
 
 // =============================================================================
-// AWS Config: SelectResourceConfig, Results are JSON-encoded strings
+// AWS Config: DescribeConfigRules, then GetComplianceDetailsByConfigRule a rule
 // =============================================================================
 
-/// `SelectResourceConfig` with an expression selecting every resource's
-/// configuration, 100 a page, `NextToken` followed; each `Results` element
-/// is a JSON-encoded string and lands as the document it holds. (The
-/// legacy sent `SelectAggregateResourceConfig` with `{"limit": 100}`, which
-/// AWS refuses outright, so the unit never landed a row.)
+fn config_rule(name: &str) -> Value {
+    json!({
+        "ConfigRuleName": name,
+        "ConfigRuleArn": format!("arn:aws:config:us-east-1:123456789012:config-rule/{name}"),
+        "ConfigRuleState": "ACTIVE",
+        "InputParameters": "{\"maxAccessKeyAge\":\"90\"}",
+        "Source": {"Owner": "AWS", "SourceIdentifier": "ACCESS_KEYS_ROTATED"}
+    })
+}
+
+fn evaluation(rule: &str, resource: &str) -> Value {
+    json!({
+        "EvaluationResultIdentifier": {
+            "EvaluationResultQualifier": {
+                "ConfigRuleName": rule,
+                "ResourceType": "AWS::IAM::User",
+                "ResourceId": resource,
+                "EvaluationMode": "DETECTIVE"
+            },
+            "OrderingTimestamp": 1_742_541_951.883
+        },
+        "ComplianceType": "NON_COMPLIANT",
+        "ResultRecordedTime": 1_742_799_480.061,
+        "ConfigRuleInvokedTime": 1_742_799_479.852
+    })
+}
+
+/// Every rule's evaluations land, each with its rule under `ConfigRuleInfo`.
+/// Both calls page on `NextToken`, and a rule another service made is never
+/// asked about, because AWS refuses it.
 #[tokio::test]
-async fn test_aws_fetch_config_resources() {
+async fn test_aws_fetch_config_evaluations() {
     let server = MockServer::start().await;
-    json_target(SELECT_RESOURCE_CONFIG)
-        .respond_with(ok(json!({
-            "QueryInfo": {"SelectFields": [{"Name": "resourceId"}]},
-            "Results": [
-                "{\"resourceId\":\"i-1\",\"resourceType\":\"AWS::EC2::Instance\",\"configuration\":{\"instanceType\":\"t2.micro\"}}"
-            ],
-            "NextToken": "page-2"
-        })))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    json_target(SELECT_RESOURCE_CONFIG)
-        .respond_with(ok(json!({
-            "QueryInfo": {"SelectFields": [{"Name": "resourceId"}]},
-            "Results": [
-                "{\"resourceId\":\"vol-1\",\"resourceType\":\"AWS::EC2::Volume\",\"configuration\":{\"size\":100}}"
-            ]
-        })))
-        .mount(&server)
-        .await;
+    let mut owned = config_rule("securityhub-rule");
+    owned["CreatedBy"] = json!("securityhub.amazonaws.com");
+    let pages = [
+        json!({"ConfigRules": [config_rule("first"), owned], "NextToken": "rules-2"}),
+        json!({"ConfigRules": [config_rule("second")]}),
+    ];
+    for page in pages {
+        json_target(DESCRIBE_CONFIG_RULES)
+            .respond_with(ok(page))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    for (body, answer) in [
+        (
+            json!({"ConfigRuleName": "first", "Limit": 100}),
+            json!({"EvaluationResults": [evaluation("first", "alice")], "NextToken": "results-2"}),
+        ),
+        (
+            json!({"ConfigRuleName": "first", "Limit": 100, "NextToken": "results-2"}),
+            json!({"EvaluationResults": [evaluation("first", "bob")]}),
+        ),
+        (
+            json!({"ConfigRuleName": "second", "Limit": 100}),
+            json!({"EvaluationResults": [evaluation("second", "carol")]}),
+        ),
+    ] {
+        json_target(COMPLIANCE_DETAILS)
+            .and(wiremock::matchers::body_json(body))
+            .respond_with(ok(answer))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
 
     let (outcome, rows) = run(one(&server, "config"), None).await;
     outcome.expect("fetch");
-    let seen = requests_targeting(&server, SELECT_RESOURCE_CONFIG).await;
-    assert_eq!(seen.len(), 2, "the NextToken is followed");
-    assert_eq!(header_of(&seen[0], "content-type"), Some(JSON_1_1));
-    let first = body_of(&seen[0]);
-    let expression = first["Expression"].as_str().expect("an Expression");
-    assert!(
-        expression.starts_with("SELECT ") && expression.contains("configuration"),
-        "every resource's configuration: {expression}"
-    );
-    assert_eq!(first["Limit"], 100);
-    assert!(first.get("NextToken").is_none());
-    assert_eq!(body_of(&seen[1])["NextToken"], "page-2");
-    assert_signed(&seen[0], ACCESS_KEY, "us-east-1", "config");
-    assert_eq!(rows.len(), 2);
-    assert_landed(
-        &rows[0],
-        &json!({"resourceId": "i-1", "resourceType": "AWS::EC2::Instance", "configuration": {"instanceType": "t2.micro"}}),
-        "config",
-    );
-    assert_eq!(rows[1].record["resourceId"], "vol-1");
 
-    let cfg = account_config(
-        &server,
-        vec![service(
-            "config",
-            &[(
-                "expression",
-                json!("SELECT resourceId WHERE resourceType = 'AWS::S3::Bucket'"),
-            )],
-        )],
-    );
-    server.reset().await;
-    json_target(SELECT_RESOURCE_CONFIG)
-        .respond_with(ok(json!({"Results": []})))
+    let listed = requests_targeting(&server, DESCRIBE_CONFIG_RULES).await;
+    assert_eq!(listed.len(), 2, "the NextToken is followed");
+    assert_eq!(body_of(&listed[0]), json!({}));
+    assert_eq!(body_of(&listed[1])["NextToken"], "rules-2");
+    assert_signed(&listed[0], ACCESS_KEY, "us-east-1", "config");
+    assert_eq!(header_of(&listed[0], "content-type"), Some(JSON_1_1));
+    let asked = requests_targeting(&server, COMPLIANCE_DETAILS).await;
+    assert_eq!(asked.len(), 3, "never for the service's own rule");
+    assert_eq!(header_of(&asked[0], "content-type"), Some(JSON_1_1));
+    assert_signed(&asked[0], ACCESS_KEY, "us-east-1", "config");
+
+    assert_eq!(rows.len(), 3);
+    for (row, (rule, resource)) in
+        rows.iter()
+            .zip([("first", "alice"), ("first", "bob"), ("second", "carol")])
+    {
+        let mut expected = evaluation(rule, resource);
+        expected["ConfigRuleInfo"] = config_rule(rule);
+        assert_landed(row, &expected, "config");
+    }
+}
+
+/// A rule deleted since the listing is passed over and the rules after it are
+/// read. Any other refusal fails the unit after the rows before it, whatever
+/// status the credential is refused under, because the rules after it are unread.
+#[tokio::test]
+async fn test_aws_config_passes_over_a_deleted_rule_and_fails_on_the_rest() {
+    let refused = |status: u16, code: &str| (status, json!({ "__type": code }));
+    let deleted = || refused(400, "NoSuchConfigRuleException");
+    let found = |resource: &str| {
+        (
+            200,
+            json!({"EvaluationResults": [evaluation("r", resource)]}),
+        )
+    };
+    let more = |resource: &str| {
+        let results = [evaluation("r", resource)];
+        (
+            200,
+            json!({"EvaluationResults": results, "NextToken": "more"}),
+        )
+    };
+    let last = (200, json!({"ConfigRules": [config_rule("d")]}));
+    // Each rule's answers by page, the listing's second page, the resources
+    // that land and what the failure says.
+    let mut cases = vec![
+        (
+            "one rule deleted",
+            [vec![found("a1")], vec![deleted()], vec![found("c1")]],
+            last.clone(),
+            &["a1", "c1", "d1"][..],
+            None,
+        ),
+        (
+            "a rule deleted between its pages",
+            [
+                vec![more("a1"), deleted()],
+                vec![found("b1")],
+                vec![found("c1")],
+            ],
+            last.clone(),
+            &["a1", "b1", "c1", "d1"],
+            None,
+        ),
+        (
+            "every rule deleted",
+            [vec![deleted()], vec![deleted()], vec![deleted()]],
+            (200, json!({"ConfigRules": []})),
+            &[],
+            Some("NoSuchConfigRuleException"),
+        ),
+        (
+            "the listing refused part way",
+            [vec![found("a1")], vec![found("b1")], vec![found("c1")]],
+            refused(400, "AccessDeniedException"),
+            &["a1", "b1", "c1"],
+            Some("AccessDeniedException"),
+        ),
+    ];
+    for (status, code) in [
+        (400, "ExpiredTokenException"),
+        (400, "UnrecognizedClientException"),
+        (400, "AccessDeniedException"),
+        (401, "Unauthorized"),
+        (403, "InvalidSignatureException"),
+        (500, "InternalFailure"),
+    ] {
+        cases.push((
+            code,
+            [
+                vec![found("a1")],
+                vec![refused(status, code)],
+                vec![found("c1")],
+            ],
+            last.clone(),
+            &["a1"],
+            Some(code),
+        ));
+    }
+    let runs = cases
+        .into_iter()
+        .map(|(case, answers, listing, landed, failure)| async move {
+            let server = MockServer::start().await;
+            let rules = ["a", "b", "c"].map(config_rule);
+            let first = json!({"ConfigRules": rules, "NextToken": "rules-2"});
+            let reply = |(status, body): &(u16, Value)| {
+                ResponseTemplate::new(*status).set_body_json(body.clone())
+            };
+            for (body, answer) in [
+                (json!({}), &(200, first)),
+                (json!({"NextToken": "rules-2"}), &listing),
+            ] {
+                json_target(DESCRIBE_CONFIG_RULES)
+                    .and(wiremock::matchers::body_json(body))
+                    .respond_with(reply(answer))
+                    .mount(&server)
+                    .await;
+            }
+            let fourth = [(200, json!({"EvaluationResults": [evaluation("r", "d1")]}))];
+            let answers = answers.iter().map(Vec::as_slice).chain([&fourth[..]]);
+            for (rule, pages) in ["a", "b", "c", "d"].into_iter().zip(answers) {
+                for (page, answer) in pages.iter().enumerate() {
+                    let mut body = json!({"ConfigRuleName": rule, "Limit": 100});
+                    if page > 0 {
+                        body["NextToken"] = json!("more");
+                    }
+                    json_target(COMPLIANCE_DETAILS)
+                        .and(wiremock::matchers::body_json(body))
+                        .respond_with(reply(answer))
+                        .mount(&server)
+                        .await;
+                }
+            }
+            let mut config = one(&server, "config");
+            // A failed unit drops the batch it was filling.
+            config.accumulate.max_rows = 1;
+            let (outcome, rows) = run(config, None).await;
+            match failure {
+                None => outcome.unwrap_or_else(|e| panic!("{case}: {e}")),
+                Some(text) => {
+                    let error = outcome.expect_err(case);
+                    assert!(error.contains(text), "{case}: {error}");
+                }
+            }
+            let resources: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| {
+                row.record["EvaluationResultIdentifier"]["EvaluationResultQualifier"]["ResourceId"]
+                    .as_str()
+            })
+            .collect();
+            assert_eq!(resources, landed, "{case}");
+        });
+    // The cases run together because the unit is paced at a request a second.
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let _recording = metrics::set_default_local_recorder(&recorder);
+    futures::future::join_all(runs).await;
+    let refused: u64 = recorder
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| {
+            let labels: Vec<_> = key.key().labels().map(|l| (l.key(), l.value())).collect();
+            key.key().name() == "dfe_fetcher_lookups_refused_total"
+                && labels == [("source", "aws"), ("unit", "config")]
+        })
+        .map(|(.., value)| match value {
+            metrics_util::debugging::DebugValue::Counter(n) => n,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(refused, 5, "one, one and three rules passed over");
+}
+
+/// An account with no rule lands nothing and asks for no evaluation.
+#[tokio::test]
+async fn test_aws_config_with_no_rules_lands_nothing() {
+    let server = MockServer::start().await;
+    json_target(DESCRIBE_CONFIG_RULES)
+        .respond_with(ok(json!({"ConfigRules": []})))
         .mount(&server)
         .await;
-    let (outcome, _) = run(config(cfg), None).await;
+    let (outcome, rows) = run(one(&server, "config"), None).await;
     outcome.expect("fetch");
-    assert_eq!(
-        body_of(&requests_targeting(&server, SELECT_RESOURCE_CONFIG).await[0])["Expression"],
-        "SELECT resourceId WHERE resourceType = 'AWS::S3::Bucket'",
-        "the expression knob replaces the default"
+    assert!(rows.is_empty());
+    assert!(
+        requests_targeting(&server, COMPLIANCE_DETAILS)
+            .await
+            .is_empty()
     );
 }
 
@@ -1135,7 +1325,7 @@ async fn test_aws_fetch_cloudwatch_logs_success() {
         .respond_with(ok(json!({"events": [
             {"eventId": "ev-1", "logStreamName": "stream-1", "message": "INFO hello"},
             {"eventId": "ev-2", "logStreamName": "stream-1", "message": "ERROR fail"},
-            {"eventId": "ev-3", "logStreamName": "stream-2", "message": "WARN something"}
+            {"eventId": "ev-3", "logStreamName": "stream-2", "message": "{\"level\":\"WARN\"}"}
         ]})))
         .mount(&server)
         .await;
@@ -1169,6 +1359,12 @@ async fn test_aws_fetch_cloudwatch_logs_success() {
     for row in &rows {
         assert_eq!(enriched(row).source_fetcher, "aws.cloudwatch_logs");
     }
+    assert_eq!(rows[0].record["message"], "INFO hello");
+    assert_eq!(
+        rows[2].record["message"],
+        json!({"level": "WARN"}),
+        "a JSON line lands as an object"
+    );
 }
 
 #[tokio::test]
@@ -1529,9 +1725,7 @@ async fn test_aws_fetch_cloudwatch_metrics_list_pagination() {
 
 /// More than 500 metrics go to GetMetricData in batches of 500, each batch
 /// numbering its queries from `q0`, and every datapoint keeps the name of
-/// the metric it belongs to. (The legacy mapped the second batch's ids back
-/// onto the wrong slot and landed rows with an empty namespace, name and
-/// unit.)
+/// the metric it belongs to.
 #[tokio::test]
 async fn test_aws_fetch_cloudwatch_metrics_batches_of_500_keep_their_names() {
     let server = MockServer::start().await;
@@ -1665,7 +1859,7 @@ async fn test_aws_fetch_cloudwatch_metrics_otlp() {
 }
 
 /// An OTLP record whose metric unit is `{Count}` carries the `0x7D` byte the
-/// enricher used to splice `_source*` / `_timestamp*` in front of; declared
+/// enricher splices `_source*` / `_timestamp*` in front of. Declared
 /// binary by the profile, it lands exactly as the builder encoded it (a
 /// prost re-encode of the decoded record is the landed bytes) with no
 /// identity keys inside, and the JSON output of the same knob set is still
@@ -1735,8 +1929,7 @@ async fn test_aws_fetch_cloudwatch_metrics_otlp_count_unit_lands_byte_identical(
     }
 }
 
-/// The knob is required: no namespaces is refused when the block is mapped
-/// (the legacy warned every tick and fetched nothing).
+/// The knob is required: no namespaces is refused when the block is mapped.
 #[tokio::test]
 async fn test_aws_fetch_cloudwatch_metrics_requires_namespaces() {
     let server = MockServer::start().await;
@@ -1811,7 +2004,7 @@ async fn test_aws_fetch_inspector() {
 
 /// Signed for `health` in `us-east-1` whatever region the block names,
 /// `lastUpdatedTimes` over the window as the epoch-second numbers the API
-/// documents (the legacy sent RFC 3339 strings), `maxResults` 100,
+/// documents, `maxResults` 100,
 /// `nextToken` followed.
 #[tokio::test]
 async fn test_aws_fetch_health() {

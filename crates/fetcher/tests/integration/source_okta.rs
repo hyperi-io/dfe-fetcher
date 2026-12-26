@@ -83,6 +83,8 @@ fn fetch_window(start: &str, end: &str) -> FetchWindow {
     }
 }
 
+/// `device_integrator` is JSON text, as Okta sends it, so every landed row shows
+/// it stays a string.
 fn event(uuid: &str, event_type: &str) -> Value {
     json!({
         "uuid": uuid,
@@ -90,6 +92,7 @@ fn event(uuid: &str, event_type: &str) -> Value {
         "published": "2026-05-21T13:31:00.000Z",
         "actor": { "id": "00u1", "type": "User", "alternateId": "kaz@example.com" },
         "outcome": { "result": "SUCCESS" },
+        "device": { "device_integrator": "{\"CROWDSTRIKE\":{}}" },
         "debugContext": { "debugData": { "requestUri": "/api/v1/authn" } }
     })
 }

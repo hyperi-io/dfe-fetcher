@@ -1,12 +1,12 @@
 // Project:   dfe-fetcher
 // File:      crates/fetcher/src/config/unknown.rs
-// Purpose:   Which keys of a config file nothing reads
+// Purpose:   Which config file keys and env vars nothing reads
 // Language:  Rust
 //
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The config file is read twice over: by the fetcher's own `Config`, and by
+//! The config is read twice over: by the fetcher's own `Config`, and by
 //! scalo's runtime. A key is unread when neither takes it.
 
 use std::collections::BTreeMap;
@@ -15,7 +15,7 @@ use scalo::dlq::FileDlqConfig;
 use scalo::metrics::MetricsSettings;
 use serde::{Deserialize, Serialize};
 
-use super::KafkaTlsConfig;
+use super::{Config, ENV_PREFIX, KafkaTlsConfig};
 use crate::error::{Error, Result};
 
 /// The top-level keys scalo reads from the file and `Config` has no field for.
@@ -118,8 +118,93 @@ pub(super) fn unread(content: &str, origin: &str, ignored: &[String]) -> Result<
     Ok(unread)
 }
 
-/// The `keys` of the section at `path` that `T` serialises no field for. A
-/// removed key serialises none either, and has failed the load by now.
+/// The config keys and environment variables of a merged config that nothing
+/// reads.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct UnreadMerged {
+    /// Dotted paths no variable set.
+    pub(super) keys: Vec<String>,
+    /// Nested variables, by the name they were set under. A flat one is left
+    /// out: the flat overrides read those.
+    pub(super) variables: Vec<String>,
+}
+
+/// What nothing reads in `merged`, a config with the environment laid over it.
+/// `files` says `merged` has the settings files too. Without them a variable set
+/// every key, one inside a map the variable holds included.
+///
+/// # Errors
+///
+/// Names every key and variable under `kafka.tls`, because a producer would
+/// run without the CA or client certificate it was given.
+pub(super) fn unread_merged(merged: &figment::Figment, files: bool) -> Result<UnreadMerged> {
+    const ORIGIN: &str = "the merged config";
+    let merged: serde_json::Value = merged
+        .extract()
+        .map_err(|_| Error::Config(format!("{ORIGIN} is not a config")))?;
+    let set = env_names();
+    let split = |ignored: Vec<String>| {
+        let mut variables: Vec<String> = set
+            .iter()
+            .filter(|(key, _)| key.contains('.') && under_any(key, &ignored))
+            .map(|(_, name)| name.clone())
+            .collect();
+        let from_env = |path: &String| set.iter().any(|(key, _)| under(key, path));
+        let mut keys: Vec<String> = ignored.into_iter().filter(|key| !from_env(key)).collect();
+        if !files {
+            for (key, name) in &set {
+                let before = keys.len();
+                keys.retain(|path| !under(path, key));
+                if keys.len() < before {
+                    variables.push(name.clone());
+                }
+            }
+        }
+        UnreadMerged { keys, variables }
+    };
+
+    if let Some(tls) = merged.pointer("/kafka/tls").and_then(|tls| tls.as_object()) {
+        let tls = tls.clone().into_iter().collect();
+        let UnreadMerged { keys, variables } =
+            split(unfielded::<KafkaTlsConfig>("kafka.tls", &tls)?);
+        let refused = [keys, variables].concat();
+        if !refused.is_empty() {
+            return Err(Error::Config(format!(
+                "unknown config key `{}`: nothing reads it, check its spelling",
+                refused.join("`, `")
+            )));
+        }
+    }
+
+    let ignored = || -> Result<Vec<String>> {
+        let content = merged.to_string();
+        let (_, ignored) = Config::parse_yaml(&content, ORIGIN)?;
+        let unread = unread(&content, ORIGIN, &ignored)?;
+        Ok([unread.nested, unread.top_level].concat())
+    };
+    // The merge has loaded by now, so a second parse that fails costs only the
+    // warning, and its error could quote a secret.
+    Ok(split(ignored().unwrap_or_default()))
+}
+
+/// Each variable the config reads, as the dotted key it sets and its name. An
+/// empty one counts as unset.
+fn env_names() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter(|(_, value)| !value.is_empty())
+        .filter_map(|(name, _)| {
+            let name = name.into_string().ok()?;
+            let key = name.get(ENV_PREFIX.len()..)?.strip_prefix('_')?;
+            if !name[..ENV_PREFIX.len()].eq_ignore_ascii_case(ENV_PREFIX) {
+                return None;
+            }
+            let key = key.trim_start_matches('_').replace("__", ".");
+            Some((key.to_lowercase(), name))
+        })
+        .collect()
+}
+
+/// The `keys` of the section at `path` that `T` serialises no field for.
 fn unfielded<T: Default + Serialize>(path: &str, keys: &Keys) -> Result<Vec<String>> {
     let fields =
         serde_json::to_value(T::default()).map_err(|e| Error::Config(format!("{path}: {e}")))?;
@@ -141,8 +226,11 @@ fn dotted(path: &str) -> String {
 
 /// Whether `key` is one of `paths` or sits under one.
 fn under_any(key: &str, paths: &[String]) -> bool {
-    paths.iter().any(|path| {
-        key.strip_prefix(path.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-    })
+    paths.iter().any(|path| under(key, path))
+}
+
+/// Whether `key` is `path` or sits under it.
+fn under(key: &str, path: &str) -> bool {
+    key.strip_prefix(path)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }

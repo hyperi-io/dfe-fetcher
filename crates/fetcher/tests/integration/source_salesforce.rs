@@ -22,9 +22,9 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -611,11 +611,14 @@ fn daily_file(n: u32) -> Value {
     json!({"Id": format!("0AT{n:04}"), "EventType": "Login", "LogDate": "2026-05-21T00:00:00.000+0000", "CreatedDate": "2026-05-21T14:00:00.000+0000", "Sequence": 0, "LogFileLength": 1.0, "Interval": "Daily"})
 }
 
-/// 201 files share one `CreatedDate`: the first tick reads 200 and succeeds, the
-/// next asks for what follows the last of them and reads the 201st, though its
-/// window has moved past the day.
+/// 201 files share one `CreatedDate`: the first tick reads 200 and succeeds,
+/// counting the cut and reporting its window unread, and the next asks for what
+/// follows the last of them, a file with no rows, and reads the 201st.
 #[tokio::test]
 async fn more_than_200_log_files_on_one_created_date_are_read_over_two_ticks() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recording = metrics::set_default_local_recorder(&recorder);
     let server = MockServer::start().await;
     let app = connected_app(&server, &server.uri()).await;
     let after = "(CreatedDate > 2026-05-21T14:00:00Z OR (CreatedDate = 2026-05-21T14:00:00Z \
@@ -629,6 +632,7 @@ async fn more_than_200_log_files_on_one_created_date_are_read_over_two_ticks() {
         .await;
     let all: Vec<Value> = (1..=201).map(daily_file).collect();
     mount_query(&server, "", "EventLogFile", soql_page(&all, None)).await;
+    mount_log_file(&server, "0AT0200", "EVENT_TYPE\n").await;
     Mock::given(method("GET"))
         .and(path_regex(
             r"^/services/data/v60\.0/sobjects/EventLogFile/[^/]+/LogFile$",
@@ -640,13 +644,13 @@ async fn more_than_200_log_files_on_one_created_date_are_read_over_two_ticks() {
     let built = crate::builtin_run::built_instance(&config, "salesforce").expect("instance");
     let dir = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn CursorStore> =
-        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")).expect("store"));
+        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")));
     let next = FetchWindow {
         start: at("2026-05-22T00:00:00Z"),
         end: at("2026-05-22T01:00:00Z"),
     };
 
-    for (tick, window, landed) in [(1, window(), 200), (2, next, 1)] {
+    for (tick, window, landed, capped) in [(1, window(), 199, true), (2, next, 1, false)] {
         let (outcome, rows) = Box::pin(crate::builtin_run::run_checkpointed(
             config.clone(),
             &built,
@@ -654,9 +658,18 @@ async fn more_than_200_log_files_on_one_created_date_are_read_over_two_ticks() {
             Arc::clone(&store),
         ))
         .await;
-        outcome.unwrap_or_else(|e| panic!("tick {tick}: {e}"));
+        let report = outcome.unwrap_or_else(|e| panic!("tick {tick}: {e}"));
         assert_eq!(rows.len(), landed, "tick {tick}");
+        assert_eq!(report.capped, capped, "tick {tick}");
     }
+    let cuts = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == "dfe_fetcher_pages_truncated_total")
+        .map(|(.., value)| value)
+        .collect::<Vec<_>>();
+    assert_eq!(cuts, [DebugValue::Counter(1)]);
 
     let downloads: Vec<String> = paths(&server)
         .await
@@ -684,8 +697,7 @@ async fn an_older_log_date_published_later_is_still_read() {
         "2026-05-21T09:00:00.000+0000",
         "2026-05-21T14:45:00.000+0000",
     );
-    // What SOQL would return for the clause asked: the late file only where the
-    // resume is on `CreatedDate`.
+    // The late file is only in the answer to a listing resumed on `CreatedDate`.
     Mock::given(method("GET"))
         .and(path("/services/data/v60.0/query"))
         .and(|request: &Request| {
@@ -694,15 +706,6 @@ async fn an_older_log_date_published_later_is_still_read() {
         })
         .respond_with(soql_page(&[late], None))
         .with_priority(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/services/data/v60.0/query"))
-        .and(|request: &Request| {
-            query_value(request, "q").is_some_and(|q| q.contains("LogDate > 2026-05-21T12:00:00Z"))
-        })
-        .respond_with(soql_page(&[], None))
-        .with_priority(2)
         .mount(&server)
         .await;
     mount_query(&server, "", "EventLogFile", soql_page(&[first], None)).await;
@@ -717,7 +720,7 @@ async fn an_older_log_date_published_later_is_still_read() {
     let built = crate::builtin_run::built_instance(&config, "salesforce").expect("instance");
     let dir = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn CursorStore> =
-        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")).expect("store"));
+        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")));
     let next = FetchWindow {
         start: at("2026-05-21T14:30:00Z"),
         end: at("2026-05-21T15:00:00Z"),
@@ -752,14 +755,12 @@ fn soql_time(q: &str, clause: &str) -> Option<DateTime<Utc>> {
 }
 
 /// A file that becomes visible after a newer one is still read: the listing
-/// ends five minutes before now, so the newer one isn't passed until then.
+/// ends five minutes before now, so the first tick leaves the newer one.
 #[tokio::test]
 async fn a_file_visible_after_a_newer_one_is_still_read() {
     let server = MockServer::start().await;
     let app = connected_app(&server, &server.uri()).await;
-    // The newer file turns five minutes old ten seconds into the test.
-    let newer = Utc::now() - chrono::Duration::seconds(290);
-    let older = newer - chrono::Duration::seconds(1);
+    let newer = Utc::now().trunc_subsecs(0) - chrono::Duration::minutes(4);
     let file = |id: &str, created: DateTime<Utc>| {
         let created = created.format("%Y-%m-%dT%H:%M:%S.000+0000").to_string();
         json!({"Id": id, "EventType": "Login", "LogDate": "2026-05-21T00:00:00.000+0000", "CreatedDate": created, "Sequence": 1, "LogFileLength": 1.0, "Interval": "Hourly"})
@@ -794,36 +795,33 @@ async fn a_file_visible_after_a_newer_one_is_still_read() {
     let built = crate::builtin_run::built_instance(&config, "salesforce").expect("instance");
     let dir = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn CursorStore> =
-        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")).expect("store"));
+        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")));
 
-    let mut landed = 0;
-    for tick in 1..=2 {
+    for (tick, landed) in [(1, 0), (2, 2)] {
         if tick == 2 {
-            visible
-                .lock()
-                .expect("lock")
-                .insert(0, (older, file("0ATold", older)));
-            tokio::time::sleep(Duration::from_secs(12)).await;
+            // Both files as a listing two minutes later has them.
+            let newer = newer - chrono::Duration::minutes(2);
+            let older = newer - chrono::Duration::seconds(1);
+            *visible.lock().expect("lock") = vec![
+                (older, file("0ATold", older)),
+                (newer, file("0ATnew", newer)),
+            ];
         }
-        let window = FetchWindow {
-            start: Utc::now() - chrono::Duration::hours(1),
-            end: Utc::now(),
-        };
         let (outcome, rows) = Box::pin(crate::builtin_run::run_checkpointed(
             config.clone(),
             &built,
-            Some(&window),
+            None,
             Arc::clone(&store),
         ))
         .await;
         outcome.unwrap_or_else(|e| panic!("tick {tick}: {e}"));
-        landed += rows.len();
+        assert_eq!(rows.len(), landed, "tick {tick}");
     }
-    assert_eq!(landed, 2, "both files are read");
 }
 
 /// A `LogFile` the org keeps failing to serve is retried per the policy
-/// and then fails the unit's tick, so the window is not advanced past it.
+/// and then fails the unit's tick. Neither the window nor the unit's position
+/// passes it, so the next tick asks for it again.
 #[tokio::test]
 async fn a_failing_log_file_is_retried_and_then_fails_the_tick() {
     let server = MockServer::start().await;
@@ -833,7 +831,7 @@ async fn a_failing_log_file_is_retried_and_then_fails_the_tick() {
         &server,
         "",
         "EventLogFile",
-        soql_page(&[file("0ATbad"), file("0ATgood")], None),
+        soql_page(&[file("0ATa"), file("0ATbad"), file("0ATgood")], None),
     )
     .await;
     Mock::given(method("GET"))
@@ -849,15 +847,26 @@ async fn a_failing_log_file_is_retried_and_then_fails_the_tick() {
         )
         .mount(&server)
         .await;
-    mount_log_file(&server, "0ATgood", "EVENT_TYPE\nLogin\n").await;
-    let (outcome, rows) = run(
-        config(jwt_config(&server, &app, &["event_log_file"])),
-        Some(&window()),
-    )
-    .await;
-    let err = outcome.expect_err("the tick reports the failure");
-    assert!(err.contains("storage unavailable"), "the API's text: {err}");
-    assert!(rows.is_empty(), "{rows:?}");
+    for good in ["0ATa", "0ATgood"] {
+        mount_log_file(&server, good, "EVENT_TYPE\nLogin\n").await;
+    }
+    let config = config(jwt_config(&server, &app, &["event_log_file"]));
+    let built = crate::builtin_run::built_instance(&config, "salesforce").expect("instance");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn CursorStore> =
+        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")));
+    for tick in 1..=2 {
+        let (outcome, rows) = Box::pin(crate::builtin_run::run_checkpointed(
+            config.clone(),
+            &built,
+            Some(&window()),
+            Arc::clone(&store),
+        ))
+        .await;
+        let err = outcome.expect_err("the tick reports the failure");
+        assert!(err.contains("storage unavailable"), "tick {tick}: {err}");
+        assert!(rows.is_empty(), "tick {tick}: {rows:?}");
+    }
     assert_eq!(
         requests_to(
             &server,
@@ -865,8 +874,8 @@ async fn a_failing_log_file_is_retried_and_then_fails_the_tick() {
         )
         .await
         .len(),
-        4,
-        "the first attempt and three retries"
+        8,
+        "the first attempt and three retries, on both ticks"
     );
     assert!(
         requests_to(

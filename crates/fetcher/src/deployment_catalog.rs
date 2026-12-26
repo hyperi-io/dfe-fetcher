@@ -145,12 +145,7 @@ pub(crate) fn aws() -> Capability {
             )),
             service(
                 "config",
-                "AWS Config resource configurations via an advanced query.",
-            )
-            .field(
-                FieldSpec::string("expression").description(
-                    "The SELECT expression; every resource's configuration unless set.",
-                ),
+                "AWS Config rule evaluations: each rule's current result for every resource it judges.",
             ),
             service(
                 "cloudwatch_logs",

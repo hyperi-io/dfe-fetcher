@@ -18,6 +18,8 @@
 //! checkpoint is `version: 2` with the [`CheckpointValue`] encoded as JSON in
 //! `api_cursor`, so one store and one file format carry both.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use futures_core::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -31,7 +33,8 @@ pub struct CursorValue {
     /// The key this cursor is stored under.
     pub cursor_key: String,
 
-    /// End timestamp of the last successful fetch window.
+    /// End timestamp of the last successful fetch window. For a source whose
+    /// units have read to different points, the oldest of them.
     pub last_fetch_end: DateTime<Utc>,
 
     /// Number of records emitted by the last fetch.
@@ -44,6 +47,10 @@ pub struct CursorValue {
     /// version 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_cursor: Option<String>,
+
+    /// The units that have read past `last_fetch_end`, and how far.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub units: BTreeMap<String, DateTime<Utc>>,
 
     /// Schema version: 1 is the window cursor, 2 adds the unit checkpoint.
     pub version: u32,
@@ -145,6 +152,8 @@ impl Checkpoint {
     pub fn fold(&mut self, mark: Mark) {
         match (mark, &mut self.value) {
             (Mark::Ack(id), _) => self.acks.push(id),
+            // About the window, not the unit's own position.
+            (Mark::Capped, _) => {}
             (Mark::Keyset(values), slot @ (None | Some(CheckpointValue::Keyset(_)))) => {
                 *slot = Some(CheckpointValue::Keyset(values.into_vec()));
             }
@@ -227,6 +236,7 @@ impl Checkpoint {
             last_fetch_records: records,
             updated_at: now,
             api_cursor: Some(api_cursor),
+            units: std::collections::BTreeMap::new(),
             version: CHECKPOINT_CURSOR_VERSION,
         })
     }
@@ -252,6 +262,7 @@ mod tests {
             last_fetch_records: 42,
             updated_at: at(1_700_000_001),
             api_cursor: None,
+            units: std::collections::BTreeMap::new(),
             version: 1,
         };
         let json = serde_json::to_string(&value).unwrap();
@@ -413,6 +424,7 @@ mod tests {
             last_fetch_records: 0,
             updated_at: at(1),
             api_cursor: Some("not json".into()),
+            units: std::collections::BTreeMap::new(),
             version: 2,
         };
         assert!(cursor.checkpoint().is_none());

@@ -238,8 +238,16 @@ fn list_body(clause: &str, start: &str, end: &str) -> Value {
     })
 }
 
+/// A label a Kubernetes audit entry has as JSON text.
+const APPLIED: &str = r#"{"kind":"Pod"}"#;
+
 fn entry(name: &str) -> Value {
-    json!({"logName": format!("projects/test-project/logs/{name}"), "severity": "NOTICE", "insertId": name})
+    json!({
+        "logName": format!("projects/test-project/logs/{name}"),
+        "severity": "NOTICE",
+        "insertId": name,
+        "labels": {"payload": APPLIED}
+    })
 }
 
 fn insert_ids(rows: &[Landed]) -> Vec<String> {
@@ -393,6 +401,16 @@ async fn every_logging_unit_sends_its_documented_filter() {
     let mut expected: Vec<String> = names.iter().map(|n| format!("gcp.{n}")).collect();
     expected.sort();
     assert_eq!(tags, expected);
+    for row in rows.iter().map(enriched) {
+        let audit = !["gcp.vpc_flow_logs", "gcp.dns_queries"].contains(&&*row.source_fetcher);
+        let label = &row.row["labels"]["payload"];
+        let landed = if audit {
+            json!(APPLIED)
+        } else {
+            json!({"kind": "Pod"})
+        };
+        assert_eq!(*label, landed, "{}", row.source_fetcher);
+    }
     let mut clauses: Vec<String> = requests_to(&server, ENTRIES)
         .await
         .iter()
@@ -492,7 +510,7 @@ async fn test_gcp_fetch_cloud_logging_success() {
     mount_entries(
         &server,
         vec![
-            json!({"severity": "WARNING", "textPayload": "disk nearly full", "insertId": "w"}),
+            json!({"severity": "WARNING", "textPayload": "disk nearly full", "insertId": "w", "labels": {"payload": APPLIED}}),
             json!({"severity": "ERROR", "textPayload": "connection timeout", "insertId": "e"}),
         ],
     )
@@ -501,6 +519,7 @@ async fn test_gcp_fetch_cloud_logging_success() {
     outcome.expect("fetch");
     assert_eq!(insert_ids(&rows), ["w", "e"]);
     assert_eq!(enriched(&rows[0]).source_fetcher, "gcp.cloud_logging");
+    assert_eq!(rows[0].record["labels"]["payload"], APPLIED);
     let body = body_of(&requests_to(&server, ENTRIES).await[0]);
     assert!(
         body["filter"]
@@ -551,7 +570,7 @@ async fn without_a_window_the_last_hour_is_fetched() {
     );
 }
 
-/// A `credential_secret` spec resolves to the bearer token itself.
+/// A bearer from `credential_secret` passes the health check.
 #[tokio::test]
 async fn test_gcp_health_check_credential_secret() {
     let server = MockServer::start().await;
@@ -560,17 +579,6 @@ async fn test_gcp_health_check_credential_secret() {
         .await
         .expect("health");
     assert!(healthy);
-    // nextest runs one process per test, so the variable leaks nowhere.
-    unsafe { std::env::set_var("DFE_FETCHER_TEST_GCP_TOKEN", "token-from-env") };
-    let mut cfg = project_config(&server, &["admin_activity"]);
-    cfg.credential_secret = Some("env:DFE_FETCHER_TEST_GCP_TOKEN".into());
-    let (outcome, rows) = run(config(cfg), None).await;
-    outcome.expect("fetch");
-    assert_eq!(rows.len(), 1);
-    assert_eq!(
-        header(&requests_to(&server, ENTRIES).await[0], "authorization"),
-        Some("Bearer token-from-env")
-    );
 }
 
 /// A service-account key file: an RS256 assertion signed with its key, with

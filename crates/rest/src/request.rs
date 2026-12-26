@@ -159,7 +159,7 @@ const MAX_EXCHANGE_ORIGINS: usize = 128;
 ///
 /// Redirects are refused, because reqwest carries the body across a cross-origin
 /// hop and a token exchange's body is the client secret. No retries are granted:
-/// the scheduler already retries a failed tick over the same window, and scalo
+/// the scheduler already retries a failed unit over the same window, and scalo
 /// posts a token request with an assertion minted once before its loop, which
 /// Okta refuses a second time (`jti`). Raising `max_retries` needs a mint per
 /// attempt first.

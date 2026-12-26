@@ -12,7 +12,23 @@
 //! profile declared that refusal a throttle, so the metrics label comes from
 //! typed fields rather than from matching on the message text.
 
+use std::borrow::Cow;
+
 use thiserror::Error;
+
+/// The most of a provider's own text, in bytes, that a message quotes.
+const QUOTED_BYTES: usize = 200;
+
+/// `text` as an error or a log line quotes it: whole, or its first 200 bytes
+/// and the length it had.
+#[must_use]
+pub fn quoted(text: &str) -> Cow<'_, str> {
+    if text.len() <= QUOTED_BYTES {
+        return Cow::Borrowed(text);
+    }
+    let cut = &text[..text.floor_char_boundary(QUOTED_BYTES)];
+    Cow::Owned(format!("{cut}... ({} bytes)", text.len()))
+}
 
 /// Error raised by a shape, the batcher, the rules or a checkpoint store.
 #[derive(Error, Debug)]
@@ -70,9 +86,9 @@ pub enum Error {
     },
 
     /// A unit that must read every page -- one that reads the window, a
-    /// dump, a listing -- hit its page or item ceiling with rows still
-    /// unread. The unit's run fails so nothing is committed past them, and a
-    /// windowed run is read again in narrower halves.
+    /// dump, a listing, a lookup -- hit its page or item ceiling with rows
+    /// still unread. The unit's run fails so nothing is committed past them,
+    /// and a windowed run is read again in narrower halves.
     #[error(
         "unit `{unit}` hit {ceiling} ({limit}) with rows still unread; raise {ceiling}, shorten the window or narrow the store"
     )]
@@ -83,6 +99,9 @@ pub enum Error {
         ceiling: &'static str,
         /// Its value.
         limit: u32,
+        /// Whether the unit reads the window, so a narrower one holds fewer
+        /// rows.
+        windowed: bool,
     },
 
     /// One item of a per-item unit failed, named so the driver can close the
@@ -195,6 +214,20 @@ pub fn non_http_error_code(msg: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    /// Every cause is named once, and one its parent already ends with is not
+    /// repeated.
+    #[test]
+    fn a_cause_chain_names_each_cause_once() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("{0}")]
+        struct Layer(&'static str, #[source] Option<Box<Layer>>);
+        let error = ["unknown issuer", "tls: unknown issuer", "request failed"]
+            .into_iter()
+            .fold(None, |cause, text| Some(Box::new(Layer(text, cause))))
+            .expect("three layers");
+        assert_eq!(cause_chain(&*error), "request failed: tls: unknown issuer");
+    }
+
     #[test]
     fn api_status_classifies_from_the_typed_code_not_the_text() {
         let throttled = Error::Api {
@@ -295,6 +328,7 @@ mod tests {
             unit: "sign_ins".into(),
             ceiling: "max_pages",
             limit: 10,
+            windowed: true,
         };
         assert_eq!(ceiling.api_error_code(), "page_ceiling");
         assert!(ceiling.to_string().contains("max_pages (10)"), "{ceiling}");

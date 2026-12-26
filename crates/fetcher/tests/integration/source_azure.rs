@@ -37,6 +37,8 @@ const DEFENDER: &str = "/subscriptions/test-sub-id/providers/Microsoft.Security/
 const SIGNINS: &str = "/v1.0/auditLogs/signIns";
 const DIRECTORY_AUDITS: &str = "/v1.0/auditLogs/directoryAudits";
 const PROVISIONING: &str = "/v1.0/auditLogs/provisioning";
+/// A field Azure sends as JSON text.
+const STEPS: &str = r#"["1. Review the sign-in"]"#;
 
 /// A deployment config carrying `azure` as its one source, landing on
 /// `<topic>_land`, no dead-letter queue. The broker is named so `validate`
@@ -198,7 +200,12 @@ async fn scopes(server: &MockServer) -> Vec<String> {
 }
 
 fn event(id: &str) -> Value {
-    json!({"id": id, "operationName": {"value": "Microsoft.Compute/virtualMachines/write"}, "level": "Informational"})
+    json!({
+        "id": id,
+        "operationName": {"value": "Microsoft.Compute/virtualMachines/write"},
+        "level": "Informational",
+        "properties": {"requestbody": STEPS}
+    })
 }
 
 fn ids(rows: &[Landed]) -> Vec<String> {
@@ -358,7 +365,10 @@ async fn test_azure_fetch_defender_success() {
         &server,
         DEFENDER,
         vec![
-            json!({"id": "alert-1", "properties": {"severity": "High"}}),
+            json!({"id": "alert-1", "properties": {
+                "severity": "High",
+                "extendedProperties": {"Investigation steps": STEPS}
+            }}),
             json!({"id": "alert-2", "properties": {"severity": "Medium"}}),
         ],
     )
@@ -367,6 +377,8 @@ async fn test_azure_fetch_defender_success() {
     outcome.expect("fetch");
     assert_eq!(ids(&rows), ["alert-1", "alert-2"]);
     assert_eq!(enriched(&rows[0]).source_fetcher, "azure.defender");
+    let extended = &rows[0].record["properties"]["extendedProperties"];
+    assert_eq!(extended["Investigation steps"], STEPS, "text as sent");
     let seen = requests_to(&server, DEFENDER).await;
     assert_eq!(
         query_of(&seen[0]),
@@ -429,7 +441,9 @@ async fn test_azure_fetch_entra_split_services_success() {
         vec![json!({"id": "audit-1"}), json!({"id": "audit-2"})],
     )
     .await;
-    mount_page(&server, PROVISIONING, vec![json!({"id": "prov-1"})]).await;
+    let changed = json!([{"displayName": "roles", "oldValue": null, "newValue": STEPS}]);
+    let provisioned = json!({"id": "prov-1", "modifiedProperties": changed});
+    mount_page(&server, PROVISIONING, vec![provisioned.clone()]).await;
     let w = fetch_window("2026-05-21T13:30:00Z", "2026-05-22T13:30:00Z");
 
     let (outcome, rows) = run(
@@ -459,6 +473,11 @@ async fn test_azure_fetch_entra_split_services_success() {
         ["audit-1", "audit-2"]
     );
     assert_eq!(by_source["azure.entra_provisioning"], ["prov-1"]);
+    let provisioning = rows.iter().find(|r| r.record["id"] == "prov-1").unwrap();
+    assert_eq!(
+        provisioning.record["modifiedProperties"], provisioned["modifiedProperties"],
+        "text as sent"
+    );
 
     for (at, field) in [
         (SIGNINS, "createdDateTime"),
@@ -897,8 +916,8 @@ async fn log_analytics_posts_each_query_and_builds_rows_from_the_tables() {
         .and(path("/v1/workspaces/ws-2/query"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"tables": [{
             "name": "PrimaryResult",
-            "columns": [{"name": "Account", "type": "string"}],
-            "rows": [["alice"]]
+            "columns": [{"name": "Account", "type": "string"}, {"name": "Claims", "type": "dynamic"}],
+            "rows": [["alice", STEPS]]
         }]})))
         .mount(&server)
         .await;
@@ -936,7 +955,7 @@ async fn log_analytics_posts_each_query_and_builds_rows_from_the_tables() {
         [
             json!({"TimeGenerated": "2026-05-21T13:31:00Z", "Computer": "web-1"}),
             json!({"TimeGenerated": "2026-05-21T13:32:00Z", "Computer": "web-2"}),
-            json!({"Account": "alice"}),
+            json!({"Account": "alice", "Claims": STEPS}),
         ]
     );
     for row in &rows {

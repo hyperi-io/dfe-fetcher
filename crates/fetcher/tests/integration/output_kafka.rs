@@ -228,8 +228,7 @@ async fn an_autoparsed_tail_lands_a_format_hit_in_kafka_as_its_fields() {
     let shape = FileShape::from_instance(&instance, "fw", &lease).unwrap();
     let store = dfe_fetcher::cursor::file::FileCursorStore::new(
         dir.path().join("cursors").to_str().unwrap(),
-    )
-    .unwrap();
+    );
     let driver = Driver::new(DriverParts {
         shape: Box::new(shape),
         connection_id: "fw".into(),
@@ -254,7 +253,7 @@ async fn an_autoparsed_tail_lands_a_format_hit_in_kafka_as_its_fields() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    driver.shape().stop().await;
+    driver.stop().await;
     assert_eq!(tailed, 2, "both lines tailed");
 
     let hit = |r: &Value| r["device_vendor"] == "Acme" && r.get("line").is_none();

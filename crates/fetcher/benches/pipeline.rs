@@ -169,7 +169,7 @@ fn bench_cel_filter_evaluation(c: &mut Criterion) {
 fn bench_file_cursor_set_get(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let tmp_dir = tempfile::TempDir::new().expect("temp dir");
-    let store = FileCursorStore::new(tmp_dir.path().to_str().expect("path")).expect("cursor store");
+    let store = FileCursorStore::new(tmp_dir.path().to_str().expect("path"));
 
     let cursor = CursorValue {
         cursor_key: "bench.cursor".to_string(),
@@ -177,6 +177,7 @@ fn bench_file_cursor_set_get(c: &mut Criterion) {
         last_fetch_records: 42,
         updated_at: chrono::Utc::now(),
         api_cursor: None,
+        units: std::collections::BTreeMap::new(),
         version: 1,
     };
 

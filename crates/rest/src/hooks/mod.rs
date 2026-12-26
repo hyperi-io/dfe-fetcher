@@ -22,6 +22,7 @@ mod cloudtrail_event;
 mod cloudwatch_logs;
 mod cloudwatch_metrics;
 mod columnar_table;
+mod config_evaluation;
 mod event_time;
 mod go_module_aggregate;
 mod pubsub_message;
@@ -61,6 +62,10 @@ pub enum RowBuilder {
     PubsubMessage,
     /// A CloudTrail `LookupEvents` record lifted out to the event it carries.
     CloudtrailEvent,
+    /// An AWS Config rule, dropped when a service made it.
+    ConfigRule,
+    /// An AWS Config evaluation with the rule the batch asked about on it.
+    ConfigEvaluation,
     /// A row's event time, from the field the unit's `time_field` var names,
     /// also stamped as the `timestamp` the common header reads.
     EventTime,
@@ -78,6 +83,8 @@ impl RowBuilder {
             RowBuilderKind::WrapNonObject => RowBuilder::WrapNonObject,
             RowBuilderKind::PubsubMessage => RowBuilder::PubsubMessage,
             RowBuilderKind::CloudtrailEvent => RowBuilder::CloudtrailEvent,
+            RowBuilderKind::ConfigRule => RowBuilder::ConfigRule,
+            RowBuilderKind::ConfigEvaluation => RowBuilder::ConfigEvaluation,
             RowBuilderKind::EventTime => RowBuilder::EventTime,
         })
     }
@@ -88,7 +95,7 @@ impl RowBuilder {
     ///
     /// Returns [`dfe_fetcher_core::error::Error::Decode`] when the row does
     /// not have the shape the builder expects, or the builder is a fold.
-    pub fn expand(self, row: &[u8], ctx: &TemplateCtx) -> Result<Vec<Bytes>> {
+    pub fn expand(self, row: &Bytes, ctx: &TemplateCtx) -> Result<Vec<Bytes>> {
         match self {
             RowBuilder::ColumnarTable => columnar_table::expand(row),
             RowBuilder::CloudwatchLogs => cloudwatch_logs::expand(row, ctx),
@@ -96,6 +103,8 @@ impl RowBuilder {
             RowBuilder::WrapNonObject => wrap_non_object::expand(row),
             RowBuilder::PubsubMessage => pubsub_message::expand(row, ctx),
             RowBuilder::CloudtrailEvent => cloudtrail_event::expand(row),
+            RowBuilder::ConfigRule => config_evaluation::rule(row),
+            RowBuilder::ConfigEvaluation => config_evaluation::evaluation(row, ctx),
             RowBuilder::EventTime => event_time::expand(row, ctx),
             RowBuilder::GoModuleAggregate => Err(dfe_fetcher_core::error::Error::Decode(
                 "go_module_aggregate folds a key's rows; name it under `fold`".into(),
@@ -119,6 +128,8 @@ impl RowBuilder {
             | RowBuilder::WrapNonObject
             | RowBuilder::PubsubMessage
             | RowBuilder::CloudtrailEvent
+            | RowBuilder::ConfigRule
+            | RowBuilder::ConfigEvaluation
             | RowBuilder::EventTime => Err(dfe_fetcher_core::error::Error::Decode(
                 "the builder expands rows one at a time and folds nothing".into(),
             )),
@@ -141,12 +152,17 @@ impl RowBuilder {
             | RowBuilder::WrapNonObject
             | RowBuilder::PubsubMessage
             | RowBuilder::CloudtrailEvent
+            | RowBuilder::ConfigRule
+            | RowBuilder::ConfigEvaluation
             | RowBuilder::EventTime => Ok(ids.to_vec()),
         }
     }
 
     /// Every row of a framed stream, expanded in order against `ctx`.
     pub fn expand_stream(self, rows: RowBytes<'_>, ctx: TemplateCtx) -> RowBytes<'_> {
+        if self == RowBuilder::ConfigEvaluation {
+            return config_evaluation::evaluations(rows, &ctx);
+        }
         rows.map(move |row| row.and_then(|row| self.expand(&row, &ctx)))
             .flat_map(|expanded| match expanded {
                 Ok(rows) => futures::stream::iter(rows.into_iter().map(Ok)).boxed(),

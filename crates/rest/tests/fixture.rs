@@ -60,12 +60,12 @@ fn shape(fixture: &common::Fixture, profile_yaml: &str, instance_yaml: &str) -> 
     .unwrap_or_else(|e| panic!("bind failed: {e}"))
 }
 
-/// Every row of one unit's tick, marks included.
-async fn fetch_rows(
+/// The rows one unit's tick yields, marks included, and what ended it early.
+async fn read_rows(
     shape: &RestShape,
     unit: &str,
     window: Option<&FetchWindow>,
-) -> Result<Vec<Row>, Error> {
+) -> (Vec<Row>, Option<Error>) {
     let spec = shape
         .units()
         .iter()
@@ -81,9 +81,24 @@ async fn fetch_rows(
     let mut rows = shape.rows(tick);
     let mut out = Vec::new();
     while let Some(row) = rows.next().await {
-        out.push(row?);
+        match row {
+            Ok(row) => out.push(row),
+            Err(e) => return (out, Some(e)),
+        }
     }
-    Ok(out)
+    (out, None)
+}
+
+/// Every row of one unit's tick, marks included.
+async fn fetch_rows(
+    shape: &RestShape,
+    unit: &str,
+    window: Option<&FetchWindow>,
+) -> Result<Vec<Row>, Error> {
+    match read_rows(shape, unit, window).await {
+        (rows, None) => Ok(rows),
+        (_, Some(e)) => Err(e),
+    }
 }
 
 async fn fetch(
@@ -302,7 +317,7 @@ async fn the_page_ceiling_fails_a_windowed_unit_and_a_dump() {
         .await
         .expect_err("three pages under a ceiling of two");
     assert!(
-        matches!(err, Error::PageCeiling { ref unit, ceiling: "max_pages", limit: 2 } if unit == "events"),
+        matches!(err, Error::PageCeiling { ref unit, ceiling: "max_pages", limit: 2, windowed: true } if unit == "events"),
         "{err}"
     );
     assert_eq!(err.api_error_code(), "page_ceiling");
@@ -316,7 +331,7 @@ async fn the_page_ceiling_fails_a_windowed_unit_and_a_dump() {
         .await
         .expect_err("a dump with a page past the ceiling is not a complete snapshot");
     assert!(
-        matches!(err, Error::PageCeiling { ref unit, ceiling: "max_pages", limit: 2 } if unit == "store"),
+        matches!(err, Error::PageCeiling { ref unit, ceiling: "max_pages", limit: 2, windowed: false } if unit == "store"),
         "{err}"
     );
 }
@@ -348,7 +363,7 @@ async fn a_manifest_item_cap_fails_a_windowed_unit_and_a_dump_rather_than_skip_i
             .await
             .expect_err("four items listed under a cap of two");
         assert!(
-            matches!(err, Error::PageCeiling { unit: ref u, ceiling: "max_items", limit: 2 } if u == unit),
+            matches!(err, Error::PageCeiling { unit: ref u, ceiling: "max_items", limit: 2, .. } if u == unit),
             "{unit}: {err}"
         );
     }
@@ -388,6 +403,44 @@ async fn a_manifest_item_cap_fails_a_windowed_unit_and_a_dump_rather_than_skip_i
         blobs_read,
         "no item is fetched from a listing not read whole"
     );
+}
+
+/// `resume` is refused where a listing could not carry on from the unit's one
+/// item checkpoint, and on a dump, which would close on part of its store.
+#[tokio::test]
+async fn a_resume_the_checkpoint_cannot_carry_is_refused_at_bind() {
+    let fx = common::start().await;
+    let p = format!(
+        "{PLAIN}endpoints:\n  - unit: files\n    path: /manifest/list\n    query: {{ after: \"{{{{ checkpoint.key }}}}\" }}\n    rows: {{ decoder: json_array }}\n    construct:\n      manifest:\n        item_request: {{ path: \"/manifest/blob/{{{{ item.id }}}}\" }}\n        rows: {{ decoder: json_array }}\n        key: \"{{{{ item.id }}}}\"\n        position: \"{{{{ item.created }}}}\"\n        resume: true\n"
+    );
+    let mark = "        key: \"{{ item.id }}\"\n        position: \"{{ item.created }}\"\n";
+    for (case, from, to) in [
+        ("as it stands", "", ""),
+        ("no mark", mark, ""),
+        ("no checkpoint read", "{{ checkpoint.key }}", "x"),
+        (
+            "a keyset",
+            "    construct:\n",
+            "    construct:\n      keyset: { from: \"{{ ['a'] }}\" }\n",
+        ),
+        ("a dump", "    path:", "    shape: dump\n    path:"),
+    ] {
+        assert!(p.contains(from), "{case}");
+        let bound = RestShape::from_instance(
+            &profile(&p.replacen(from, to, 1)),
+            &instance(&fx, BEARER_INSTANCE),
+            "conn",
+            reqwest::Client::new(),
+            &exchange(),
+        );
+        match bound {
+            Ok(_) => assert_eq!(case, "as it stands"),
+            Err(e) => assert!(
+                case != "as it stands" && e.to_string().contains("resume needs"),
+                "{case}: {e}"
+            ),
+        }
+    }
 }
 
 /// The page sequence is LAZY: page N+1 is requested only once the driver has
@@ -2208,6 +2261,93 @@ async fn a_lookup_batch_follows_its_own_pages_and_the_builder_joins_them() {
     );
 }
 
+/// The WARN lines the shape logs, each as its fields.
+#[derive(Clone, Default)]
+struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::field::Visit for Warnings {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let mut lines = self.0.lock().unwrap();
+        let line = lines.last_mut().unwrap();
+        line.push_str(&format!("{}={value:?} ", field.name()));
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        *meta.level() == tracing::Level::WARN && meta.target() == "dfe_fetcher_rest::shape"
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.0.lock().unwrap().push(String::new());
+        event.record(&mut self.clone());
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A lookup cut at its page ceiling on a unit that reads no window warns once
+/// a batch, naming it, and fails the unit once every batch is read. A unit that
+/// reads one can't pass over a refused lookup, because its next window starts
+/// past the rows.
+#[tokio::test]
+async fn a_lookup_cut_at_its_page_ceiling_fails_after_the_other_batches() {
+    let warnings = Warnings::default();
+    let _guard = tracing::subscriber::set_default(warnings.clone());
+    let fx = common::start().await;
+    let p = format!(
+        "{PLAIN}retry: {{ retry_non_idempotent: true }}\nvars: {{ stat: Maximum }}\nendpoints:\n  - unit: metrics\n    method: POST\n    path: /metrics/list\n    body: {{ Namespace: AWS/EC2 }}\n    rows: {{ decoder: json_at, at: /Metrics }}\n    construct:\n      lookup:\n        batch: 1\n        request:\n          path: /metrics/data\n          body: {{ MetricDataQueries: \"{{{{ ids }}}}\" }}\n        rows: {{ decoder: document, builder: cloudwatch_metrics }}\n        paginate: {{ strategy: cursor, from: \"body:/NextToken\", into: \"body:/NextToken\" }}\n        max_pages: 1\n        skip_refused: {{ status: 404, body_contains: gone, name: \"{{{{ ids[0].MetricName }}}}\" }}\n"
+    );
+    let i = "profile: x\ntopic: t\nauth: { mode: none }\n";
+    let s = shape(&fx, &p, i);
+    let (rows, error) = read_rows(&s, "metrics", None).await;
+    let rows: Vec<Value> = rows
+        .iter()
+        .map(|row| serde_json::from_slice(&row.payload).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2, "the first page of each metric: {rows:?}");
+    let ceiling = Error::PageCeiling {
+        unit: "metrics".to_owned(),
+        ceiling: "max_pages",
+        limit: 1,
+        windowed: false,
+    };
+    assert_eq!(
+        error.map(|e| e.to_string()),
+        Some(ceiling.to_string()),
+        "no narrower window holds fewer of them"
+    );
+    assert_eq!(fx.requests_to("/metrics/data").len(), 2);
+    let warned = warnings.0.lock().unwrap().clone();
+    assert_eq!(warned.len(), 2, "{warned:?}");
+    for (line, row) in warned.iter().zip(&rows) {
+        let name = row["metric_name"].as_str().unwrap();
+        for part in [&format!("lookup={name} "), "unit=metrics ", "max_pages=1 "] {
+            assert!(line.contains(part), "{part} in {line}");
+        }
+    }
+
+    let windowed = p.replace(
+        "body: { MetricDataQueries",
+        "body: { StartTime: \"{{ int(window.start) }}\", MetricDataQueries",
+    );
+    let bound = RestShape::from_instance(
+        &profile(&windowed.replace("vars:", "window: { format: epoch_secs }\nvars:")),
+        &instance(&fx, i),
+        "conn",
+        reqwest::Client::new(),
+        &exchange(),
+    );
+    let Err(error) = bound else {
+        panic!("a windowed unit passes over a refused lookup");
+    };
+    assert!(error.to_string().contains("skip_refused"), "{error}");
+}
+
 /// The profile's base URL is rendered per unit, so a unit var may pick
 /// the host path, and a SigV4 unit's scope follows its own vars.
 #[tokio::test]
@@ -2550,6 +2690,28 @@ async fn an_instance_unit_runs_an_endpoint_under_its_own_name_and_topic() {
     assert_eq!(fx.paths(), ["/keyed/alpha", "/keyed/beta"]);
 }
 
+/// The provider's text in a manifest or keyset refusal is quoted short.
+#[tokio::test]
+async fn a_refused_manifest_item_or_key_list_is_quoted_short() {
+    let fx = common::start().await;
+    let manifest = format!(
+        "{PLAIN}vars: {{ long: \"\" }}\nendpoints:\n  - unit: files\n    path: /manifest/list\n    rows: {{ decoder: json_array }}\n    construct:\n      manifest:\n        item_request: {{ path: \"/manifest/blob/{{{{ item.id }}}}\" }}\n        rows: {{ decoder: json_array }}\n        key: \"{{{{ item.id }}}}\"\n        position: \"{{{{ vars.long }}}}\"\n"
+    );
+    let instance = format!(
+        "profile: x\ntopic: t\nauth: {{ mode: none }}\nvars: {{ long: {} }}\n",
+        "y".repeat(100_000)
+    );
+    let error = fetch(&shape(&fx, &manifest, &instance), "files", None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("yyyy") && error.len() < 400,
+        "{}",
+        error.len()
+    );
+}
+
 /// A lister unit (the S3 backend): the signed listing walked on its
 /// continuation token, the objects newer than the cutoff (the window's
 /// start on a first tick, the checkpoint after) read oldest first, each
@@ -2671,6 +2833,14 @@ async fn a_lister_unit_lists_after_its_checkpoint_and_reads_each_object_in_time_
         1,
         "an object at or before the checkpoint is not read again"
     );
+
+    // A cap that leaves objects behind says so, and the unit's window stays.
+    let capped = shape(&fx, &p.replace("max_items: 1000", "max_items: 1"), i);
+    for (shape, cut) in [(&capped, 1), (&s, 0)] {
+        let rows = fetch_rows(shape, "objects", None).await.unwrap();
+        let caps = rows.iter().filter(|r| r.mark == Some(Mark::Capped));
+        assert_eq!(caps.count(), cut);
+    }
 }
 
 /// A queue unit (the Pub/Sub pull): each pulled message's last row carries
@@ -2995,15 +3165,16 @@ async fn an_exposed_credential_field_permits_the_host_it_names() {
     );
 }
 
-/// One tick of a lister unit from `checkpoint`: the objects read, and the
-/// checkpoint the driver would fold from their marks.
+/// One tick of a lister unit over `window` from `checkpoint`: the objects
+/// read, and the checkpoint the driver would fold from their marks.
 async fn lister_tick(
     shape: &RestShape,
+    window: Option<&FetchWindow>,
     checkpoint: Option<dfe_fetcher_core::CheckpointValue>,
 ) -> (Vec<String>, Option<dfe_fetcher_core::CheckpointValue>) {
     let spec = shape.units()[0].clone();
     let tick = TickCtx {
-        window: None,
+        window,
         connection_id: "conn",
         unit: &spec,
         checkpoint: checkpoint.as_ref(),
@@ -3013,9 +3184,12 @@ async fn lister_tick(
     let mut rows = shape.rows(tick);
     while let Some(row) = rows.next().await {
         let row = row.unwrap();
-        let value: Value = serde_json::from_slice(&row.payload).unwrap();
-        read.push(value["object"].as_str().unwrap().to_owned());
-        if let Some(mark) = row.mark {
+        if !row.is_mark_only() {
+            let value: Value = serde_json::from_slice(&row.payload).unwrap();
+            read.push(value["object"].as_str().unwrap().to_owned());
+        }
+        // The driver keeps the unit's window for a cap and folds the rest.
+        if let Some(mark) = row.mark.filter(|mark| *mark != Mark::Capped) {
             fold.fold(mark);
         }
     }
@@ -3039,14 +3213,29 @@ async fn an_object_from_a_multipart_upload_is_read_not_skipped() {
             "refused",
             vec![vec![], vec![], vec!["old.jsonl", "newer.jsonl"]],
         ),
+        // One object a tick, and the oldest holds no rows.
+        ("blank", vec![vec![], vec![], vec!["newer.jsonl"]]),
     ] {
+        let p = if bucket == "blank" {
+            format!("{p}        max_items: 1\n")
+        } else {
+            p.to_owned()
+        };
         let i = format!(
             "profile: x\ntopic: t\nauth: {{ mode: sigv4, access_key_id: AKIATEST, secret_access_key: sekrit }}\nvars: {{ bucket: {bucket} }}\n"
         );
-        let s = shape(&fx, p, &i);
+        let s = shape(&fx, &p, &i);
         let mut checkpoint = None;
         for (n, want) in ticks.iter().enumerate() {
-            let (read, next) = lister_tick(&s, checkpoint).await;
+            // The scheduler's window moves on after a tick that read nothing.
+            let now = chrono::Utc::now();
+            let start = if n == 0 {
+                now - chrono::Duration::days(3650)
+            } else {
+                now
+            };
+            let window = FetchWindow { start, end: now };
+            let (read, next) = lister_tick(&s, Some(&window), checkpoint).await;
             assert_eq!(&read, want, "{bucket}: tick {n}");
             checkpoint = next;
         }

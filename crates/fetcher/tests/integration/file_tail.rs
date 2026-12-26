@@ -132,7 +132,9 @@ fn append(path: &Path, lines: &[&str]) {
 }
 
 fn cursor_store(dir: &Path) -> Arc<dyn CursorStore> {
-    Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(dir.to_str().unwrap()).unwrap())
+    Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.to_str().unwrap(),
+    ))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -192,7 +194,7 @@ async fn tailed_lines_land_incrementally_and_offsets_are_committed_after_the_ack
         .collect();
     assert_eq!(ns, [1, 2, 3, 4]);
     assert_eq!(frames[0].1["_source_fetcher"], "app.logs");
-    d.shape().stop().await;
+    d.stop().await;
 }
 
 /// A cursor store whose next write fails once, so a tick fails AFTER its
@@ -302,7 +304,7 @@ async fn a_failed_tick_loses_no_lines_on_the_next_tick_of_the_same_driver() {
         panic!("line offsets");
     };
     assert_eq!(files[0].1, 32, "offset just past the fourth line");
-    d.shape().stop().await;
+    d.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -321,7 +323,7 @@ async fn a_restart_resumes_from_the_committed_offsets_and_a_rotation_loses_nothi
     let first_shape = FileShape::from_instance(&instance, "app", &lease).unwrap();
     let first = driver(&h, first_shape, Arc::clone(&store));
     assert_eq!(first.run_tick(None).await.expect("tick 1").rows, 2);
-    first.shape().stop().await;
+    first.stop().await;
     drop(first);
 
     // Rotate while nothing is running, then restart over the same store and
@@ -338,7 +340,7 @@ async fn a_restart_resumes_from_the_committed_offsets_and_a_rotation_loses_nothi
         "the rotated file's tail and the new file's start"
     );
     assert_eq!(second.run_tick(None).await.expect("tick 3").rows, 0);
-    second.shape().stop().await;
+    second.stop().await;
 
     let frames = landed(&h.transport).await;
     let mut texts: Vec<String> = frames.iter().map(|(_, v)| v.to_string()).collect();
@@ -425,7 +427,7 @@ async fn an_autoparsed_tail_lands_the_lines_a_format_takes_as_their_fields() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        d.shape().stop().await;
+        d.stop().await;
         let frames = landed(&h.transport).await;
         assert_eq!(frames.len(), 2, "{decoder} {block}: {frames:?}");
         for ((_, row), (field, value)) in frames.iter().zip(want) {
@@ -460,13 +462,13 @@ async fn a_tail_with_no_data_dir_checkpoints_under_the_cursor_directory() {
     let d = driver(&h, shape, Arc::clone(&store));
 
     assert_eq!(d.run_tick(None).await.expect("tick 1").rows, 2);
-    d.shape().stop().await;
+    d.stop().await;
+    let file = cursors.join("inst.app.logs.tail").join("checkpoints.json");
+    let saved = std::fs::read_to_string(&file)
+        .expect("the tailer's checkpoint file is under the cursor directory");
     assert!(
-        cursors
-            .join("inst.app.logs.tail")
-            .join("checkpoints.json")
-            .is_file(),
-        "the tailer's checkpoint file is under the cursor directory"
+        saved.contains("\"position\":16"),
+        "it holds the committed tick: {saved}"
     );
     assert!(
         cursors.join("inst.app.logs.cursor.json").is_file(),

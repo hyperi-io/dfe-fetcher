@@ -69,6 +69,7 @@ pub(crate) mod logged {
         level: tracing::Level,
         target: &'static str,
         count: Arc<AtomicU64>,
+        last: Arc<parking_lot::Mutex<String>>,
     }
 
     impl Events {
@@ -77,11 +78,26 @@ pub(crate) mod logged {
                 level,
                 target,
                 count: Arc::default(),
+                last: Arc::default(),
             }
+        }
+
+        /// The last event's fields, each as `name=value`.
+        pub(crate) fn last(&self) -> String {
+            self.last.lock().clone()
         }
 
         pub(crate) fn count(&self) -> u64 {
             self.count.load(Ordering::Relaxed)
+        }
+    }
+
+    struct Fields(String);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, "{}={value:?} ", field.name());
         }
     }
 
@@ -98,6 +114,9 @@ pub(crate) mod logged {
             let meta = event.metadata();
             if *meta.level() == self.level && meta.target() == self.target {
                 self.count.fetch_add(1, Ordering::Relaxed);
+                let mut text = Fields(String::new());
+                event.record(&mut text);
+                *self.last.lock() = text.0;
             }
         }
         fn enter(&self, _: &tracing::span::Id) {}

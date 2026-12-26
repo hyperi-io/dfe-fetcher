@@ -63,6 +63,7 @@ use scalo::SensitiveString;
 use scalo::auth::{
     AuthError, BasicPlacement, Cached, ClientCredentials, Credential, CredentialSource, Exchange,
     HeaderPlacement, MetadataServer, Placement, QueryPlacement, TokenPost, TokenReading,
+    endpoint_name,
 };
 use scalo::http_client::{RequestSigner, SignError, Unsigned};
 use scalo::response_body::read_capped;
@@ -71,7 +72,7 @@ use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 use dfe_fetcher_core::error::{Error, Result};
-use dfe_fetcher_core::secret::{ResolveSecret, ScaloSecrets, Secret as SecretCell};
+pub use dfe_fetcher_core::secret::Secret;
 
 use crate::profile::template::{Template, TemplateCtx};
 use crate::profile::{
@@ -94,9 +95,6 @@ const CLIENT_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type
 /// A credential acquisition's own result: scalo's error rather than the
 /// framework's, so a refusal keeps its status all the way to the executor.
 type Acquired<T> = std::result::Result<T, AuthError>;
-
-/// A credential spec resolved on first use.
-pub type Secret = SecretCell<ScaloSecrets>;
 
 /// A failure the fetcher raised on its way into a credential acquisition.
 ///
@@ -125,17 +123,14 @@ fn acquisition_error(error: AuthError) -> Error {
 /// pointer clone. A spec that does not resolve is tried again by the next
 /// request rather than answered from the last refusal, because the cell holds
 /// values and not failures and the resolver is local.
-///
-/// The resolver stays core's type parameter, defaulted to this crate's, so a
-/// test can count how often a spec is read from its store.
 #[derive(Debug)]
-struct Resolved<R = ScaloSecrets> {
-    spec: SecretCell<R>,
+struct Resolved {
+    spec: Secret,
     credential: OnceCell<Arc<Credential>>,
 }
 
-impl<R: ResolveSecret> Resolved<R> {
-    fn new(spec: SecretCell<R>) -> Arc<Self> {
+impl Resolved {
+    fn new(spec: Secret) -> Arc<Self> {
         Arc::new(Self {
             spec,
             credential: OnceCell::new(),
@@ -143,7 +138,7 @@ impl<R: ResolveSecret> Resolved<R> {
     }
 }
 
-impl<R: ResolveSecret> CredentialSource for Resolved<R> {
+impl CredentialSource for Resolved {
     async fn credential(&self) -> Acquired<Arc<Credential>> {
         self.credential
             .get_or_try_init(|| async {
@@ -251,11 +246,11 @@ fn basic_username_issue(username: &str) -> Option<String> {
 /// One piece of a composed credential value: text the profile wrote, or a
 /// resolved credential substituted for its name.
 #[derive(Debug)]
-enum ComposedPart<R = ScaloSecrets> {
+enum ComposedPart {
     /// Literal text the profile wrote.
     Text(Box<str>),
     /// The credential substituted here.
-    Credential(Arc<Resolved<R>>),
+    Credential(Arc<Resolved>),
 }
 
 /// One piece of a composed value with its credential in hand, so the value can
@@ -286,12 +281,12 @@ impl Piece<'_> {
 /// credential, so no context reaches the value and no expression runs over a
 /// secret.
 #[derive(Debug)]
-struct Composed<R = ScaloSecrets> {
-    parts: Vec<ComposedPart<R>>,
+struct Composed {
+    parts: Vec<ComposedPart>,
     value: OnceCell<Arc<Credential>>,
 }
 
-impl<R: ResolveSecret> CredentialSource for Composed<R> {
+impl CredentialSource for Composed {
     async fn credential(&self) -> Acquired<Arc<Credential>> {
         self.value
             .get_or_try_init(|| async {
@@ -325,14 +320,14 @@ impl<R: ResolveSecret> CredentialSource for Composed<R> {
 /// What one placement of the `credentials` mode puts on the request: a resolved
 /// spec, or several composed into one value.
 #[derive(Debug)]
-enum Sourced<R = ScaloSecrets> {
+enum Sourced {
     /// One named credential, as it resolved.
-    One(Arc<Resolved<R>>),
+    One(Arc<Resolved>),
     /// Several, composed into one value by the profile's placement.
-    Composed(Arc<Composed<R>>),
+    Composed(Arc<Composed>),
 }
 
-impl<R: ResolveSecret> CredentialSource for Sourced<R> {
+impl CredentialSource for Sourced {
     async fn credential(&self) -> Acquired<Arc<Credential>> {
         match self {
             Sourced::One(source) => source.credential().await,
@@ -349,12 +344,12 @@ impl<R: ResolveSecret> CredentialSource for Sourced<R> {
 /// placement that reads it, so a credential carried in two places -- or composed
 /// into a value and also placed on its own -- resolves once.
 #[derive(Debug)]
-pub struct Credentials<R = ScaloSecrets> {
-    placements: Vec<Placement<Sourced<R>>>,
-    named: Vec<Arc<Resolved<R>>>,
+pub struct Credentials {
+    placements: Vec<Placement<Sourced>>,
+    named: Vec<Arc<Resolved>>,
 }
 
-impl<R: ResolveSecret> Credentials<R> {
+impl Credentials {
     /// Resolve every named spec without sending a request; a composed value is
     /// composed from these, so the composing itself cannot fail. What no probe
     /// reaches is scalo's own header-value check, which a resolved credential
@@ -457,22 +452,6 @@ impl fmt::Debug for OAuth2Client {
             .field("scope", &self.scope)
             .finish_non_exhaustive()
     }
-}
-
-/// A token endpoint as a render may name it: scheme, host, port and path. The
-/// query and any userinfo are dropped, because a provider that wants its
-/// credential in the URL puts it in one of them.
-fn endpoint_name(url: &str) -> String {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return "an unparseable endpoint".to_owned();
-    };
-    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-    format!(
-        "{}://{}{port}{}",
-        parsed.scheme(),
-        parsed.host_str().unwrap_or_default(),
-        parsed.path()
-    )
 }
 
 impl OAuth2Client {
@@ -1520,6 +1499,8 @@ impl reqsign::HttpSend for StsClient {
                 &Unsigned,
             )
             .await
+            // reqsign reports a failed send in its own words and drops the source.
+            .inspect_err(|e| tracing::warn!(error = %e, "the STS AssumeRole request failed"))
             .map_err(|e| reqsign::Error::unexpected("STS request failed").with_source(e))?;
         let mut answer = http::Response::new(bytes::Bytes::new());
         *answer.status_mut() = response.status();
@@ -1745,7 +1726,7 @@ fn parse_aws_credentials(json: &str) -> Result<(String, SensitiveString)> {
 /// value decides the identity the token acts as -- a domain-wide-delegation
 /// `sub` -- that is one unit's data fetched as another unit's principal, so the
 /// template is refused rather than documented.
-const PER_UNIT_NAMES: [&str; 5] = ["unit", "window", "page", "key", "item"];
+const PER_UNIT_NAMES: [&str; 6] = ["unit", "window", "page", "key", "item", "checkpoint"];
 
 /// Render a credential template against the instance's context, at bind.
 ///
@@ -1801,19 +1782,19 @@ fn compile_at_bind(field: &str, template: &str) -> Result<Template> {
 ///
 /// Returns [`Error::Config`] naming the field when the instance supplies no
 /// credential of that name.
-fn named_credential<'a, R: ResolveSecret>(
-    named: &mut std::collections::BTreeMap<&'a str, Arc<Resolved<R>>>,
+fn named_credential<'a>(
+    named: &mut std::collections::BTreeMap<&'a str, Arc<Resolved>>,
     identity: &'a InstanceAuth,
     name: &str,
     field: &str,
-) -> Result<Arc<Resolved<R>>> {
+) -> Result<Arc<Resolved>> {
     let (key, spec) = identity.credentials.get_key_value(name).ok_or_else(|| {
         Error::Config(format!(
             "{field}: the instance supplies no credential `{name}`"
         ))
     })?;
     Ok(Arc::clone(named.entry(key.as_str()).or_insert_with(|| {
-        Resolved::new(SecretCell::new(spec.clone()))
+        Resolved::new(Secret::new(spec.clone()))
     })))
 }
 
@@ -1827,10 +1808,7 @@ fn named_credential<'a, R: ResolveSecret>(
 /// reading a credential the instance does not supply. A typed block binds a
 /// shipped profile without validating it, so this is where that profile's
 /// placements are refused.
-fn build_credentials<R: ResolveSecret>(
-    spec: &AuthSpec,
-    identity: &InstanceAuth,
-) -> Result<Credentials<R>> {
+fn build_credentials(spec: &AuthSpec, identity: &InstanceAuth) -> Result<Credentials> {
     if let Some(issue) = crate::profile::credential_placement_issues(&spec.credentials)
         .into_iter()
         .next()
@@ -2521,7 +2499,7 @@ impl CredentialSource for Minting<'_> {
 /// The error travels whole as the cause so [`credential_error`] hands back the
 /// same one the scheme raised, rather than a status flattened into a string.
 /// Nothing here marks a failure worth signing again: the TICK is the retry unit,
-/// because the scheduler runs a failed tick over the same window, and a second
+/// because the scheduler runs a failed unit over the same window, and a second
 /// backoff inside one request would only lengthen how long one mint holds a
 /// mode's renewal gate.
 fn signing_failure(error: Error) -> SignError {
@@ -2655,20 +2633,6 @@ mod tests {
                 .map(|(name, spec)| ((*name).to_owned(), SensitiveString::from(*spec)))
                 .collect(),
             ..InstanceAuth::default()
-        }
-    }
-
-    /// Every spec the counting resolver has been asked for.
-    static READS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-    /// Resolves a spec to its own text and records the read, so a test can count
-    /// what a store is asked for rather than inspect how a source is held.
-    struct Counting;
-
-    impl ResolveSecret for Counting {
-        fn resolve(spec: &str) -> impl Future<Output = Result<SensitiveString>> + Send {
-            READS.lock().expect("the read log").push(spec.to_owned());
-            std::future::ready(Ok(SensitiveString::from(spec)))
         }
     }
 
@@ -3397,13 +3361,9 @@ mod tests {
         );
     }
 
-    /// A profile that names the mode and spells no scheme signs what the mode's
-    /// old name signed: Duo's version 2, byte for byte the vector the preset
-    /// produces. An instance written against `duo_hmac` has no block to carry,
-    /// so this is the whole of its compatibility.
-    #[tokio::test]
-    async fn an_unspelled_scheme_signs_what_the_old_mode_name_signed() {
-        let mode = build(
+    #[test]
+    fn a_mode_with_no_scheme_is_not_built() {
+        let err = build(
             &spec(&[AuthKind::Signature]),
             &InstanceAuth {
                 mode: AuthKind::Signature,
@@ -3412,25 +3372,10 @@ mod tests {
                 ..InstanceAuth::default()
             },
         )
-        .unwrap();
-        let canonical = canonical_at_vector_date(signer(&mode), &duo_log_request());
-        assert_eq!(
-            canonical,
-            canonical_at_vector_date(
-                signer(&duo(SignaturePreset::DuoV2).unwrap()),
-                &duo_log_request()
-            )
-        );
-        assert_eq!(
-            hex::encode(
-                hmac_bytes(
-                    SignatureDigest::Sha1,
-                    DUO_SKEY.as_bytes(),
-                    canonical.as_bytes()
-                )
-                .unwrap()
-            ),
-            "4f57a877fdd9f8f60dc14e08802a887098e381b0"
+        .expect_err("there is nothing to sign");
+        assert!(
+            err.to_string().contains("auth.signature.canonical"),
+            "{err}"
         );
     }
 
@@ -3438,13 +3383,9 @@ mod tests {
     /// says so and a bind logs it -- whichever route selected version 2.
     #[test]
     fn a_sha1_scheme_names_itself_a_crypto_exemption() {
-        for scheme in [
-            SignaturePreset::DuoV2.spec(),
-            SignatureSpec::default().effective().into_owned(),
-        ] {
-            assert_eq!(scheme.digest, SignatureDigest::Sha1);
-            assert!(scheme.crypto_exemption().is_some(), "{scheme:?}");
-        }
+        let scheme = SignaturePreset::DuoV2.spec();
+        assert_eq!(scheme.digest, SignatureDigest::Sha1);
+        assert!(scheme.crypto_exemption().is_some(), "{scheme:?}");
         assert!(
             SignaturePreset::DuoV5.spec().crypto_exemption().is_none(),
             "version 5 takes no exemption"
@@ -3879,9 +3820,8 @@ mod tests {
                     .unwrap(),
             )
             .await;
-        let agreed = server.join().unwrap();
         assert!(answer.is_ok(), "{answer:?}");
-        assert_eq!(agreed, Some(rustls::NamedGroup::MLKEM1024));
+        assert_eq!(server.join().unwrap(), Some(rustls::NamedGroup::MLKEM1024));
     }
 
     #[tokio::test]
@@ -4142,18 +4082,19 @@ mod tests {
     fn a_credential_template_reading_a_per_unit_name_is_refused_when_the_instance_is_bound() {
         let mut jwt = spec(&[AuthKind::JwtBearer]);
         jwt.jwt_bearer.token_url = "https://idp.example/token".into();
-        jwt.jwt_bearer
-            .claims
-            .insert("sub".into(), "{{ unit.name }}@example.com".into());
         let mut id = identity(AuthKind::JwtBearer);
         id.private_key = Some("not-a-key".into());
-        let err = build(&jwt, &id).expect_err("the subject decides who the token acts as");
-        assert!(matches!(err, Error::Config(_)), "{err:?}");
-        assert!(
-            err.to_string().contains("auth.jwt_bearer.claims.sub"),
-            "{err}"
-        );
-        assert!(err.to_string().contains("only a unit supplies"), "{err}");
+        for per_unit in ["unit.name", "checkpoint.key"] {
+            let subject = format!("{{{{ {per_unit} }}}}@example.com");
+            jwt.jwt_bearer.claims.insert("sub".into(), subject);
+            let err = build(&jwt, &id).expect_err("the subject decides who the token acts as");
+            assert!(matches!(err, Error::Config(_)), "{err:?}");
+            assert!(
+                err.to_string().contains("auth.jwt_bearer.claims.sub"),
+                "{err}"
+            );
+            assert!(err.to_string().contains("only a unit supplies"), "{err}");
+        }
 
         // The endpoint of a minting mode is refused the same way.
         let mut oauth = spec(&[AuthKind::Oauth2ClientCredentials]);
@@ -4300,9 +4241,11 @@ mod tests {
 
     /// One name read by two placements is one resolved spec, so a credential
     /// placed on its own and also composed into a value with another is read
-    /// from its store once.
+    /// from its store once: a store changed in between is not seen.
     #[tokio::test]
     async fn a_credential_two_placements_read_is_resolved_once() {
+        let store = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(store.path(), "api-s3cr3t").unwrap();
         let mut both = spec(&[AuthKind::Credentials]);
         both.credentials = vec![
             placed_in("X-Api-Key", "api_key"),
@@ -4311,14 +4254,20 @@ mod tests {
                 "accessKey={{ credentials.api_key }};secretKey={{ credentials.secret_key }}",
             ),
         ];
-        let built: Credentials<Counting> = build_credentials(
+        let from_file = format!("file:{}", store.path().display());
+        let built = build_credentials(
             &both,
-            &credentials(&[("api_key", "api-s3cr3t"), ("secret_key", "secret-s3cr3t")]),
+            &credentials(&[
+                ("api_key", from_file.as_str()),
+                ("secret_key", "secret-s3cr3t"),
+            ]),
         )
         .unwrap();
 
         let mut req = request();
-        built.placements.sign(&mut req).await.unwrap();
+        built.placements[0].sign(&mut req).await.unwrap();
+        std::fs::write(store.path(), "rotated").unwrap();
+        built.placements[1].sign(&mut req).await.unwrap();
 
         assert_eq!(
             req.headers().get("x-api-key").unwrap().to_str().unwrap(),
@@ -4328,14 +4277,6 @@ mod tests {
             req.headers().get(AUTHORIZATION).unwrap().to_str().unwrap(),
             "accessKey=api-s3cr3t;secretKey=secret-s3cr3t"
         );
-        let reads = READS.lock().expect("the read log");
-        for spec in ["api-s3cr3t", "secret-s3cr3t"] {
-            assert_eq!(
-                reads.iter().filter(|read| read.as_str() == spec).count(),
-                1,
-                "read from its store once, however many placements carry it"
-            );
-        }
     }
 
     /// A typed block binds a shipped profile without validating it, so the mode

@@ -321,7 +321,7 @@ impl LineFramer {
         self
     }
 
-    /// Refuse a line longer than `max` bytes, its newline included.
+    /// Refuse a line longer than `max` bytes, not counting its `\n`.
     #[must_use]
     pub fn bounded(mut self, max: usize) -> Self {
         self.split = Split::new(StreamSplit::Lf, max);

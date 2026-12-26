@@ -77,8 +77,8 @@ pub enum Decoder {
     Xml(XmlConfig),
     /// A gzip member sequence inflated in front of the inner decoder.
     Gzip(Box<Decoder>),
-    /// The inner decoder's rows are JSON strings whose content is the row
-    /// (AWS Config's `Results`); each is unquoted.
+    /// The inner decoder's rows are JSON strings holding the row, and
+    /// each is unquoted.
     Quoted(Box<Decoder>),
 }
 

@@ -269,6 +269,37 @@ fn env_overrides_the_file_and_the_file_overrides_the_default() {
     assert_eq!(loaded.expect("config loads").kafka.client_id, "from-env");
 }
 
+/// One variable can list a source's services, as the setup guides show.
+#[test]
+fn an_env_value_lists_a_sources_services() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let path = minimal_config(&dir);
+    for (block, service) in [
+        ("onepassword", "signin_attempts"),
+        ("slack", "audit_logs"),
+        ("bitwarden", "events"),
+        ("crowdstrike", "alerts"),
+        ("duo", "authentication_logs"),
+        ("google_workspace", "login"),
+    ] {
+        let var = format!("DFE_FETCHER_SOURCES__{}__SERVICES", block.to_uppercase());
+        // SAFETY: test-only; set and removed inside this one locked test.
+        unsafe { std::env::set_var(&var, format!("[{{name={service}}}]")) };
+        let loaded = Config::load_from_file(&path);
+        unsafe { std::env::remove_var(&var) };
+        let config = serde_json::to_value(loaded.expect("config loads")).expect("serialises");
+        let services = at(&config, &format!("sources.{block}.services"));
+        assert_eq!(
+            services.and_then(|s| s.pointer("/0/name")),
+            Some(&serde_json::json!(service)),
+            "{var}"
+        );
+    }
+}
+
 /// An env var set to the empty string counts as unset.
 ///
 /// A deployment can declare an env var with no value behind it, so without
@@ -294,9 +325,9 @@ fn an_empty_env_value_is_not_a_setting() {
     );
 }
 
-/// An env value that reads as a number reaches a string field as written: a
-/// numeric secret or account id used to refuse startup with the value in the
-/// error. A value that fits no field is refused naming the key, not the value.
+/// An env value that reads as a number reaches a string field as written, as a
+/// numeric secret or account id must. A value that fits no field is refused
+/// naming the key, not the value.
 #[test]
 fn a_numeric_env_value_reaches_a_string_field_and_an_error_names_no_value() {
     let _guard = ENV_LOCK
@@ -489,9 +520,8 @@ fn no_sasl_block_means_no_sasl() {
 
 /// TLS with SASL off is the mTLS / server-cert shape and must select `ssl`.
 ///
-/// The protocol used to be chosen on `sasl.is_some()`, so a `sasl:` block with
-/// `enabled: false` next to `tls.enabled: true` left the connection on
-/// plaintext while the tls section was handed to a client that ignores it.
+/// A `sasl:` block with `enabled: false` beside `tls.enabled: true` must still
+/// select `ssl`.
 #[test]
 fn tls_without_sasl_selects_the_ssl_protocol() {
     let mut kafka = KafkaConfig::default();
@@ -513,26 +543,22 @@ fn tls_without_sasl_selects_the_ssl_protocol() {
     );
 }
 
-/// Every TLS key the `tls` sections replaced fails the load, naming the key to
-/// set: the fetcher's own `kafka.tls` keys and scalo's under `output`, so an old
-/// config never runs with its CA or client certificate dropped.
+/// A TLS key nothing reads fails the load by name, so a config never runs with
+/// its CA or client certificate dropped. scalo names the key that replaced one
+/// of its own.
 #[test]
-fn a_removed_tls_key_fails_the_load_naming_its_replacement() {
+fn a_tls_key_nothing_reads_fails_the_load() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     for (body, replacement) in [
         (
             "kafka:\n  tls:\n    ca_file: /ca.pem\n",
-            "ca_paths with trust: bundle",
+            "kafka.tls.ca_file",
         ),
         (
             "kafka:\n  tls:\n    cert_file: /c.pem\n",
-            "client_cert_path",
+            "kafka.tls.cert_file",
         ),
-        ("kafka:\n  tls:\n    key_file: /k.pem\n", "client_key_path"),
-        (
-            "kafka:\n  tls:\n    ca_file: null\n",
-            "ca_paths with trust: bundle",
-        ),
+        ("kafka:\n  tls:\n    key_file: null\n", "kafka.tls.key_file"),
         ("kafka:\n  tls:\n    ca_path: /ca.pem\n", "ca_paths"),
         (
             "output:\n  kafka:\n    ssl_ca_location: /ca.pem\n",
@@ -548,6 +574,108 @@ fn a_removed_tls_key_fails_the_load_naming_its_replacement() {
             .unwrap_or_else(|| panic!("loaded without error: {body}"))
             .to_string();
         assert!(error.contains(replacement), "{body}: {error}");
+    }
+}
+
+/// What nothing reads outside a named file: a `kafka.tls` key or variable stops
+/// the check, and any other passes it with one warning by the name it was set
+/// under. The keys scalo and the flat variables read are never warned of.
+#[test]
+fn a_key_nothing_reads_is_reported_wherever_it_was_set() {
+    let base = "kafka:\n  brokers: [broker:9092]\n";
+    let tls = "  tls:\n    ca_file: /ca.pem\n";
+    let settings = "settings.yaml";
+    for (file, body, var, passes, named) in [
+        (
+            settings,
+            format!("{base}{tls}"),
+            None,
+            false,
+            "`kafka.tls.ca_file`",
+        ),
+        (
+            settings,
+            base.to_owned(),
+            Some("DFE_FETCHER__KAFKA__TLS__CA_FILE"),
+            false,
+            "`DFE_FETCHER__KAFKA__TLS__CA_FILE`",
+        ),
+        (
+            "named.yaml",
+            base.to_owned(),
+            Some("DFE_FETCHER_KAFKA__TLS__CA_FILE"),
+            false,
+            "`DFE_FETCHER_KAFKA__TLS__CA_FILE`",
+        ),
+        (
+            settings,
+            format!("{base}sources:\n  okta:\n    tokn: 1\n"),
+            None,
+            true,
+            "`sources.okta.tokn`",
+        ),
+        (
+            settings,
+            format!("{base}schedular: {{}}\n"),
+            None,
+            true,
+            "`schedular`",
+        ),
+        (
+            settings,
+            base.to_owned(),
+            Some("DFE_FETCHER__SOURCES__OKTA__TOKN"),
+            true,
+            "`DFE_FETCHER__SOURCES__OKTA__TOKN`",
+        ),
+        (
+            settings,
+            format!("{base}log_level: info\nlogger:\n  level: info\n"),
+            Some("DFE_FETCHER_KAFKA_CLIENT_ID"),
+            true,
+            "",
+        ),
+    ] {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(dir.path().join(file), &body).expect("write the config");
+        // The child process inherits this process's env at spawn.
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-fetcher"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("DFE_FETCHER") {
+                command.env_remove(name);
+            }
+        }
+        if file != settings {
+            command.args(["--config", file]);
+        }
+        let out = command
+            .arg("config-check")
+            .current_dir(dir.path())
+            .envs(var.map(|var| (var, "s3cret")))
+            .output()
+            .expect("run config-check");
+        let report = String::from_utf8_lossy(&out.stderr);
+        let case = format!("{file} {body:?} {var:?}");
+        assert_eq!(out.status.success(), passes, "{case}:\n{report}");
+        let unknown: Vec<&str> = report.lines().filter(|l| l.contains("unknown ")).collect();
+        if named.is_empty() {
+            assert_eq!(unknown, [] as [&str; 0], "{case}");
+            continue;
+        }
+        for printed in [&report, &String::from_utf8_lossy(&out.stdout)] {
+            assert!(!printed.contains("s3cret"), "{case}:\n{printed}");
+        }
+        assert!(!unknown.is_empty(), "{case}:\n{report}");
+        assert!(
+            !passes || unknown.len() == 1,
+            "warned once, {case}:\n{report}"
+        );
+        for line in unknown {
+            assert!(line.contains(named), "{case}: {line}");
+        }
     }
 }
 
@@ -669,9 +797,10 @@ fn metrics_address_from_a_named_config_file_reaches_the_listener() {
         } else {
             command.env(named_by, &path);
         }
-        if let Some(address) = flat {
-            command.env("DFE_FETCHER_METRICS_ADDRESS", address);
-        }
+        match flat {
+            Some(address) => command.env("DFE_FETCHER_METRICS_ADDRESS", address),
+            None => command.env_remove("DFE_FETCHER_METRICS_ADDRESS"),
+        };
         let out = command
             .arg("config-check")
             .output()
@@ -733,7 +862,7 @@ const MISSPELT_SECTION: &str =
     "kafka:\n  brokers: [broker:9092]\nschedular:\n  default_interval_secs: 60\n";
 
 /// What the warning for [`MISSPELT_SECTION`] says.
-const MISSPELT_REPORT: &str = "unknown config section";
+const MISSPELT_REPORT: &str = "unknown config key";
 
 /// Neither command starts on a misspelt key inside a section, and both name it
 /// by its path.
@@ -750,7 +879,22 @@ fn a_misspelt_typed_key_stops_config_check_and_run() {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_dfe-fetcher"))
             .args(["--config", &path, "--metrics-addr", "127.0.0.1:0", command])
             .env("DFE_FETCHER_VERSION_CHECK__ENABLED", "false")
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                // `run` serves until it is told to stop, so one that starts is killed.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while child.try_wait()?.is_none() {
+                    if std::time::Instant::now() >= deadline {
+                        child.kill()?;
+                        child.wait()?;
+                        panic!("{command} started");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                child.wait_with_output()
+            })
             .unwrap_or_else(|e| panic!("run {command}: {e}"));
         let report = format!(
             "{}{}",

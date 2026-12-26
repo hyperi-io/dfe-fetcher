@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project:   dfe-fetcher
 # File:      scripts/pull-test-images.sh
-# Purpose:   Pull every container image the tests start, before any test runs
+# Purpose:   Ready the Docker daemon to start the tests' containers, before any test runs
 # Language:  Bash
 #
 # License:   BUSL-1.1
@@ -14,11 +14,15 @@
 
 set -euo pipefail
 
-IMAGES=(
+# scalo starts these two through its image mirror, Docker Hub itself when it is empty.
+MIRROR="${DEPLOYMENT__TEST_IMAGE_MIRROR-ghcr.io/hyperi-io/mirror}"
+MIRRORED=(
     # scalo transport::kafka::test_support::KAFKA_IMAGE, also the TLS broker's.
     "apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f"
     # scalo's TLS broker makes its certificates in this image.
     "alpine/openssl:3.5.10@sha256:397a274428e17bcddd5c4b3a9d8d7ae8c37fe478ccba90456c4e2354153f86b0"
+)
+IMAGES=(
     "openbao/openbao:2.6.1@sha256:5b2486ab0fb90bbc788cc345b0a08616dfb375873ee8be5df3a2fd4d378a67e0"
     "localstack/localstack:4.14@sha256:3ebc37595918b8accb852f8048fef2aff047d465167edd655528065b07bc364a"
     "clickhouse/clickhouse-server:26.8.66.20@sha256:c787699094569e879f7cb8e51145b75096785f7782eaca24aa88ddba19cb1fda"
@@ -27,6 +31,10 @@ IMAGES=(
     # The container extractor's e2e tests.
     "alpine:3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6"
 )
+
+for image in "${MIRRORED[@]}"; do
+    IMAGES+=("${MIRROR:+${MIRROR%/}/}${image}")
+done
 
 # Seconds to wait before the second, third and fourth attempt.
 BACKOFF=(5 15 45)
@@ -59,6 +67,9 @@ main() {
         echo "pull-test-images: pulling ${image}" >&2
         pull "${image}"
     done
+    # Docker creates no container until its disk has taken every pending write,
+    # and the build that just finished can leave gigabytes of them.
+    sync
 }
 
 main "$@"

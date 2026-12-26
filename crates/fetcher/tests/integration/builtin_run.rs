@@ -201,15 +201,11 @@ pub async fn run_checkpointed(
     built: &BuiltinInstance,
     window: Option<&FetchWindow>,
     checkpoints: Arc<dyn dfe_fetcher_core::CursorStore>,
-) -> (Result<(), String>, Vec<Landed>) {
+) -> (Result<dfe_fetcher_core::TickReport, String>, Vec<Landed>) {
     let h = harness(config);
     let outcome = async {
         let driver = driver_with(&h, built, Some(checkpoints))?;
-        driver
-            .run_tick(window)
-            .await
-            .map(drop)
-            .map_err(|e| e.to_string())
+        driver.run_tick(window).await.map_err(|e| e.to_string())
     }
     .await;
     (outcome, landed(&h.transport).await)

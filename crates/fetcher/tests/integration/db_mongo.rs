@@ -160,9 +160,9 @@ fn instance_yaml(uri: &str, database: &str, stores: &str) -> String {
 
 fn file_store() -> (tempfile::TempDir, Arc<dyn CursorStore>) {
     let dir = tempfile::TempDir::new().unwrap();
-    let store: Arc<dyn CursorStore> = Arc::new(
-        dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-    );
+    let store: Arc<dyn CursorStore> = Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().to_str().unwrap(),
+    ));
     (dir, store)
 }
 

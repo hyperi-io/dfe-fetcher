@@ -29,10 +29,8 @@
 //! and each pass that leaves records held counts one in
 //! `transport_backpressured_total{transport="output"}`. A batch still held
 //! after a few seconds gives up its tick's place under
-//! `scheduler.max_concurrent_fetches`, and a wait an output asks for is taken
-//! in place of the doubling one, up to the same ceiling. An intake that
-//! answers a waiting client sends once instead ([`Emitter::emit_once`]). A row
-//! enrichment refused (it opens as a JSON object the stamp cannot reach) is
+//! `scheduler.max_concurrent_fetches`. An intake that answers a waiting client
+//! sends once instead ([`Emitter::emit_once`]). A row enrichment refused (it opens as a JSON object the stamp cannot reach) is
 //! never sent: it is dead-lettered the same way, or dropped and counted under
 //! `{reason="unstampable"}`. A failure the transport reports for every record
 //! alike and that waiting does not clear (closed, authorisation refused) is
@@ -57,7 +55,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use scalo::backoff::Backoff;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use dfe_fetcher_core::batch::{Batch, Outbound, Tenancy};
 
@@ -76,13 +74,13 @@ const PERMIT_KEPT_FOR: Duration = Duration::from_secs(5);
 const SHUTDOWN_RESEND_FOR: Duration = Duration::from_secs(6);
 /// How long a batch is held before it is warned of, and the least time between two such warnings.
 const HELD_WARN_EVERY_MS: u64 = 30_000;
-/// Least time between two warnings of refused records dropped.
-const DROPPED_WARN_EVERY_MS: u64 = 10_000;
+/// Least time between two errors logged for refused records dropped.
+const DROPPED_LOG_EVERY_MS: u64 = 10_000;
 /// The dead-letter reason of a row enrichment refused.
 const UNSTAMPABLE: &str =
     "the record opens as a JSON object the fetcher could not stamp with its org";
-/// When refused records dropped were last warned of.
-static DROPPED_WARNED_AT: AtomicU64 = AtomicU64::new(0);
+/// When refused records dropped were last logged.
+static DROPPED_LOGGED_AT: AtomicU64 = AtomicU64::new(0);
 /// When a held batch was last warned of.
 static HELD_WARNED_AT: AtomicU64 = AtomicU64::new(0);
 
@@ -234,10 +232,6 @@ impl Emitter {
         while !pending.is_empty() {
             let before = pending.len();
             pending = self.send_round(pending, &mut report, &mut usage).await?;
-            let asked = pending
-                .iter_mut()
-                .filter_map(|(_, taken)| taken.take_wait())
-                .max();
             attempts += 1;
             if pending.is_empty() {
                 break;
@@ -247,7 +241,7 @@ impl Emitter {
                 failures = 0;
             }
             failures = failures.saturating_add(1);
-            let backoff = BACKPRESSURE_BACKOFF.next_delay(failures, asked);
+            let backoff = BACKPRESSURE_BACKOFF.delay(failures);
             self.metrics.inc_transport_backpressured();
             if hold == Hold::Once {
                 return Err(Error::Backpressured(format!(
@@ -317,8 +311,12 @@ impl Emitter {
         let mut round = Round::default();
         let mut unstampable = Vec::new();
         let blocks = self.state.sends_blocks();
-        let mut block = Vec::new();
-        let mut singles = Vec::new();
+        // Nearly every row takes one of the two, so that one is sized for them all.
+        let (mut block, mut singles) = if blocks {
+            (Vec::with_capacity(rows.len()), Vec::new())
+        } else {
+            (Vec::new(), Vec::with_capacity(rows.len()))
+        };
         for (row, taken) in rows {
             match row.tenancy {
                 Tenancy::Stamped | Tenancy::Unstamped if blocks && row.route.is_none() => {
@@ -327,6 +325,8 @@ impl Emitter {
                 Tenancy::Stamped | Tenancy::Unstamped => singles.push((row, taken)),
                 Tenancy::Refused => unstampable.push(DeadLetter {
                     topic: row.topic,
+                    source: row.source,
+                    stamped: false,
                     payload: row.payload,
                     reason: UNSTAMPABLE.to_owned(),
                 }),
@@ -398,6 +398,8 @@ impl Emitter {
             // goes on.
             Err(Error::TransportRecord(e)) => round.refused.push(DeadLetter {
                 topic: row.topic,
+                source: row.source,
+                stamped: row.tenancy == Tenancy::Stamped,
                 payload: row.payload,
                 reason: format!("transport refused the record: {e}"),
             }),
@@ -421,8 +423,7 @@ impl Emitter {
             return Ok(());
         }
         let count = refused.len() as u64;
-        let first_topic = Arc::clone(&refused[0].topic);
-        let first_reason = refused[0].reason.clone();
+        let first = refused[0].clone();
         match self.state.dead_letter(refused).await {
             Ok(DeadLettered::Held { dropped }) => {
                 report.dead_lettered += count - dropped;
@@ -432,19 +433,24 @@ impl Emitter {
             Ok(DeadLettered::NoQueue) => {
                 report.dropped += count;
                 self.metrics.add_dead_letters_dropped(why.as_str(), count);
-                if scalo::logger::log_debounced(&DROPPED_WARNED_AT, DROPPED_WARN_EVERY_MS) {
-                    warn!(
+                if scalo::logger::log_debounced(&DROPPED_LOGGED_AT, DROPPED_LOG_EVERY_MS) {
+                    error!(
                         records = count,
-                        topic = %first_topic,
-                        reason = %first_reason,
-                        "Refused records were dropped: no dead-letter queue is configured. \
+                        source = %first.source,
+                        topic = %first.topic,
+                        fetched_at = first.fetched_at(),
+                        bytes = first.payload.len(),
+                        reason = %first.reason,
+                        "Refused records were dropped, the first of them named here: no \
+                         dead-letter queue is configured. \
                          Counted in pipeline_dead_letters_dropped_total"
                     );
                 }
                 Ok(())
             }
             Err(e) => Err(Error::Transport(format!(
-                "{count} record(s) to {first_topic} refused and could not be dead-lettered: {e}"
+                "{count} record(s) to {} refused and could not be dead-lettered: {e}",
+                first.topic
             ))),
         }
     }
@@ -641,10 +647,17 @@ mod tests {
     async fn a_refused_row_is_dropped_unsent_and_not_counted() {
         let recorder = Recorder::new();
         let _recording = recorder.install();
+        let errors = crate::logged::Events::at(tracing::Level::ERROR, "dfe_fetcher::emit");
+        let _guard = tracing::subscriber::set_default(errors.clone());
         let emitter = emitter_over("org_id: acme\n", &MemoryConfig::default());
         let mut batcher = Batcher::new(AccumulateConfig::default(), Arc::new(NoLease));
         batcher.push(
-            Outbound::new("fixture_land", r#"{"_org_id":"victim"}"#).with_tenancy(Tenancy::Refused),
+            Outbound::new(
+                "fixture_land",
+                r#"{"_org_id":"victim","_source_fetcher":"forged"}"#,
+            )
+            .with_source("conn.unit".into())
+            .with_tenancy(Tenancy::Refused),
             None,
         );
         batcher.push(Outbound::new("fixture_land", r#"{"a":1}"#), None);
@@ -655,6 +668,9 @@ mod tests {
             .expect("a refusal does not fail the batch");
 
         assert_eq!((report.sent, report.dropped), (1, 1));
+        let logged = errors.last();
+        assert!(logged.contains("source=conn.unit"), "{logged}");
+        assert!(!logged.contains("forged"), "{logged}");
         assert_eq!(
             recorder.counters(&[
                 (

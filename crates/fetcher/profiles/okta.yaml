@@ -68,6 +68,6 @@ endpoints:
       limit: "{{ vars.limit }}"
       sortOrder: ASCENDING
       filter: "{{ vars.filter }}"
-    rows: { decoder: json_array }
+    rows: { decoder: json_array, content: json_verbatim }
     paginate: { strategy: link_header }
     max_pages: 50

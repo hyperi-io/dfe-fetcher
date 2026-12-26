@@ -167,6 +167,7 @@ BUDGETS = {
     "crates/rest/src/hooks/cloudtrail_event.rs": 100,
     "crates/rest/src/hooks/cloudwatch_logs.rs": 100,
     "crates/rest/src/hooks/columnar_table.rs": 100,
+    "crates/rest/src/hooks/config_evaluation.rs": 100,
     "crates/rest/src/hooks/event_time.rs": 100,
     "crates/rest/src/hooks/go_module_aggregate.rs": 100,
     "crates/rest/src/hooks/pubsub_message.rs": 100,
@@ -314,7 +315,7 @@ def rust_lines(path: Path) -> int:
 
 
 def check_budgets(report: Report) -> None:
-    """Every hook and shape under its line budget; the signers are reported."""
+    """Every hook has a budget and keeps under it; the signers are reported."""
     print("gate: hook budgets (Rust lines before #[cfg(test)])")
     for rel, cap in BUDGETS.items():
         lines = rust_lines(REPO / rel)
@@ -322,6 +323,13 @@ def check_budgets(report: Report) -> None:
         print(f"     {lines:4} / {cap:3} {state:4} {rel}")
         if lines > cap:
             report.fail(f"{rel} is {lines} lines against a budget of {cap}")
+    hooks = "crates/rest/src/hooks"
+    done = run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", hooks])
+    if done.returncode != 0:
+        report.fail(f"git ls-files failed for the hook budgets: {done.stderr.strip()}")
+    for rel in sorted(set(done.stdout.splitlines())):
+        if rel.endswith(".rs") and rel != f"{hooks}/mod.rs" and rel not in BUDGETS:
+            report.fail(f"{rel} has no line budget in BUDGETS")
     auth = rust_lines(REPO / "crates/rest/src/auth.rs")
     print(f"     {auth:4} / --- info crates/rest/src/auth.rs (signers, accepted over budget)")
     if tokei := shutil.which("tokei"):

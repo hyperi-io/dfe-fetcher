@@ -16,7 +16,7 @@
 # `_dfe_fetcher_crate`: `metadata` is the crate's document without its
 # versions list, and `versions` is one row a version, so a crate of any age
 # stays under the record size limit. A crate the registry does not know
-# answers 404 and is skipped; the others still land. The scheduler's window
+# answers 404 and is skipped, and the others still land. The scheduler's window
 # plays no part.
 profile: crates_io
 maturity: stable
@@ -41,8 +41,9 @@ vars:
 endpoints:
   - unit: metadata
     path: "/api/v1/crates/{{ key }}"
-    # Naming what to include leaves the versions list out.
-    query: { include: "keywords,categories" }
+    # Naming what to include leaves the versions list out, and the recent
+    # downloads too unless `downloads` is named.
+    query: { include: "keywords,categories,downloads" }
     rows: { decoder: document }
     construct:
       keyset:

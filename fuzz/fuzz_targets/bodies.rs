@@ -87,6 +87,13 @@ pub fn framers(data: &[u8]) {
             let wrap = kind == 1;
             let mut framer = LineFramer::new(wrap).bounded(max);
             let streamed = feed_all(&mut framer, rest, size);
+            if streamed.is_some() {
+                let longest = rest.split(|&b| b == b'\n').map(<[u8]>::len).max();
+                assert!(
+                    longest.unwrap_or(0) <= max.saturating_add(size),
+                    "a line past the bound was held"
+                );
+            }
             if !wrap && let Some(rows) = &streamed {
                 assert!(
                     rows.iter().all(|r| r.len() <= max),
@@ -423,7 +430,6 @@ fn reassemble(lines: &[u8]) {
         }
     }
     for id in ids {
-        let _ = reassembler.has_begun(id);
         let _ = reassembler.status(id);
         let _ = reassembler.complete(id);
         let _ = reassembler.oversize_keys(id);
@@ -499,7 +505,7 @@ pub fn hooks(data: &[u8]) {
     let Some(([mode], rest)) = selectors::<1>(data) else {
         return;
     };
-    let builder = [
+    let builders = [
         RowBuilder::ColumnarTable,
         RowBuilder::CloudwatchLogs,
         RowBuilder::CloudwatchMetrics,
@@ -508,19 +514,25 @@ pub fn hooks(data: &[u8]) {
         RowBuilder::PubsubMessage,
         RowBuilder::CloudtrailEvent,
         RowBuilder::EventTime,
-    ][usize::from(mode & 7)];
+        RowBuilder::ConfigRule,
+        RowBuilder::ConfigEvaluation,
+    ];
+    let pick = usize::from(mode & 7) + usize::from(mode >> 4 & 1) * 8;
+    let builder = builders[pick % builders.len()];
     let ids = vec![
         json!({"Namespace": "AWS/EC2", "MetricName": "CPUUtilization", "Unit": "Percent"}),
         json!({"Namespace": "AWS/EC2", "MetricName": "NetworkIn", "Dimensions": []}),
     ];
     let ctx = hook_context(mode & 8 != 0, ids);
 
-    let _ = builder.expand(rest, &ctx);
+    let _ = builder.expand(&Bytes::copy_from_slice(rest), &ctx);
     let rows: Vec<Bytes> = rest
         .split(|b| *b == b'\n')
         .map(Bytes::copy_from_slice)
         .collect();
     let _ = builder.fold(&rows, &ctx);
+    let page = futures::stream::iter(rows.into_iter().map(Ok)).boxed();
+    let _ = block_on(builder.expand_stream(page, ctx.clone()).count());
     if let Ok(Value::Array(ids)) = serde_json::from_slice::<Value>(rest) {
         let _ = builder.request_ids(&ids, &ctx);
     }

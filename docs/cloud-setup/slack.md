@@ -15,7 +15,7 @@ dfe-fetcher can read audit-log events from the Slack Audit Logs API.
 
 dfe-fetcher pulls organization-wide audit events from the Slack Audit Logs
 API at `https://api.slack.com/audit/v1/logs`. Each entry describes an actor,
-an action, an entity, and a context (the API is read-only and does not expose
+an action, an entity and a context (the API is read-only and doesn't expose
 message content). dfe-fetcher authenticates with an org-level user bearer
 token (`xoxp-...`) carrying the `auditlogs:read` scope and pages through
 results via the response `next_cursor`.
@@ -25,16 +25,14 @@ The source is the shipped `slack` profile
 onto an instance of it at load. A 429 or 5xx is retried with backoff
 (honouring `Retry-After`), a 401 or 403 ends the tick, a 2xx carrying
 `ok: false` fails the tick with Slack's `error` text, and a tick that fails
-does not advance the fetch window. A missing token is refused at load, naming
+doesn't advance the fetch window. A missing token is rejected at load, naming
 `sources.slack`.
 
 ## Prerequisites
 
 - A **Slack Enterprise Grid** organization (marketed as Enterprise+).
   The Audit Logs API is not available on Free, Pro, or Business+ plans.
-- The setup must be performed by an **Organization Owner** - the app must be
-  installed at the org level, and the org install is visible to an Org Owner alone
-  option.
+- The setup must be performed by an **Organization Owner** - the app must be installed at the org level and only an Org Owner sees the org install option.
 - No paid add-on beyond the Enterprise Grid plan.
 
 ## Required Permissions
@@ -42,7 +40,7 @@ does not advance the fetch window. A missing token is refused at load, naming
 | Service | Object/Endpoint | Permission or Scope | Notes |
 | --- | --- | --- | --- |
 | Audit Logs | `audit/v1/logs` | `auditlogs:read` (User Token Scope) | The single scope that enables Audit Logs API access, org-wide |
-| Org install helper | n/a | `users:read` (Bot Token Scope) | Not used for reads, but org-level install is often blocked without it |
+| Org install helper | - | `users:read` (Bot Token Scope) | Not used for reads, but org-level install is often blocked without it |
 
 The token produced is a **user token** (`xoxp-...`), not a bot token. It must
 come from installing the app on the **Enterprise organization**, not on an
@@ -74,7 +72,7 @@ API calls.
 
    Go to **Manage Distribution**. Confirm all four checklist sections show
    green checkmarks, tick **I've reviewed and removed any hard-coded
-   information**, and select **Activate Public Distribution**. This does not
+   information**, and select **Activate Public Distribution**. This doesn't
    list the app publicly. Slack needs it before the app can be installed
    org-wide rather than in a single workspace.
 
@@ -91,11 +89,13 @@ API calls.
    Tokens**, copy the **User OAuth Token** (starts with `xoxp-`). This is the
    value for `token` below.
 
-   Verify the token from a shell:
+   Verify the token from a shell. It is typed at the prompt and reaches curl
+   through `--config -`. Neither the history nor the process list has it:
 
    ```bash
-   curl -s "https://api.slack.com/audit/v1/logs?limit=1" \
-     -H "Authorization: Bearer xoxp-..."
+   read -rs SLACK_TOKEN
+   printf 'header = "Authorization: Bearer %s"\n' "$SLACK_TOKEN" |
+     curl -sS --config - "https://api.slack.com/audit/v1/logs?limit=1"
    ```
 
 ## dfe-fetcher Configuration
@@ -117,7 +117,9 @@ sources:
     # filter: 'action != "user_login"'   # optional, hot-reloaded
 ```
 
-As environment variables:
+As environment variables, over a config file that lists the service (a source with none
+listed fetches nothing). This one replaces the file's list:
+`DFE_FETCHER_SOURCES__SLACK__SERVICES="[{name=audit_logs}]"`:
 
 ```bash
 DFE_FETCHER_SOURCES__SLACK__ENABLED="true"

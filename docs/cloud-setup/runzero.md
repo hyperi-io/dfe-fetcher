@@ -32,14 +32,9 @@ of that one profile with different identities:
   bearer. Every store accepts it. This is the data path.
 - **Cloud (or self-hosted), OAuth2 API client.** A client id and secret
   exchanged at `<console>/api/v1.0/account/api/token`, with the organisation
-  id sent as `_oid` on every call. The console refuses four stores to an API
-  client whatever its grants, and the cloud console refuses every export
-  unless the client carries an inventory grant. Use this path for the account
-  API and for stores an API client may read, and leave the refused stores off.
+  id sent as `_oid` on every call. The console rejects an API client on four stores whatever its grants and the cloud console rejects every export unless the client has an inventory grant. Use this path for the account API and for stores an API client may read. Leave the rejected stores off.
 
-A refused export (401 or 403) ends the tick and is never retried: the console
-doubles a server-side throttle delay on every refusal, so repeating the call
-lengthens the penalty.
+A rejected export (401 or 403) fails that store and isn't retried inside the tick. The other enabled stores are still read. The next tick asks the rejected store again and the console doubles its throttle delay on every rejection, so turn off every store the credential can't read.
 
 | Store | Row key | Export token | OAuth2 client with Inventory read |
 | --- | --- | --- | --- |
@@ -50,10 +45,10 @@ lengthens the penalty.
 | `software` | `/software_id` | yes | yes |
 | `vulnerabilities` | `/vulnerability_id` | yes | yes |
 | `wireless` | `/id` | yes | yes |
-| `findings` | `/finding_code` | yes | refused |
-| `tasks` | `/id` | yes | refused |
-| `users` | `/id` | yes | refused |
-| `groups` | `/id` | yes | refused |
+| `findings` | `/finding_code` | yes | rejected |
+| `tasks` | `/id` | yes | rejected |
+| `users` | `/id` | yes | rejected |
+| `groups` | `/id` | yes | rejected |
 
 The row key names the object's identity for the oversize stub and the logs. On the asset joins (`services`, `software`, `vulnerabilities`) the parent asset is denormalised onto every row. `id` is the service's own on `services` and the parent asset's on `software` and `vulnerabilities`, so each of the three keys on its store-prefixed id.
 
@@ -72,8 +67,8 @@ The row key names the object's identity for the oversize stub and the logs. On t
 | OAuth2 API client | A client id and secret exchanged for a bearer at `/account/api/token` | Account -> API clients | The client's own permission scope. `Inventory: read` is what the exports check. Bind it to the organisation or send `_oid` |
 
 Both paths are read-only. dfe-fetcher never scans, creates, modifies or deletes
-anything on the console. The export token cannot reach the account API and
-the API client cannot reach the four refused stores, which is why the two
+anything on the console. The export token can't reach the account API and
+the API client can't reach the four rejected stores, which is why the two
 paths coexist.
 
 ## Source-Side Setup
@@ -126,7 +121,7 @@ paths coexist.
 
 The instance lives under `sources.rest` and is keyed by its connection id
 (the cursor key, the metric and log label, and the `_source_fetcher` prefix:
-`runzero_self_hosted.assets`). `vars.base_url` has no default -- every
+`runzero_self_hosted.assets`). `vars.base_url` has no default - every
 instance names its console. `vars.org_id` defaults to empty, so an export-token
 instance leaves it unset and `_oid` is omitted. An OAuth2 instance must set
 it, or the console answers 400.
@@ -136,7 +131,7 @@ it, or the console answers 400.
 The stanzas below are the ones in [config.example.yaml](../../config.example.yaml), the annotated reference, which ships them with `enabled: false` and a few more comments:
 
 ```yaml
-instance_id: "runzero"                # required with two instances
+instance_id: "runzero"                # required with several sources and no aws, azure, m365 or gcp
 sources:
   rest:
     runzero_self_hosted:
@@ -166,7 +161,7 @@ sources:
         base_url: "https://console.runzero.example/api/v1.0"
         org_id: "00000000-0000-0000-0000-000000000000"             # required with OAuth2: 400 without it
       units:
-        findings: { enabled: false }    # refused to an API client; a refusal ends the tick
+        findings: { enabled: false }    # rejected for an API client, so it would fail every tick
         tasks: { enabled: false }
         users: { enabled: false }
         groups: { enabled: false }
@@ -213,7 +208,7 @@ are told apart by `_source_fetcher` (`<connection id>.<store>`) and by
 1. Health check. With the export token the health check resolves the
    credential. With an OAuth2 client it also mints a token at
    `/account/api/token`, so a healthy result proves the client id and secret.
-   Neither proves a store is readable -- the first tick does.
+   Neither proves a store is readable - the first tick does.
 
 2. Live tests. `crates/fetcher/tests/e2e/runzero.rs` binds the shipped profile to a self-hosted and a cloud console, streams a store through the driver into a Kafka broker and rebuilds the snapshot to the export's row count. The tests are `#[ignore]` by default and read `RUNZERO_SELFHOSTED_CONSOLE_URL`, `RUNZERO_SELFHOSTED_EXPORT_TOKEN`, `RUNZERO_SELFHOSTED_CLIENT_ID`, `RUNZERO_SELFHOSTED_CLIENT_SECRET`, `RUNZERO_SELFHOSTED_ORG_ID`, `RUNZERO_CLOUD_CONSOLE_URL`, `RUNZERO_CLOUD_CLIENT_ID`, `RUNZERO_CLOUD_CLIENT_SECRET` and, optionally, `RUNZERO_CLOUD_TOKEN_ENDPOINT` from the environment, with `.env-cloud` and then `.env` at the repo root loaded over it:
 

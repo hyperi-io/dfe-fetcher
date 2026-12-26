@@ -80,6 +80,61 @@ impl<'a> Knobs<'a> {
     }
 }
 
+/// The settings `service` of `block` reads from its `config` map.
+fn service_settings(block: &str, service: &str) -> &'static [&'static str] {
+    match (block, service) {
+        ("aws", "cloudwatch_logs") => &["log_group_name", "filter_pattern"],
+        ("aws", "cloudwatch_metrics") => &[
+            "namespaces",
+            "metric_names",
+            "period_secs",
+            "stat",
+            "output_format",
+        ],
+        ("aws", "inspector" | "health") => &["max_results"],
+        ("aws", "securityhub") => &["workflow_status"],
+        ("azure", "sentinel") => &["resource_group", "workspace_name"],
+        ("azure", "log_analytics") => &["workspace_id", "kql"],
+        ("cloudflare", "audit_logs") => &["actor_email", "action_type", "per_page"],
+        ("crowdstrike", "alerts") | ("okta", "system_log") => &["filter", "limit"],
+        ("duo", "authentication_logs") | ("onepassword", _) => &["limit"],
+        ("gcp", "scc") => &["organization_id"],
+        ("gcp", "cloud_logging") => &["filter"],
+        ("github", "audit_log") => &["include"],
+        ("google_workspace", _) => &["event_name"],
+        ("m365", "audit_log") => &["content_types"],
+        ("salesforce", "event_log_file") => &["interval", "event_types"],
+        ("slack", "audit_logs") => &["action", "entity", "limit"],
+        _ => &[],
+    }
+}
+
+/// Refuse a setting in a service's `config` that the service doesn't read,
+/// since the default would run in its place. `settings` is the whole `block`.
+pub(super) fn refuse_unread_service_settings(block: &str, settings: &Value) -> Result<()> {
+    let services = settings.get("services").and_then(Value::as_array);
+    for service in services.into_iter().flatten() {
+        let name = service["name"].as_str().unwrap_or_default();
+        let read = service_settings(block, name);
+        let config = service["config"].as_object();
+        let mut unread = config
+            .into_iter()
+            .flat_map(serde_json::Map::keys)
+            .filter(|key| !read.contains(&key.as_str()));
+        if let Some(key) = unread.next() {
+            let takes = if read.is_empty() {
+                "it takes none".to_owned()
+            } else {
+                format!("it takes {}", read.join(", "))
+            };
+            return Err(Error::Config(format!(
+                "sources.{block}.services.{name}.config.{key}: not a setting of `{name}`, {takes}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// One connection of a built-in block as the profile instance the driver runs.
 #[derive(Debug, Clone)]
 pub struct BuiltinInstance {
@@ -1756,11 +1811,6 @@ impl AwsSourceConfig {
                                     }
                                 }
                             }
-                            "config" => {
-                                if let Some(expression) = knobs.text("expression") {
-                                    unit.vars.insert("expression".into(), Value::String(expression.to_owned()));
-                                }
-                            }
                             "inspector" | "health" => {
                                 if let Some(max) = knobs.int("max_results", AWS_MAX_RESULTS) {
                                     unit.vars.insert("max_results".into(), Value::from(max));
@@ -1798,10 +1848,9 @@ impl AwsSourceConfig {
     }
 }
 
-/// One typed block in the registry: how the tables that used to be written
-/// by hand -- the filter table, the enabled table, the instance expansion,
-/// the connection ids `validate` checks and the capability catalog -- read
-/// that block.
+/// One typed block in the registry: how the filter table, the enabled table,
+/// the instance expansion, the connection ids `validate` checks and the
+/// capability catalog read that block.
 pub struct Block {
     /// The block's `sources.` key, which is also its shipped profile's name.
     pub name: &'static str,

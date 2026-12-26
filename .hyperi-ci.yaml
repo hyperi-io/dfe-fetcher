@@ -34,7 +34,7 @@ test:
     required_for_release: true
     rust:
       # The live-provider suites need tenant credentials no runner holds.
-      filter: "not (test(/^smoke_remote::/) | test(/^runzero::/) | test(/^hana::/))"
+      filter: "not (binary(e2e) & (test(/^smoke_remote::/) | test(/^runzero::/) | test(/^hana::/)))"
 
 build:
   enabled: true

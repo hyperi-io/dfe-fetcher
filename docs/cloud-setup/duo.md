@@ -14,7 +14,7 @@ authentication logs from a Duo tenant via the Admin API.
 ## Overview
 
 dfe-fetcher reads Duo authentication events from the **Duo Admin API**
-endpoint `/admin/v2/logs/authentication`. Duo does NOT use a bearer token:
+endpoint `/admin/v2/logs/authentication`. Duo doesn't use a bearer token:
 every request is signed with Duo's scheme. The fetcher computes a signature
 over a canonical request string and sends it in a Basic auth header, with a
 fresh `Date` header per request (no token is cached).
@@ -59,8 +59,8 @@ The source is the shipped `duo` profile (`crates/fetcher/profiles/duo.yaml`)
 on the `signature` auth mode, and the `sources.duo` block below maps onto an
 instance of it at load. A 429 or 5xx is retried with backoff (honouring
 `Retry-After`), a 401 or 403 ends the tick, a 2xx carrying `stat: FAIL` fails
-the tick with Duo's `message`, and a tick that fails does not advance the
-fetch window. A missing host or key is refused at load, naming `sources.duo`.
+the tick with Duo's `message`, and a tick that fails doesn't advance the
+fetch window. A missing host or key is rejected at load, naming `sources.duo`.
 
 ## Prerequisites
 
@@ -125,7 +125,9 @@ sources:
     # filter: 'result == "FRAUD"'  # hot-reloaded CEL expression
 ```
 
-As environment variables:
+As environment variables, over a config file that lists the services (a source with none
+listed fetches nothing). This one replaces the file's list:
+`DFE_FETCHER_SOURCES__DUO__SERVICES="[{name=authentication_logs}]"`:
 
 ```bash
 DFE_FETCHER_SOURCES__DUO__ENABLED="true"
@@ -157,7 +159,7 @@ and can stay inline.
 ### An Older Tenant
 
 Leave `signature_version` unset and the fetcher signs the version Duo
-documents. A tenant with endpoints that refuse it verifies the legacy scheme
+documents. A tenant with endpoints that reject it verifies the legacy scheme
 instead, which is selected per type or per connection:
 
 ```yaml
@@ -173,8 +175,8 @@ sources:
     topic: "duo"
 ```
 
-A signature the tenant does not verify comes back as a 401, and its `message`
-names the credential, and the tick fails without advancing the fetch window.
+A signature the tenant doesn't verify comes back as a 401 with a `message`
+naming the credential. The tick fails and the fetch window stays put.
 A connection on `v2` warns at startup, because SHA-1 signing is an exemption
 from the platform's crypto baseline taken for this tenant alone.
 

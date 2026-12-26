@@ -77,10 +77,8 @@ pub enum AuthKind {
     /// A keyed digest over a canonical string of the built request, in the
     /// digest, the canonical string and the placement the profile's
     /// [`SignatureSpec`] names. Duo's Admin API signing is the `duo_v5` and
-    /// `duo_v2` presets of it; `duo_hmac` is the old spelling of the mode, and
-    /// a profile on that spelling with no `signature` block signs the `duo_v2`
-    /// the name used to mean.
-    #[serde(alias = "duo_hmac")]
+    /// `duo_v2` presets of it. A profile that accepts this mode with no
+    /// `signature` block is refused at load.
     Signature,
     /// OAuth2 JWT-bearer grant (RFC 7523): an RS256 assertion signed with the
     /// instance's private key, exchanged for a cached access token.
@@ -530,8 +528,7 @@ pub struct SigV4Spec {
 ///
 /// The same digest hashes the body and the signed headers where the canonical
 /// string carries those, because every supported scheme uses one hash
-/// throughout. `sha1` is for Duo's legacy v2 scheme, which a signature block
-/// that names no scheme falls back to.
+/// throughout. `sha1` is for Duo's legacy v2 scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SignatureDigest {
@@ -718,20 +715,12 @@ impl SignatureSpec {
         *self == Self::default()
     }
 
-    /// The scheme in force: the preset's spec when one is named, this block
-    /// when it spells a scheme out, and Duo's version 2 when it says nothing.
-    ///
-    /// The mode was spelled `duo_hmac` before the scheme became config, and
-    /// what it signed was Duo's version 2. A profile written against that name
-    /// has no block to read -- there was none to write -- so an unspelled
-    /// scheme means what the name used to mean, and such a profile binds and
-    /// signs as it did. Anything that names a preset or spells a scheme out,
-    /// the shipped `duo` profile included, is unaffected.
+    /// The scheme in force: the preset's spec when one is named, else this
+    /// block.
     #[must_use]
     pub fn effective(&self) -> Cow<'_, Self> {
         match self.preset {
             Some(preset) => Cow::Owned(preset.spec()),
-            None if self.unspelled() => Cow::Owned(SignaturePreset::DuoV2.spec()),
             None => Cow::Borrowed(self),
         }
     }
@@ -1237,6 +1226,11 @@ pub struct WindowSpec {
     /// by the next tick, which also delivers the rows it saw before a second
     /// time.
     pub overlap: Option<DurationText>,
+    /// How far back the provider still serves records. Set it only where the
+    /// provider refuses a request for older ones: a unit further behind starts
+    /// a minute inside it, and the span it skipped is logged and counted when
+    /// it next reads.
+    pub retention: Option<DurationText>,
 }
 
 /// An instance's own `delay` and `overlap`, over the profile's: how long
@@ -1263,6 +1257,26 @@ impl InstanceWindow {
     }
 }
 
+impl WindowSpec {
+    /// Why the block leaves no window to fetch: every start is moved up past
+    /// every end.
+    #[must_use]
+    pub(crate) fn issue(&self) -> Option<Issue> {
+        let of = |d: Option<DurationText>| d.map_or(Duration::ZERO, |d| d.0);
+        let retention = self.retention?.0;
+        let unread = of(self.delay)
+            .saturating_add(of(self.overlap))
+            .saturating_add(dfe_fetcher_core::RETENTION_MARGIN);
+        (retention <= unread).then(|| {
+            Issue::new(
+                "window.retention",
+                "must be over a minute longer than `delay` and `overlap` together, or no window \
+                 is left to fetch",
+            )
+        })
+    }
+}
+
 impl Default for WindowSpec {
     fn default() -> Self {
         Self {
@@ -1271,6 +1285,7 @@ impl Default for WindowSpec {
             lookback: DurationText(Duration::from_secs(3600)),
             delay: None,
             overlap: None,
+            retention: None,
         }
     }
 }
@@ -1349,6 +1364,12 @@ pub enum RowBuilderKind {
     /// A record with no usable event lands unchanged with the reason under
     /// `_dfe_fetcher_parse_error`.
     CloudtrailEvent,
+    /// An AWS Config rule passes as it came, unless its `CreatedBy` names the
+    /// service that made it: AWS refuses that rule's evaluations to anyone else.
+    ConfigRule,
+    /// An AWS Config evaluation gets the rule the lookup asked about, as
+    /// `DescribeConfigRules` gave it, under `ConfigRuleInfo`.
+    ConfigEvaluation,
     /// A row's event time, from the field the unit's `time_field` var names,
     /// is also stamped as the `timestamp` the common header reads. The rest
     /// of the record is untouched, and a row with no usable time lands as it
@@ -1415,12 +1436,13 @@ pub struct RowsSpec {
     pub header: bool,
     /// How an XML body becomes rows (`xml` only).
     pub xml: XmlConfig,
-    /// Each framed row is a JSON string whose content is the row (AWS
-    /// Config's `Results`); it is unquoted before it is a row.
+    /// Each framed row is a JSON string holding the row, unquoted
+    /// before the row builder runs.
     pub quoted: bool,
     /// A transform each framed row goes through before it is a row.
     pub builder: Option<RowBuilderKind>,
-    /// What the rows are made of, `json` or `binary`, as a template rendered
+    /// What the rows are made of, `json`, `json_verbatim` (its string fields
+    /// are never unwrapped) or `binary`, as a template rendered
     /// once when the unit is bound (so a builder whose output a var decides
     /// can say `{{ vars.output_format == 'otlp' ? 'binary' : 'json' }}`); a
     /// binary row is emitted verbatim, never enriched, filtered, routed or
@@ -1597,14 +1619,14 @@ pub struct ManifestSpec {
     /// The listing request reads `checkpoint` (`checkpoint.position`, RFC 3339,
     /// and `checkpoint.key`, both empty before the first commit) and lists only
     /// the items after it, in `(position, key)` order. The cap then ends the
-    /// tick and the next one lists the rest. Needs `key` and `position`, and no
-    /// `keyset`.
+    /// tick and the next one lists the rest, over the same window. Needs `key`
+    /// and `position`, no `keyset`, and a unit that is no dump.
     pub resume: bool,
-    /// Items fetched per key per tick. A lister with `key` and `position`
-    /// lists the rest on the next tick, from its committed item checkpoint.
-    /// A unit that reads the window, or a dump, fails the tick past the cap
-    /// rather than skip items. Any other unit stops paging at the cap and
-    /// counts the items left on that page.
+    /// Items fetched per key per tick. A lister with `key` and `position`, or
+    /// a manifest with `resume`, lists the rest on the next tick, from its
+    /// committed item checkpoint. Any other unit that reads the window, and a
+    /// dump, fails the tick past the cap rather than skip items. The rest stop
+    /// paging at the cap and count the items left on that page.
     pub max_items: Option<u32>,
     /// Fields added to every row of an item, rendered per item: a value is
     /// a template, or a JSON object or array whose string leaves are
@@ -1660,8 +1682,27 @@ pub struct LookupSpec {
     pub rows: RowsSpec,
     /// Pagination of one batch's response; one page when unset.
     pub paginate: Option<PaginateSpec>,
-    /// Page ceiling per batch.
+    /// Page ceiling per batch. A batch with pages past it fails the unit: at
+    /// once when it reads a window or is a dump, else after the other batches
+    /// are read.
     pub max_pages: Option<u32>,
+    /// The one refusal passed over rather than failing the unit, as of an item
+    /// deleted since the listing. Needs a `batch` of 1 and a unit that reads no
+    /// window and is no dump. The unit still fails when every batch is refused.
+    pub skip_refused: Option<SkipRefusedSpec>,
+}
+
+/// The provider's answer for an item that is gone, which its status alone does
+/// not tell from a credential the provider no longer takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SkipRefusedSpec {
+    /// The status the refusal carries.
+    pub status: u16,
+    /// The provider's error code, or other text only this refusal has.
+    pub body_contains: String,
+    /// A template over `ids` for the name the warning gives the item.
+    pub name: String,
 }
 
 impl Default for LookupSpec {
@@ -1673,6 +1714,7 @@ impl Default for LookupSpec {
             rows: RowsSpec::default(),
             paginate: None,
             max_pages: None,
+            skip_refused: None,
         }
     }
 }
@@ -2174,14 +2216,25 @@ pub(crate) fn credential_placement_issues(placements: &[CredentialPlacementSpec]
 /// this crate, and one added without a thought for signing would otherwise
 /// widen what can reach a signature.
 ///
-/// A denylist is the weaker of the two shapes -- a twelfth name added here
+/// A denylist is the weaker of the two shapes -- a new name added to the grammar
 /// would pass load validation until someone remembered this list -- and an
 /// allowlist over [`SIGNATURE_FACTS`] alone would be safer. It is not one
 /// because CEL reads a name the grammar never set as an error rather than a
-/// blank, so the render is fail-closed and the twelfth name would refuse the
+/// blank, so the render is fail-closed and the new name would refuse the
 /// request instead of signing over it.
-pub(crate) const CONTEXT_NAMES: [&str; 11] = [
-    "vars", "base_url", "unit", "window", "page", "key", "item", "ids", "auth", "body", "headers",
+pub(crate) const CONTEXT_NAMES: [&str; 12] = [
+    "vars",
+    "base_url",
+    "unit",
+    "window",
+    "page",
+    "key",
+    "item",
+    "ids",
+    "checkpoint",
+    "auth",
+    "body",
+    "headers",
 ];
 
 /// The fact a `headers` template may not read: the hash covering the headers
@@ -2245,9 +2298,13 @@ pub(crate) fn signature_spec_issues(spec: &SignatureSpec) -> Vec<Issue> {
         }
         return issues;
     }
-    // A block that says nothing is the scheme the mode's old name carried; see
-    // `SignatureSpec::effective`.
     if spec.unspelled() {
+        issues.push(Issue::new(
+            "auth.signature",
+            "the profile accepts the `signature` mode and has no `signature` block, so there is \
+             no scheme to sign with; name a `preset` (`duo_v5`, or `duo_v2` for a tenant that \
+             verifies nothing else) or spell the scheme out from `canonical`",
+        ));
         return issues;
     }
     if spec.canonical.is_empty() {
@@ -2651,6 +2708,7 @@ impl RestProfile {
     #[must_use]
     pub fn validate(&self) -> Vec<Issue> {
         let mut issues = Vec::new();
+        issues.extend(self.window.issue());
         issues.extend(base_url_issue("base_url", &self.base_url));
         issues.extend(allow_host_issues("allow_hosts", &self.allow_hosts));
         if self.auth.accepts.is_empty() {
@@ -3163,6 +3221,27 @@ fn construct_issues(field: &str, construct: &ConstructSpec) -> Vec<Issue> {
         }
         if lookup.max_pages == Some(0) {
             issues.push(Issue::new(lat("max_pages"), "must be at least 1"));
+        }
+        if lookup.batch > 1 {
+            // Each evaluation takes the one rule its request asked about.
+            if lookup.rows.builder == Some(RowBuilderKind::ConfigEvaluation) {
+                issues.push(Issue::new(
+                    lat("batch"),
+                    "must be 1 with the `config_evaluation` builder",
+                ));
+            }
+            if lookup.skip_refused.is_some() {
+                issues.push(Issue::new(lat("batch"), "must be 1 with `skip_refused`"));
+            }
+        }
+        if let Some(refusal) = &lookup.skip_refused {
+            issues.extend(template_issue(&lat("skip_refused.name"), &refusal.name));
+            if refusal.body_contains.trim().is_empty() {
+                issues.push(Issue::new(
+                    lat("skip_refused.body_contains"),
+                    "must name the refusal: with no text every refusal is passed over",
+                ));
+            }
         }
     }
     if let Some(manifest) = &construct.manifest {
@@ -4108,13 +4187,11 @@ endpoints:
     paginate: { strategy: none }
 "#;
 
-    /// An inline profile as it was written before the signing scheme became
-    /// config: the mode under its old name and no block, because there was
-    /// none to write.
-    const LEGACY_DUO: &str = r#"
+    /// An inline profile that names the `signature` mode and spells no scheme.
+    const BARE_SIGNATURE: &str = r#"
 base_url: "{{ vars.base_url }}"
 shape: incremental
-auth: { accepts: [duo_hmac] }
+auth: { accepts: [signature] }
 window: { format: epoch_millis, lookback: 1h }
 endpoints:
   - unit: authentication_logs
@@ -4127,18 +4204,27 @@ endpoints:
         scalo::yaml::from_str(yaml, "profile.yaml", scalo::yaml::Profile::Config).unwrap()
     }
 
-    /// The mode's old name still binds, and with no block to read it carries
-    /// the scheme that name used to mean rather than being refused for a
-    /// canonical string it was never able to write.
+    /// SHA-1 is signed with only where a profile or an instance names `duo_v2`,
+    /// never because a block was left out.
     #[test]
-    fn the_old_mode_name_with_no_block_is_the_scheme_it_used_to_carry() {
-        let profile = parse(LEGACY_DUO);
-        assert_eq!(profile.auth.accepts, [AuthKind::Signature]);
-        assert!(profile.validate().is_empty(), "{:?}", profile.validate());
+    fn a_signature_profile_that_spells_no_scheme_is_refused_at_load() {
+        for block in ["", ", signature: {}"] {
+            let yaml = BARE_SIGNATURE.replace("[signature]", &format!("[signature]{block}"));
+            let issues = parse(&yaml).validate();
+            assert!(
+                issues
+                    .iter()
+                    .any(|i| i.field == "auth.signature" && i.message.contains("`signature` block")),
+                "{block}: {issues:?}"
+            );
+        }
 
-        let instance: RestInstance = scalo::yaml::from_str("profile: x\ntopic: t\nauth: { mode: duo_hmac, integration_key: DI, secret_key: env:SKEY }\n", "profile.yaml", scalo::yaml::Profile::Config)
+        let named =
+            BARE_SIGNATURE.replace("[signature]", "[signature], signature: { preset: duo_v2 }");
+        let profile = parse(&named);
+        assert!(profile.validate().is_empty(), "{:?}", profile.validate());
+        let instance: RestInstance = scalo::yaml::from_str("profile: x\ntopic: t\nauth: { mode: signature, integration_key: DI, secret_key: env:SKEY }\n", "profile.yaml", scalo::yaml::Profile::Config)
         .unwrap();
-        assert_eq!(instance.auth.mode, AuthKind::Signature);
         assert_eq!(instance.auth.key_id.as_deref(), Some("DI"));
         let issues = instance.validate(&profile);
         assert!(issues.is_empty(), "{issues:?}");
@@ -4146,12 +4232,27 @@ endpoints:
         assert!(instance.signature(&profile).crypto_exemption().is_some());
     }
 
+    #[test]
+    fn duo_hmac_is_not_an_auth_mode() {
+        let profile = BARE_SIGNATURE.replace("[signature]", "[duo_hmac]");
+        let refused = [
+            scalo::yaml::from_str::<RestProfile>(&profile, "profile.yaml", scalo::yaml::Profile::Config)
+                .map(drop),
+            scalo::yaml::from_str::<RestInstance>("profile: x\ntopic: t\nauth: { mode: duo_hmac, key_id: DI, secret_key: env:SKEY }\n", "profile.yaml", scalo::yaml::Profile::Config)
+                .map(drop),
+        ];
+        for result in refused {
+            let message = result.expect_err("the mode is `signature`").to_string();
+            assert!(message.contains("unknown variant"), "{message}");
+        }
+    }
+
     /// Duo's version 2 puts a POST's body parameters on the line this grammar
     /// builds from the query, so the pairing is refused rather than signing
     /// every POST over a string Duo will not recompute.
     #[test]
     fn duo_v2_is_refused_on_a_unit_that_posts() {
-        let mut profile = parse(LEGACY_DUO);
+        let mut profile = parse(BARE_SIGNATURE);
         profile.endpoints[0].method = Some(Method::Post);
         let instance: RestInstance = scalo::yaml::from_str("profile: x\ntopic: t\nauth: { mode: signature, key_id: DI, secret_key: env:SKEY, signature_preset: duo_v2 }\n", "profile.yaml", scalo::yaml::Profile::Config)
         .unwrap();
@@ -4761,6 +4862,25 @@ endpoints:
         );
     }
 
+    /// The units on the defaults' rate are paced together, since the provider
+    /// counts their requests together, and a unit's own rate paces it alone.
+    #[test]
+    fn units_on_the_defaults_rate_share_one_gate() {
+        let profile = parse(
+            "profile: x\nbase_url: \"{{ vars.base_url }}\"\nauth: { accepts: [none] }\ndefaults: { rate: { requests_per_sec: 1 }, rows: { decoder: json_array } }\nendpoints:\n  - { unit: a, path: /a }\n  - { unit: b, path: /b }\n  - { unit: c, path: /c, rate: { requests_per_sec: 2 } }\n",
+        );
+        let instance = scalo::yaml::from_str(
+            "profile: x\ntopic: t\nauth: { mode: none }\nvars: { base_url: \"https://api.example\" }\n",
+            "config.yaml",
+            scalo::yaml::Profile::Config,
+        )
+        .expect("instance");
+        let bound = bound::bind(&profile, &instance, "conn").expect("binds");
+        let [a, b, c] = [0, 1, 2].map(|i| bound.endpoints[i].rate.as_ref().expect("paced"));
+        assert!(std::sync::Arc::ptr_eq(a, b));
+        assert!(!std::sync::Arc::ptr_eq(a, c));
+    }
+
     /// `retry.throttle_when` round-trips, and a status the profile never
     /// retries is not turned into a throttle by text a refusal carries.
     #[test]
@@ -5200,6 +5320,39 @@ endpoints:
                 .any(|i| i.field.ends_with("construct.lookup.batch")),
             "{:?}",
             bad.validate()
+        );
+        // Both read the one id a batch of one holds.
+        for one_id in [
+            "        skip_refused: { status: 404, body_contains: NotFound, name: \"{{ ids[0] }}\" }\n",
+            "        rows: { decoder: json_at, at: /resources, builder: config_evaluation }\n",
+        ] {
+            for (batch, taken) in [("batch: 1", true), ("batch: 2", false)] {
+                let mut yaml = yaml.replace("batch: 1000", batch);
+                if one_id.contains("rows:") {
+                    let rows = yaml.rfind("        rows:").unwrap();
+                    yaml.truncate(rows);
+                }
+                yaml.push_str(one_id);
+                let issues = parse(&yaml).validate();
+                assert_eq!(
+                    !issues
+                        .iter()
+                        .any(|i| i.field.ends_with("construct.lookup.batch")),
+                    taken,
+                    "{batch}, {one_id}: {issues:?}"
+                );
+            }
+        }
+        let any_refusal = format!(
+            "{}        skip_refused: {{ status: 404, body_contains: \"\", name: x }}\n",
+            yaml.replace("batch: 1000", "batch: 1")
+        );
+        let issues = parse(&any_refusal).validate();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.field.ends_with("skip_refused.body_contains")),
+            "{issues:?}"
         );
         let no_path = parse(&yaml.replace("path: /alerts/entities/alerts/v2, ", ""));
         assert!(
@@ -5691,6 +5844,38 @@ units: { assets: { query: { fields: "id,alive" } }, nope: {} }
             "a body-reading lookup pager needs a page-bounded decoder: {:?}",
             streamed.validate()
         );
+    }
+
+    /// A retention no longer than the delay and the overlap leaves no window,
+    /// so it is refused in a profile and once an instance has set its own.
+    #[test]
+    fn a_retention_that_leaves_no_window_is_refused() {
+        let with = |window: &str| parse(&GITHUB.replace("lookback: 1h }", window)).validate();
+        assert_eq!(with("lookback: 1h, retention: 7d }"), Vec::new());
+        assert_eq!(with("lookback: 1h, retention: 4m, delay: 2m }"), Vec::new());
+        for none_left in [
+            "lookback: 1h, retention: 3m, delay: 2m }",
+            "lookback: 1h, retention: 4m, delay: 2m, overlap: 1m }",
+            "lookback: 1h, retention: 4m, delay: 18446744073709551615s }",
+        ] {
+            let issues = with(none_left);
+            assert_eq!(issues.len(), 1, "{issues:?}");
+            assert_eq!(issues[0].field, "window.retention");
+        }
+
+        let profile = parse(&GITHUB.replace("lookback: 1h }", "lookback: 1h, retention: 1d }"));
+        let bound = |overlap: &str| {
+            let instance: RestInstance = scalo::yaml::from_str(
+                &format!("profile: github\ntopic: t\nauth: {{ mode: bearer, token: t }}\nvars: {{ api_url: \"https://a.example\", org: o }}\nwindow: {{ overlap: {overlap} }}\n"),
+                "instance.yaml",
+                scalo::yaml::Profile::Config,
+            )
+            .unwrap();
+            bound::bind(&profile, &instance, "github").map(drop)
+        };
+        bound("1h").unwrap();
+        let refused = bound("1d").unwrap_err().to_string();
+        assert!(refused.contains("window.retention"), "{refused}");
     }
 
     /// A unit may render the window in its own format, and a row spec may

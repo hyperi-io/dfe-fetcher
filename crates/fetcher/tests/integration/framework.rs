@@ -424,9 +424,9 @@ fn item_rows(keyed: &[(&str, &str)]) -> Vec<Row> {
 #[tokio::test]
 async fn a_per_item_dump_emits_one_snapshot_per_item_key_and_commits_each_as_it_closes() {
     let dir = tempfile::TempDir::new().unwrap();
-    let store: Arc<dyn CursorStore> = Arc::new(
-        dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-    );
+    let store: Arc<dyn CursorStore> = Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().to_str().unwrap(),
+    ));
     let h = harness(base_config(), 100);
     let shape = Scripted {
         units: vec![UnitSpec {
@@ -524,7 +524,7 @@ async fn a_per_item_dump_refuses_a_row_without_an_item_mark() {
 }
 
 /// The deployment's `unwrap_nested_json` applies to framework rows as it does
-/// to the legacy delivery path: a string field holding serialised JSON lands
+/// to every other delivery path: a string field holding serialised JSON lands
 /// as the parsed value unless the deployment turns the unwrap off. For a
 /// dump the provider's row is unwrapped inside the envelope's `record`.
 #[tokio::test]
@@ -603,7 +603,7 @@ async fn stringified_json_fields_are_unwrapped_per_the_deployment_setting() {
 /// A binary unit's rows land byte for byte: no enrichment spliced before
 /// the last `}` byte, no unwrap, no filter, no route, and the JSON path of
 /// the same tick is unchanged. The bytes are an OTLP export request whose
-/// `{Count}` unit carries the `0x7D` the enricher used to splice on.
+/// `{Count}` unit carries the `0x7D` the enricher splices on.
 #[tokio::test]
 async fn a_binary_unit_lands_byte_for_byte_and_a_json_unit_is_still_enriched() {
     use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -921,9 +921,9 @@ async fn a_held_batch_is_flushed_so_memory_drains_while_the_source_waits() {
 #[tokio::test]
 async fn the_checkpoint_is_written_after_the_emit_and_not_when_the_emit_fails() {
     let dir = tempfile::TempDir::new().unwrap();
-    let store: Arc<dyn CursorStore> = Arc::new(
-        dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-    );
+    let store: Arc<dyn CursorStore> = Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().to_str().unwrap(),
+    ));
     let h = harness(base_config(), 100);
     let with_marks = |ids: &[&str]| -> Vec<Row> {
         ids.iter()
@@ -1027,9 +1027,9 @@ async fn a_transport_wide_failure_aborts_the_tick_with_no_checkpoint_and_no_dead
     let snapshotter = recorder.snapshotter();
     let _recording = metrics::set_default_local_recorder(&recorder);
     let dir = tempfile::TempDir::new().unwrap();
-    let store: Arc<dyn CursorStore> = Arc::new(
-        dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-    );
+    let store: Arc<dyn CursorStore> = Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().to_str().unwrap(),
+    ));
     let dlq_dir = tempfile::TempDir::new().unwrap();
     let h = harness(file_dlq_config(dlq_dir.path()), 100);
     h.transport.close().await.unwrap();
@@ -1074,9 +1074,9 @@ async fn a_record_the_transport_refuses_is_dead_lettered_whole_and_the_rest_comm
     use scalo::transport::filter::{FilterAction, FilterRule};
 
     let dir = tempfile::TempDir::new().unwrap();
-    let store: Arc<dyn CursorStore> = Arc::new(
-        dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-    );
+    let store: Arc<dyn CursorStore> = Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().to_str().unwrap(),
+    ));
     let dlq_dir = tempfile::TempDir::new().unwrap();
     let h = harness_over(
         file_dlq_config(dlq_dir.path()),
@@ -1188,7 +1188,13 @@ async fn small_receiver(limit: usize) -> (String, Arc<std::sync::Mutex<Vec<Strin
 #[tokio::test]
 async fn an_oversize_record_the_grpc_receiver_refuses_is_dead_lettered_and_the_cursor_moves() {
     for named in [false, true] {
-        let (endpoint, delivered) = small_receiver(4096).await;
+        let (endpoint, by_default) = small_receiver(4096).await;
+        let (far, by_name) = small_receiver(4096).await;
+        let (delivered, passed_over) = if named {
+            (by_name, by_default)
+        } else {
+            (by_default, by_name)
+        };
         let dlq_dir = tempfile::TempDir::new().unwrap();
         let mut config = file_dlq_config(dlq_dir.path());
         config.output.output_type = OutputType::Grpc;
@@ -1197,7 +1203,7 @@ async fn an_oversize_record_the_grpc_receiver_refuses_is_dead_lettered_and_the_c
             config.output.destinations.insert(
                 "far".into(),
                 DestinationSpec {
-                    grpc: Some(GrpcConfig::client(&endpoint)),
+                    grpc: Some(GrpcConfig::client(&far)),
                     kafka: None,
                 },
             );
@@ -1222,7 +1228,7 @@ async fn an_oversize_record_the_grpc_receiver_refuses_is_dead_lettered_and_the_c
         );
         let dir = tempfile::TempDir::new().unwrap();
         let store: Arc<dyn CursorStore> = Arc::new(
-            dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
+            dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()),
         );
         let rows = ["b1", "big", "b3"]
             .into_iter()
@@ -1274,6 +1280,7 @@ async fn an_oversize_record_the_grpc_receiver_refuses_is_dead_lettered_and_the_c
         }
         ids.sort();
         assert_eq!(ids, ["b1", "b3"], "named={named}");
+        assert!(passed_over.lock().unwrap().is_empty(), "named={named}");
         let entry = entry.expect("the refused record reached the dead-letter queue");
         let parked: Value = serde_json::from_slice(&entry.payload).unwrap();
         assert_eq!(parked["id"], "big", "named={named}");
@@ -1288,9 +1295,9 @@ async fn an_oversize_record_the_grpc_receiver_refuses_is_dead_lettered_and_the_c
 #[tokio::test]
 async fn a_keyset_unit_whose_rows_are_all_filtered_still_commits_the_last_key() {
     let dir = tempfile::TempDir::new().unwrap();
-    let store: Arc<dyn CursorStore> = Arc::new(
-        dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-    );
+    let store: Arc<dyn CursorStore> = Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().to_str().unwrap(),
+    ));
     let mut config = base_config();
     config.sources.rest.insert(
         "conn".into(),
@@ -1438,9 +1445,9 @@ async fn a_filtered_queue_message_is_still_acknowledged_after_the_tick() {
 #[tokio::test]
 async fn an_oversize_row_on_a_non_dump_unit_still_commits_its_mark() {
     let dir = tempfile::TempDir::new().unwrap();
-    let store: Arc<dyn CursorStore> = Arc::new(
-        dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-    );
+    let store: Arc<dyn CursorStore> = Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().to_str().unwrap(),
+    ));
     let h = harness(base_config(), 100);
     let big = format!(r#"{{"id":2,"blob":"{}"}}"#, "x".repeat(200));
     let shape = Scripted {
@@ -1493,9 +1500,9 @@ async fn an_oversize_row_on_a_non_dump_unit_still_commits_its_mark() {
 #[tokio::test]
 async fn a_per_item_dump_whose_item_is_fully_filtered_commits_the_item_marker() {
     let dir = tempfile::TempDir::new().unwrap();
-    let store: Arc<dyn CursorStore> = Arc::new(
-        dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-    );
+    let store: Arc<dyn CursorStore> = Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().to_str().unwrap(),
+    ));
     let mut config = base_config();
     config.sources.rest.insert(
         "conn".into(),
@@ -1717,9 +1724,9 @@ async fn the_window_deadline_flushes_a_partial_batch_before_the_next_row_arrives
 #[tokio::test]
 async fn a_unit_that_folds_two_kinds_of_mark_fails_the_tick_and_commits_nothing() {
     let dir = tempfile::TempDir::new().unwrap();
-    let store: Arc<dyn CursorStore> = Arc::new(
-        dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-    );
+    let store: Arc<dyn CursorStore> = Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().to_str().unwrap(),
+    ));
     let h = harness(base_config(), 100);
     let shape = Scripted {
         units: vec![UnitSpec::new("events", UnitShape::Incremental, "fixture")],
@@ -1767,9 +1774,9 @@ async fn a_full_transport_holds_the_batch_and_the_tick_commits_once_it_is_taken(
     let snapshotter = recorder.snapshotter();
     let _recording = metrics::set_default_local_recorder(&recorder);
     let dir = tempfile::TempDir::new().unwrap();
-    let store: Arc<dyn CursorStore> = Arc::new(
-        dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-    );
+    let store: Arc<dyn CursorStore> = Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().to_str().unwrap(),
+    ));
     // A channel of one: the second send of a batch is refused.
     let h = harness(base_config(), 1);
     let shape = Scripted {
@@ -1827,9 +1834,9 @@ async fn a_full_transport_holds_the_batch_and_the_tick_commits_once_it_is_taken(
 #[tokio::test]
 async fn shutdown_stops_a_tick_at_the_next_row_without_a_checkpoint() {
     let dir = tempfile::TempDir::new().unwrap();
-    let store: Arc<dyn CursorStore> = Arc::new(
-        dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-    );
+    let store: Arc<dyn CursorStore> = Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().to_str().unwrap(),
+    ));
     let h = harness(base_config(), 100);
     let shape = Scripted {
         units: vec![UnitSpec::new("events", UnitShape::Incremental, "fixture")],

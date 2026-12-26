@@ -31,21 +31,22 @@
 //! unless `ingest.allow_unauthenticated` is set. The probe endpoints are
 //! always exempt (K8s probes need unauthenticated access).
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{Request, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use scalo::config::sensitive::SensitiveString;
+use scalo::http_server::inbound::{BearerTokens, record_rejection};
 use scalo::http_server::{HttpServer, HttpServerConfig};
 use scalo::logger::security;
 use scalo::transport::{AckKind, AcknowledgementsConfig};
-use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -63,6 +64,13 @@ const RETRY_AFTER_SECS: &str = "5";
 /// sampled log.
 static DROPPED_AFTER_ANSWER: AtomicU64 = AtomicU64::new(0);
 
+/// Shortest gap between two logged accepted requests, in ms: what
+/// [`record_rejection`] holds refused ones to.
+const AUTH_LOG_INTERVAL_MS: u64 = 10_000;
+
+/// When an accepted request was last logged.
+static AUTH_LOGGED: AtomicU64 = AtomicU64::new(0);
+
 /// With `acknowledgements` off, where a record goes after its POST is answered.
 struct AfterAnswer {
     /// Holds a backpressured record until the output takes it, since no
@@ -77,8 +85,8 @@ struct IngestState {
     sink: ExtractorSink,
     after_answer: Option<AfterAnswer>,
     metrics: Arc<Metrics>,
-    /// Resolved bearer token. `None` means no authentication required.
-    auth_token: Option<String>,
+    /// The accepted bearer token. `None` means no authentication required.
+    auth_token: Option<BearerTokens>,
 }
 
 impl IngestState {
@@ -97,7 +105,7 @@ impl IngestState {
                 permits: Arc::new(Semaphore::new(in_flight)),
             }),
             metrics,
-            auth_token,
+            auth_token: auth_token.map(|token| BearerTokens::new([token])),
         }
     }
 
@@ -193,16 +201,6 @@ impl IngestState {
     }
 }
 
-/// Whether `a` equals `b`, compared as fixed-length SHA-256 digests with no
-/// early return, so the time taken says nothing of how close a guess is.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let (a, b) = (Sha256::digest(a), Sha256::digest(b));
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
-}
-
 /// Bearer token authentication middleware over the two `/ingest` routes. The
 /// probe routes scalo's `HttpServer` serves sit outside it. When no token is
 /// configured, all requests pass through.
@@ -210,34 +208,26 @@ async fn auth_middleware(
     State(state): State<Arc<IngestState>>,
     request: Request<Body>,
     next: Next,
-) -> impl IntoResponse {
-    let Some(ref expected_token) = state.auth_token else {
-        // No auth configured -- pass through
+) -> Response {
+    let Some(tokens) = &state.auth_token else {
         return next.run(request).await;
     };
-
-    let auth_header = request
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(peer)| peer.ip());
+    let authorization = request
         .headers()
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-
-    let Some(header_value) = auth_header else {
-        security::auth_failure("ingest_bearer", "missing_header", None);
+        .map(|value| value.to_str().unwrap_or_default());
+    if let Err(rejection) = tokens.verify(authorization) {
+        record_rejection("ingest_bearer", rejection, peer);
         return StatusCode::UNAUTHORIZED.into_response();
-    };
-
-    let Some(token) = header_value.strip_prefix("Bearer ") else {
-        security::auth_failure("ingest_bearer", "invalid_scheme", None);
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-
-    if constant_time_eq(token.as_bytes(), expected_token.as_bytes()) {
-        security::auth_success("ingest_bearer", "container_extractor", None);
-        next.run(request).await
-    } else {
-        security::auth_failure("ingest_bearer", "invalid_token", None);
-        StatusCode::UNAUTHORIZED.into_response()
     }
+    if scalo::logger::log_debounced(&AUTH_LOGGED, AUTH_LOG_INTERVAL_MS) {
+        security::auth_success("ingest_bearer", "container_extractor", peer);
+    }
+    next.run(request).await
 }
 
 /// Start the ingest HTTP server: bind its listener, then serve on its own
@@ -726,20 +716,6 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
-    #[test]
-    fn constant_time_eq_matches_only_identical_tokens() {
-        for (a, b, want) in [
-            (&b"secret"[..], &b"secret"[..], true),
-            (b"", b"", true),
-            (b"secret", b"wrong!", false),
-            (b"short", b"longer-string", false),
-            (b"secret", b"secret ", false),
-            (b"", b"secret", false),
-        ] {
-            assert_eq!(constant_time_eq(a, b), want, "{a:?} vs {b:?}");
-        }
-    }
-
     // -- Additional handler coverage --
 
     /// POST /ingest/{source} with a valid JSON body. The default pipeline
@@ -821,7 +797,6 @@ mod tests {
     }
 
     /// Auth middleware must handle a long (256-byte) bearer token correctly.
-    /// Proves constant_time_eq scales beyond trivial token sizes.
     #[tokio::test]
     async fn test_auth_middleware_long_token() {
         let token: String = "a".repeat(256);
@@ -841,21 +816,6 @@ mod tests {
 
         // Correct token -- must not be rejected for auth reasons.
         assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    /// `constant_time_eq` must return false for both "close" and "far" mismatches.
-    /// We don't measure wall clock here (timing is noisy in tests), but we
-    /// verify that the function's return value does not depend on early-exit
-    /// behaviour -- both call patterns return false, proving the loop ran to
-    /// completion in both cases.
-    #[test]
-    fn test_constant_time_eq_wrong_by_one_vs_all() {
-        // Differ in the first byte only.
-        assert!(!constant_time_eq(b"aaaaaaaa", b"baaaaaaa"));
-        // Differ in every byte.
-        assert!(!constant_time_eq(b"aaaaaaaa", b"bbbbbbbb"));
-        // Differ only at the last position.
-        assert!(!constant_time_eq(b"aaaaaaaa", b"aaaaaaab"));
     }
 
     /// A disabled listener starts nothing and binds no socket.
@@ -963,26 +923,23 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// `Authorization: Bearer  token` (double space) -- `strip_prefix("Bearer ")`
-    /// takes only one space, leaving ` token` as the actual token value, which
-    /// won't match the configured token.
+    /// The scheme is matched without case and the spaces after it are skipped.
     #[tokio::test]
-    async fn test_auth_middleware_extra_whitespace() {
-        let (app, _) = test_app_with_auth(Some("token".to_string()));
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/ingest/test_source")
-                    // Two spaces between "Bearer" and the token.
-                    .header("Authorization", "Bearer  token")
-                    .body(Body::from(r#"{"event":"test"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    async fn the_bearer_scheme_is_read_as_the_rfc_writes_it() {
+        for header in ["Bearer  token", "bearer token"] {
+            let (app, _) = test_app_with_auth(Some("token".to_string()));
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/ingest/test_source")
+                        .header("Authorization", header)
+                        .body(Body::from(r#"{"event":"test"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(response.status(), StatusCode::UNAUTHORIZED, "{header}");
+        }
     }
 }

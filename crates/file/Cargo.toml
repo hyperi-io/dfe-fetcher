@@ -41,6 +41,9 @@ scalo = { workspace = true, features = ["logger"], optional = true }
 file-source = { path = "../../third-party/vector-file-source", optional = true }
 file-source-common = { path = "../../third-party/vector-file-source-common", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 flate2 = { workspace = true }
 scalo = { workspace = true, features = ["yaml"] }
@@ -50,5 +53,5 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [features]
 default = []
-# The app forwards this as `file-tail`: docs/architecture.md "Build graph".
+# The app forwards this as `file-tail`.
 tail = ["dep:file-source", "dep:file-source-common", "dep:scalo", "dep:tokio-util"]

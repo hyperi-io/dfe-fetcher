@@ -19,6 +19,13 @@ use tracing::warn;
 use super::lines::{BoundedLines, Line};
 use crate::error::{Error, Result};
 
+/// Pause before a container that is still up is stopped or killed again: the
+/// runtime can do neither until it has created the container.
+const STOP_AGAIN: Duration = Duration::from_secs(1);
+/// How long the runtime gets to answer an inspect or a removal, so a daemon
+/// that hangs is a failed start and not a silent wait.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Longest stderr line passed on, and a longer one is discarded to its newline.
 const STDERR_LINE_MAX: usize = 16 * 1024;
 
@@ -84,11 +91,14 @@ pub(super) fn run_args(container: &str) -> Vec<String> {
 /// someone else's.
 pub(super) async fn remove_leftover(runtime: &str, container: &str) -> Result<()> {
     let run = async |args: &[&str]| {
-        Command::new(runtime)
+        let answer = Command::new(runtime)
             .args(args)
             .arg(container)
-            .output()
+            .kill_on_drop(true)
+            .output();
+        tokio::time::timeout(ANSWER_TIMEOUT, answer)
             .await
+            .unwrap_or_else(|e| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, e)))
             .map_err(|e| {
                 Error::Source(format!(
                     "cannot run the container runtime '{runtime}' for '{container}': {e}"
@@ -118,17 +128,47 @@ pub(super) async fn remove_leftover(runtime: &str, container: &str) -> Result<()
     Ok(())
 }
 
-/// Stop `container`, giving it 10 s to exit.
-///
-/// # Errors
-///
-/// The runtime could not be run.
-pub(super) async fn stop(runtime: &str, container: &str) -> std::io::Result<()> {
-    Command::new(runtime)
-        .args(["stop", "--time", "10", container])
-        .output()
-        .await
-        .map(drop)
+/// Stop `container`, giving it 10 s to exit, again and again until the caller
+/// sees its client exit and drops this.
+pub(super) async fn keep_stopping(runtime: &str, container: &str) -> ! {
+    loop {
+        // Killed with this future, so no late stop finds a replacement under the name.
+        let stopped = Command::new(runtime)
+            .args(["stop", "--time", "10", container])
+            .kill_on_drop(true)
+            .output()
+            .await;
+        if let Err(e) = stopped {
+            warn!(container = %container, error = %e, "Could not run the container runtime to stop the container");
+        }
+        tokio::time::sleep(STOP_AGAIN).await;
+    }
+}
+
+/// Kill `container`, again and again until the runtime has killed it.
+pub(super) async fn keep_killing(runtime: &str, container: &str) {
+    let mut warned = false;
+    loop {
+        let killed = Command::new(runtime)
+            .args(["kill", container])
+            .kill_on_drop(true)
+            .output()
+            .await;
+        let error = match killed {
+            Ok(out) if out.status.success() => return,
+            Ok(out) => String::from_utf8_lossy(&out.stderr).trim_end().to_owned(),
+            Err(e) => e.to_string(),
+        };
+        if !warned {
+            warn!(
+                container = %container,
+                error = %error,
+                "Could not kill the container, trying each second until it has gone"
+            );
+            warned = true;
+        }
+        tokio::time::sleep(STOP_AGAIN).await;
+    }
 }
 
 /// Give `each` every non-blank line of a runtime client's stderr until it

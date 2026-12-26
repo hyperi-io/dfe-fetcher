@@ -92,6 +92,52 @@ mod tests {
         assert_eq!(shipped().len(), SHIPPED.len());
     }
 
+    /// The units with a JSON string field that an Elastic pipeline parses, or a
+    /// Sigma or Elastic rule matches, as text.
+    #[test]
+    fn a_unit_whose_json_strings_are_read_as_text_ships_them_verbatim() {
+        let verbatim: Vec<String> = shipped()
+            .iter()
+            .flat_map(|(name, profile)| {
+                profile
+                    .endpoints
+                    .iter()
+                    .filter(|endpoint| profile.content_of(endpoint) == "json_verbatim")
+                    .map(move |endpoint| format!("{name} {}", endpoint.unit))
+            })
+            .collect();
+        assert_eq!(
+            verbatim,
+            [
+                "aws cloudtrail",
+                "aws guardduty",
+                "aws config",
+                "azure activity_log",
+                "azure defender",
+                "azure entra_provisioning",
+                "azure log_analytics",
+                "gcp admin_activity",
+                "gcp data_access",
+                "gcp system_event",
+                "gcp policy_denied",
+                "gcp storage_access",
+                "gcp cloud_logging",
+                "gcp_pubsub pull",
+                "m365 audit_log.audit_azureactivedirectory",
+                "m365 audit_log.audit_exchange",
+                "m365 audit_log.audit_sharepoint",
+                "m365 audit_log.audit_general",
+                "m365 audit_log.dlp_all",
+                "m365 dlp",
+                "m365 exchange_audit",
+                "object_store json_gz",
+                "object_store jsonl",
+                "object_store json",
+                "okta system_log",
+            ]
+        );
+    }
+
     /// `allow_hosts` widens the hosts a source may send its credential to, so
     /// every declaration is pinned here and a new one is a deliberate review
     /// rather than a quiet edit.
@@ -774,6 +820,12 @@ mod tests {
                 Some("{{ vars.crates }}")
             );
         }
+        assert_eq!(profile.vars["api_url"], "https://crates.io");
+        assert_eq!(
+            profile.defaults.rate.as_ref().map(|r| r.requests_per_sec),
+            Some(1.0),
+            "crates.io's usage policy allows one request a second"
+        );
         assert_eq!(profile.rows_of(metadata).decoder, DecoderKind::Document);
         assert_eq!(
             profile.paginate_of(versions).strategy,
@@ -1739,8 +1791,8 @@ mod tests {
     /// `us-east-1`), the JSON-1.x units as targeted POSTs to the service
     /// root and the REST-JSON ones on their documented paths, every list
     /// paged to the end on its body token, the window as typed epoch
-    /// seconds (milliseconds for CloudWatch Logs), Config's quoted results,
-    /// the CloudWatch list-then-get lookup with its builder, and STS as the
+    /// seconds (milliseconds for CloudWatch Logs), Config's rules and
+    /// their evaluations joined by its two builders, the CloudWatch list-then-get lookup with its builder, and STS as the
     /// probe.
     #[test]
     fn aws_ships_as_one_key_signing_each_unit_for_its_own_service() {
@@ -1804,11 +1856,11 @@ mod tests {
                 ("cloudtrail", "cloudtrail"),
                 ("guardduty", "guardduty"),
                 ("securityhub", "securityhub"),
-                ("config", "config"),
                 ("cloudwatch_logs", "logs"),
                 ("cloudwatch_metrics", "monitoring"),
                 ("inspector", "inspector2"),
                 ("health", "health"),
+                ("config", "config"),
             ]
         );
         for endpoint in &profile.endpoints {
@@ -1942,17 +1994,24 @@ mod tests {
         let config = unit("config");
         assert_eq!(
             config.headers.get("X-Amz-Target").map(String::as_str),
-            Some("StarlingDoveService.SelectResourceConfig")
+            Some("StarlingDoveService.DescribeConfigRules")
         );
-        let rows = profile.rows_of(config);
-        assert_eq!(rows.decoder, DecoderKind::JsonAt);
-        assert_eq!(rows.at.as_deref(), Some("/Results"));
-        assert!(rows.quoted, "Results are JSON-encoded strings");
-        assert!(
-            profile.vars["expression"]
-                .as_str()
-                .is_some_and(|e| e.starts_with("SELECT ") && e.contains("configuration")),
-            "the default expression returns every resource's configuration"
+        assert_eq!(
+            profile.rows_of(config).builder,
+            Some(RowBuilderKind::ConfigRule)
+        );
+        let evaluations = profile
+            .lookup_of(config)
+            .expect("the evaluations are the lookup");
+        assert_eq!(evaluations.batch, 1, "the API takes one rule a call");
+        assert_eq!(
+            evaluations.rows.builder,
+            Some(RowBuilderKind::ConfigEvaluation)
+        );
+        assert_eq!(evaluations.max_pages, Some(1000));
+        assert_eq!(
+            profile.rate_of(config).map(|r| r.requests_per_sec),
+            Some(1.0)
         );
 
         let logs = unit("cloudwatch_logs");

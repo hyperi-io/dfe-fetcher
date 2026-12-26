@@ -26,8 +26,8 @@ const CURSOR_DIR: &str = "/var/lib/dfe-fetcher";
 
 /// Config paths the app applies on its next tick or record, which the chart
 /// leaves out of the pod's config checksum.
-// `sources.*.filter` reloads too, but the chart takes no wildcard path.
-// `kafka.topic_suffix` stays out: the Vector extractor builds its topics once at start.
+// `sources.*.filter` reloads too, but the chart takes no wildcard path, and
+// `kafka.topic_suffix` does by rebuilding the Vector extractor, so the pod is rolled for it.
 const HOT_PATHS: [&str; 6] = [
     "scheduler.default_interval_secs",
     "scheduler.jitter_percent",
@@ -571,10 +571,9 @@ mod tests {
         assert_eq!(cfg["scheduler"]["jitter_percent"], 10);
     }
 
-    /// The chart rolls the pods on any config edit outside these paths, so the
-    /// list is exactly what the app applies live.
+    /// The chart rolls the pods on any config edit outside these paths.
     #[test]
-    fn the_contract_declares_exactly_the_paths_the_app_reloads() {
+    fn the_contract_declares_the_paths_an_edit_rolls_no_pod_for() {
         assert_eq!(
             contract().hot_paths,
             [

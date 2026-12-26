@@ -31,9 +31,18 @@ pub const PAGES_TRUNCATED_TOTAL: &str = "dfe_fetcher_pages_truncated_total";
 /// Manifest items past `max_items` that a unit reading no window did not
 /// fetch, by `source` and `unit`.
 pub const MANIFEST_ITEMS_SKIPPED_TOTAL: &str = "dfe_fetcher_manifest_items_skipped_total";
+/// Lookups a unit passed over because the provider refused them, by `source`
+/// and `unit`.
+pub const LOOKUPS_REFUSED_TOTAL: &str = "dfe_fetcher_lookups_refused_total";
+/// Listed object keys not read because a `.` or `..` segment makes their URL
+/// another object's, by `source` and `unit`, counted at every listing.
+pub const OBJECT_KEYS_REFUSED_TOTAL: &str = "dfe_fetcher_object_keys_refused_total";
 /// Event windows split in two because a unit hit `max_pages` inside them, by
 /// `source` and `unit`.
 pub const WINDOWS_NARROWED_TOTAL: &str = "dfe_fetcher_windows_narrowed_total";
+/// The span a unit skipped because its provider no longer serves records that
+/// old, once each time, by `source` and `unit`.
+pub const WINDOW_EXPIRED_SECONDS: &str = "dfe_fetcher_window_expired_seconds";
 /// Tail pages that came back full (`limit` rows), by `source` and `unit`;
 /// a tick ends after `max_pages_per_tick` of them.
 pub const TAIL_PAGES_FULL_TOTAL: &str = "dfe_fetcher_tail_pages_full_total";
@@ -72,7 +81,10 @@ pub const ALL: &[&str] = &[
     PAGES_FETCHED_TOTAL,
     PAGES_TRUNCATED_TOTAL,
     MANIFEST_ITEMS_SKIPPED_TOTAL,
+    LOOKUPS_REFUSED_TOTAL,
+    OBJECT_KEYS_REFUSED_TOTAL,
     WINDOWS_NARROWED_TOTAL,
+    WINDOW_EXPIRED_SECONDS,
     TAIL_PAGES_FULL_TOTAL,
     RECORDS_FETCHED_TOTAL,
     BYTES_FETCHED_TOTAL,

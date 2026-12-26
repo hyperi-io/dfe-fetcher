@@ -57,13 +57,14 @@ pub struct AccumulateConfig {
     pub max_bytes: usize,
     /// How long a partial batch waits after its first row.
     pub window_ms: u64,
-    /// Concurrent sends per flush on a transport without a native batch call.
+    /// Records of a flush sent at a time: as one block when every default
+    /// output is Kafka, else as concurrent sends.
     ///
     /// Defaults to 1000, the default `max_rows`, and does not follow a
-    /// `max_rows` set higher: scalo's Kafka transport awaits each produce's
-    /// delivery report, so a bound below `max_rows` serialises the flush
-    /// against the broker's round trip. The batch does not grow with it, as
-    /// it is already in memory and already leased.
+    /// `max_rows` set higher. Each block or send waits for its delivery
+    /// report, so a bound below `max_rows` serialises the flush against the
+    /// broker's round trip. The batch does not grow with it, as it is already
+    /// in memory and already leased.
     pub in_flight: usize,
 }
 
@@ -132,6 +133,9 @@ pub enum Tenancy {
 pub struct Outbound {
     /// Topic the row lands on, suffix included.
     pub topic: Arc<str>,
+    /// The connection and unit, or the intake, the row came from: the
+    /// `_source_fetcher` a stamped row carries.
+    pub source: Arc<str>,
     /// The row's bytes.
     pub payload: Bytes,
     /// Named destinations a route chose, or `None` for the default transports.
@@ -151,11 +155,19 @@ impl Outbound {
         let payload: Bytes = payload.into();
         Self {
             topic: Arc::from(topic),
+            source: Arc::default(),
             ingested_bytes: payload.len() as u64,
             payload,
             route: None,
             tenancy: Tenancy::Stamped,
         }
+    }
+
+    /// Name the connection and unit, or the intake, the row came from.
+    #[must_use]
+    pub fn with_source(mut self, source: Arc<str>) -> Self {
+        self.source = source;
+        self
     }
 
     /// Record what became of the row's org stamp.

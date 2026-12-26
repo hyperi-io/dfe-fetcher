@@ -18,7 +18,7 @@
 # accepts; an OAuth2 client with the `inventory:read` grant is refused on the
 # four stores marked below, and the cloud console refuses every export unless
 # the client carries an inventory grant. A refused call ticks a server-side
-# throttle that doubles its delay per refusal, so 401 and 403 end the tick.
+# throttle that doubles its delay per refusal, so 401 and 403 are not retried.
 profile: runzero
 maturity: stable
 base_url: "{{ vars.base_url }}"

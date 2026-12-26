@@ -47,6 +47,7 @@ mod kafka_consume;
 mod kafka_tls;
 mod output_kafka;
 mod pipeline;
+mod refused_unit;
 mod saas_provider;
 mod source_aws;
 mod source_azure;

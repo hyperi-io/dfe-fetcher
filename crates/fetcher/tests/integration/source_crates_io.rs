@@ -107,6 +107,16 @@ async fn each_crate_lands_its_document_and_a_row_a_version_with_a_contact_user_a
             "crates.io asks consumers to identify themselves with a contact"
         );
         assert!(request.header("authorization").is_none(), "no credential");
+        let include =
+            (!request.path.ends_with("/versions")).then_some("keywords,categories,downloads");
+        assert_eq!(
+            request
+                .query
+                .iter()
+                .find_map(|(name, value)| (name == "include").then_some(value.as_str())),
+            include,
+            "the versions list stays out of the crate's document"
+        );
     }
 
     let landed: Vec<(String, Value)> = rows

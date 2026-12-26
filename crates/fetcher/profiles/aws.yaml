@@ -30,8 +30,9 @@
 # the `cloudwatch_metrics` builder into one row per datapoint (or one
 # OTLP protobuf per response when `output_format` is `otlp`, declared
 # binary so it leaves the fetcher byte for byte; `period_secs` and `stat`
-# shape the queries). AWS Config's `Results` are JSON-encoded strings,
-# unquoted into the documents they hold. CloudTrail's `LookupEvents` wraps each
+# shape the queries). AWS Config lists the account's rules and looks up each
+# rule's evaluations, each landing with its rule under `ConfigRuleInfo`: the row
+# Elastic's `aws.config` pipeline reads. CloudTrail's `LookupEvents` wraps each
 # event as a JSON string under `CloudTrailEvent`: the `cloudtrail_event`
 # builder makes the event the row, the shape CloudTrail delivers to S3.
 profile: aws
@@ -60,7 +61,6 @@ vars:
   endpoint_url: ""
   region: us-east-1
   service: sts
-  expression: "SELECT resourceId, resourceType, resourceName, arn, accountId, awsRegion, availabilityZone, configurationItemCaptureTime, configurationItemStatus, resourceCreationTime, version, tags, relationships, configuration, supplementaryConfiguration"
   metric_filters: []
   output_format: json
   filter_pattern: ""
@@ -84,7 +84,7 @@ endpoints:
       StartTime: "{{ int(window.start) }}"
       EndTime: "{{ int(window.end) }}"
       MaxResults: 50
-    rows: { decoder: json_at, at: "/Events", builder: cloudtrail_event }
+    rows: { decoder: json_at, at: "/Events", builder: cloudtrail_event, content: json_verbatim }
     # LookupEvents allows 2 requests a second per account and region.
     rate: { requests_per_sec: 2 }
     # 200 pages of 50 is 10,000 events a window, because the default 50 pages
@@ -110,7 +110,7 @@ endpoints:
           path: "/detector/{{ key }}/findings/get"
           headers: { Content-Type: application/json }
           body: { findingIds: "{{ ids }}" }
-        rows: { decoder: json_at, at: "/findings" }
+        rows: { decoder: json_at, at: "/findings", content: json_verbatim }
   # Security Hub: every finding whose record changed in the window, whatever
   # its workflow status, because a resolution is an update and a NEW-only
   # filter never sees one. `workflow_status_filter` is the `WorkflowStatus`
@@ -131,15 +131,6 @@ endpoints:
     # 200 pages of 100 is 20,000 changed findings a window, against the
     # profile's 50 pages.
     max_pages: 200
-  - unit: config
-    vars: { service: config }
-    headers:
-      X-Amz-Target: StarlingDoveService.SelectResourceConfig
-      Content-Type: application/x-amz-json-1.1
-    body:
-      Expression: "{{ vars.expression }}"
-      Limit: 100
-    rows: { decoder: json_at, at: "/Results", quoted: true }
   - unit: cloudwatch_logs
     vars: { service: logs }
     window: { format: epoch_millis }
@@ -203,3 +194,38 @@ endpoints:
       maxResults: "{{ vars.max_results }}"
     rows: { decoder: json_at, at: "/events" }
     paginate: { strategy: cursor, from: "body:/nextToken", into: "body:/nextToken" }
+  # AWS Config: the rules 25 a page, then the current result of every resource
+  # each rule judges, 100 a page. There is no time filter, so each tick lands
+  # them all, and the unit runs last because every rule is a request.
+  - unit: config
+    vars: { service: config }
+    headers:
+      X-Amz-Target: StarlingDoveService.DescribeConfigRules
+      Content-Type: application/x-amz-json-1.1
+    body: {}
+    # AWS publishes no rate for GetComplianceDetailsByConfigRule, and one
+    # request a second is the rate Elastic's integration keeps to.
+    rate: { requests_per_sec: 1 }
+    rows: { decoder: json_at, at: "/ConfigRules", builder: config_rule }
+    construct:
+      lookup:
+        batch: 1
+        request:
+          path: /
+          headers:
+            X-Amz-Target: StarlingDoveService.GetComplianceDetailsByConfigRule
+            Content-Type: application/x-amz-json-1.1
+          body:
+            ConfigRuleName: "{{ ids[0].ConfigRuleName }}"
+            Limit: 100
+        rows: { decoder: json_at, at: "/EvaluationResults", builder: config_evaluation, content: json_verbatim }
+        paginate: { strategy: cursor, from: "body:/NextToken", into: "body:/NextToken" }
+        # 100,000 resources a rule.
+        max_pages: 1000
+        # A rule deleted since the listing must not hold the ones after it.
+        # AWS answers 400 for an expired credential too, so the code tells them
+        # apart.
+        skip_refused:
+          status: 400
+          body_contains: NoSuchConfigRuleException
+          name: "{{ ids[0].ConfigRuleName }}"

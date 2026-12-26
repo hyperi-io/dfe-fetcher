@@ -46,7 +46,7 @@ dfe-fetcher-db = { path = "crates/db" }
 dfe-fetcher-file = { path = "crates/file" }
 
 # Moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.84, <3", default-features = false }
+scalo = { version = ">=2.14.86, <3", default-features = false }
 # scalo's range, so its `SensitiveString` impl and our derives share one `JsonSchema` trait.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order"] }
 
@@ -92,6 +92,7 @@ http = "1.6.0"
 opentelemetry-proto = { version = "0.33.1", features = ["gen-tonic-messages", "metrics"] }
 prost = "0.14.6"
 glob = "0.3.4"
+libc = "0.2.191"
 parking_lot = "0.13.0"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 
@@ -130,8 +131,8 @@ format_push_string = "allow"
 unused_self = "allow"
 map_unwrap_or = "allow"
 
-# Full debug info takes a database-feature test build about 1 GiB more memory,
-# on a CI runner with 16 GB. Backtraces still carry file and line.
+# Full debug info can run a database-feature test build out of memory in CI.
+# Backtraces still carry file and line.
 [profile.test]
 debug = "line-tables-only"
 

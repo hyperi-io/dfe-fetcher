@@ -240,9 +240,9 @@ async fn a_clickhouse_tail_resumes_from_the_committed_keyset_through_typed_place
         .expect("pipeline state"),
     );
     let dir = tempfile::TempDir::new().unwrap();
-    let store: Arc<dyn CursorStore> = Arc::new(
-        dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-    );
+    let store: Arc<dyn CursorStore> = Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().to_str().unwrap(),
+    ));
     let build = || {
         let lease: Arc<dyn Lease> = Arc::new(Counting(AtomicI64::new(0)));
         let shape = DbShape::from_instance(&instance, "ch", &lease).expect("shape");
@@ -361,6 +361,22 @@ fn ca_file(pem: &[u8]) -> tempfile::NamedTempFile {
     file
 }
 
+/// Assert that `got` has the rows `want` has, or its reason, unmasked.
+fn check(who: &str, case: &str, want: &Result<u64, &str>, got: &Result<u64, String>) {
+    match (want, got) {
+        (Ok(rows), Ok(seen)) => assert_eq!(seen, rows, "{who}, {case}"),
+        (Err(text), Err(seen)) => {
+            assert!(seen.contains(text), "{who}, {case}: {seen}");
+            assert_eq!(
+                &masked(seen),
+                seen,
+                "{who}, {case}: the log masker leaves the reason whole"
+            );
+        }
+        _ => panic!("{who}, {case}: wanted {want:?}, got {got:?}"),
+    }
+}
+
 /// A ClickHouse store and a REST instance, each against a server on a private
 /// CA: they read with the CA named and fail naming the certificate without it.
 #[tokio::test]
@@ -388,42 +404,8 @@ async fn a_private_ca_is_trusted_only_when_the_tls_section_names_it() {
             Err("shares no suite, group or signature scheme"),
         ),
     ];
-    let check = |who: &str, case: &str, want: &Result<u64, &str>, got: &Result<u64, String>| match (
-        want, got,
-    ) {
-        (Ok(rows), Ok(seen)) => assert_eq!(seen, rows, "{who}, {case}"),
-        (Err(text), Err(seen)) => {
-            assert!(seen.contains(text), "{who}, {case}: {seen}");
-            assert_eq!(
-                &masked(seen),
-                seen,
-                "{who}, {case}: the log masker leaves the reason whole"
-            );
-        }
-        _ => panic!("{who}, {case}: wanted {want:?}, got {got:?}"),
-    };
-
     for (case, tls, want) in &cases {
-        let section = tls
-            .as_ref()
-            .map_or_else(String::new, |tls| format!("tls: {{ {tls} }}\n"));
-        let instance: DbInstance = scalo::yaml::from_str(
-            &format!(
-                "engine: clickhouse\nconnection_string: '{}/default'\n{section}topic: ch\nstores:\n  - {{ unit: one, shape: tail, query: 'SELECT toUInt64(1) AS n', key: [n] }}\n",
-                server.url
-            ),
-            "config.yaml",
-            scalo::yaml::Profile::Config,
-        )
-        .expect("instance parses");
-        let lease: Arc<dyn Lease> = Arc::new(Counting(AtomicI64::new(0)));
-        let mut config = Config::default();
-        config.dlq.enabled = false;
-        // A section no client can be built from is refused before any tick.
-        let got = match DbShape::from_instance(&instance, "ca", &lease) {
-            Ok(store) => Box::pin(tick_once(Box::new(store), config)).await,
-            Err(e) => Err(e.to_string()),
-        };
+        let got = tick_clickhouse(&format!("{}/default", server.url), tls.as_deref()).await;
         check("clickhouse", case, want, &got);
     }
 
@@ -551,18 +533,7 @@ async fn a_clickhouse_that_offers_p256_alone_is_reached_or_says_what_to_add() {
     ];
     for (case, tls, want) in &cases {
         let got = tick_clickhouse(&format!("{}/default", server.url), tls.as_deref()).await;
-        match (want, &got) {
-            (Ok(rows), Ok(seen)) => assert_eq!(seen, rows, "{case}"),
-            (Err(text), Err(seen)) => {
-                assert!(seen.contains(text), "{case}: {seen}");
-                assert_eq!(
-                    &masked(seen),
-                    seen,
-                    "{case}: the log masker leaves the reason whole"
-                );
-            }
-            _ => panic!("{case}: wanted {want:?}, got {got:?}"),
-        }
+        check("clickhouse", case, want, &got);
     }
 }
 
@@ -590,7 +561,7 @@ fn runs_on_the_os_roots(test: &str) -> bool {
 }
 
 /// One tick of a tail of one row on `url`, with `tls` as the body of the
-/// instance's section.
+/// instance's section. A section no client can be built from is refused before it.
 async fn tick_clickhouse(url: &str, tls: Option<&str>) -> Result<u64, String> {
     let section = tls.map_or_else(String::new, |tls| format!("tls: {{ {tls} }}\n"));
     let instance: DbInstance = scalo::yaml::from_str(
@@ -602,7 +573,7 @@ async fn tick_clickhouse(url: &str, tls: Option<&str>) -> Result<u64, String> {
     )
     .expect("instance parses");
     let lease: Arc<dyn Lease> = Arc::new(Counting(AtomicI64::new(0)));
-    let store = DbShape::from_instance(&instance, "ca", &lease).expect("shape");
+    let store = DbShape::from_instance(&instance, "ca", &lease).map_err(|e| e.to_string())?;
     let mut config = Config::default();
     config.dlq.enabled = false;
     Box::pin(tick_once(Box::new(store), config)).await

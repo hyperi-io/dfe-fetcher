@@ -99,18 +99,20 @@ async fn run(config: Config, window: Option<&FetchWindow>) -> (Result<(), String
     Box::pin(crate::builtin_run::run(config, "object_store", window)).await
 }
 
-/// One tick of the source committing its checkpoints to `store`.
-async fn run_checkpointed(
+/// One tick of the source committing its checkpoints to `store`, boxed
+/// because a `Config` held in the future passes clippy's large_futures limit.
+fn run_checkpointed(
     config: Config,
     store: Arc<dyn dfe_fetcher_core::CursorStore>,
-) -> (Result<(), String>, Vec<Landed>) {
-    // Boxed so this future stays under clippy's large_futures limit.
-    let built =
-        Box::new(crate::builtin_run::built_instance(&config, "object_store").expect("maps"));
-    Box::pin(crate::builtin_run::run_checkpointed(
-        config, &built, None, store,
-    ))
-    .await
+) -> futures::future::BoxFuture<'static, (Result<(), String>, Vec<Landed>)> {
+    Box::pin(async move {
+        let built = crate::builtin_run::built_instance(&config, "object_store").expect("maps");
+        let (outcome, rows) = Box::pin(crate::builtin_run::run_checkpointed(
+            config, &built, None, store,
+        ))
+        .await;
+        (outcome.map(drop), rows)
+    })
 }
 
 /// The source's health check as configured.
@@ -121,8 +123,7 @@ async fn health(config: Config) -> Result<bool, String> {
 /// A checkpoint store in a fresh temporary directory.
 fn cursor_store() -> (tempfile::TempDir, Arc<dyn dfe_fetcher_core::CursorStore>) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let store = dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap())
-        .expect("cursor store");
+    let store = dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap());
     (dir, Arc::new(store))
 }
 
@@ -452,6 +453,63 @@ async fn test_object_store_cloudtrail_event_lands_as_delivered() {
     assert_eq!(enriched(&rows[0]).row, expected);
 }
 
+/// A key with a `.` or `..` segment names another object once it is in a URL,
+/// so it is never requested. It is counted, and the objects beside it are read.
+#[tokio::test]
+async fn a_key_that_climbs_out_of_the_prefix_is_never_requested() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recording = metrics::set_default_local_recorder(&recorder);
+    let server = MockServer::start().await;
+    let keys = [
+        "logs/../private/x.jsonl",
+        "logs/./x.jsonl",
+        "logs/a..b/..x.jsonl",
+        "logs/x.jsonl",
+        "logs/..",
+    ];
+    let objects: Vec<String> = keys
+        .iter()
+        .zip(1..)
+        .map(|(key, hours)| contents(key, ago(hours), 9))
+        .collect();
+    mount_listing(&server, None, listing_page(&objects, None)).await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{\"id\":1}\n"))
+        .with_priority(10)
+        .mount(&server)
+        .await;
+    let store = s3_config(
+        &server,
+        vec![prefix("logs/", ObjectStoreFormat::Jsonl, "app")],
+    );
+
+    let (outcome, rows) = run(config(store), None).await;
+    outcome.expect("fetch");
+
+    let read: Vec<String> = paths(&server)
+        .await
+        .into_iter()
+        .filter(|at| !at.ends_with('/'))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            format!("/{BUCKET}/logs/x.jsonl"),
+            format!("/{BUCKET}/logs/a..b/..x.jsonl")
+        ]
+    );
+    assert_eq!(rows.len(), 2);
+    let refused: Vec<_> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == "dfe_fetcher_object_keys_refused_total")
+        .map(|(.., value)| value)
+        .collect();
+    assert_eq!(refused, [metrics_util::debugging::DebugValue::Counter(3)]);
+}
+
 /// The first tick reads what was written in the last day: an object older
 /// than that is listed but not read.
 #[tokio::test]
@@ -656,11 +714,15 @@ async fn a_multi_member_gzip_object_is_read_whole() {
 async fn each_format_frames_its_objects_records() {
     let server = MockServer::start().await;
     let cases: Vec<(&str, ObjectStoreFormat, Vec<u8>)> = vec![
-        ("gz/", ObjectStoreFormat::JsonGz, gzip(b"{\"id\":\"gz\"}\n")),
+        (
+            "gz/",
+            ObjectStoreFormat::JsonGz,
+            gzip(b"{\"id\":\"gz\",\"text\":\"[1]\"}\n"),
+        ),
         (
             "jsonl/",
             ObjectStoreFormat::Jsonl,
-            b"{\"id\":\"jl\"}\n".to_vec(),
+            b"{\"id\":\"jl\",\"text\":\"[1]\"}\n".to_vec(),
         ),
         (
             "array/",
@@ -670,7 +732,7 @@ async fn each_format_frames_its_objects_records() {
         (
             "object/",
             ObjectStoreFormat::Json,
-            b"{\"id\":\"jo\"}".to_vec(),
+            b"{\"id\":\"jo\",\"text\":\"[1]\"}".to_vec(),
         ),
         (
             "text/",
@@ -725,14 +787,17 @@ async fn each_format_frames_its_objects_records() {
                 "object_store.array_objects".to_string(),
                 json!({"id": "j2"})
             ),
-            ("object_store.gz_objects".to_string(), json!({"id": "gz"})),
+            (
+                "object_store.gz_objects".to_string(),
+                json!({"id": "gz", "text": "[1]"})
+            ),
             (
                 "object_store.jsonl_objects".to_string(),
-                json!({"id": "jl"})
+                json!({"id": "jl", "text": "[1]"})
             ),
             (
                 "object_store.object_objects".to_string(),
-                json!({"id": "jo"})
+                json!({"id": "jo", "text": "[1]"})
             ),
             (
                 "object_store.text_objects".to_string(),

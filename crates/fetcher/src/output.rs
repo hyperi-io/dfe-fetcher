@@ -40,8 +40,6 @@ use crate::error::{Error, Result};
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Taken {
     outputs: u64,
-    /// The longest wait an output asked for since it was last read.
-    wait: Option<Duration>,
 }
 
 const _: () = assert!(crate::config::MAX_ROUTE_DESTINATIONS <= 64);
@@ -60,15 +58,6 @@ impl Taken {
 
     fn mark(&mut self, position: usize) {
         self.outputs |= Self::bit(position);
-    }
-
-    fn ask_wait(&mut self, wait: Duration) {
-        self.wait = self.wait.max(Some(wait));
-    }
-
-    /// The longest wait an output asked for since the last call.
-    pub(crate) fn take_wait(&mut self) -> Option<Duration> {
-        self.wait.take()
     }
 }
 
@@ -135,7 +124,7 @@ impl OutputTransport {
     /// `payload` is a [`Bytes`] (scalo's `TransportSender::send` takes it by
     /// value); it is ref-counted, so the per-transport clone in `send_all` is
     /// cheap (no buffer copy).
-    async fn send(&self, key: &str, payload: Bytes, taken: &mut Taken) -> Result<()> {
+    async fn send(&self, key: &str, payload: Bytes) -> Result<()> {
         let start = std::time::Instant::now();
 
         trace!(
@@ -159,7 +148,7 @@ impl OutputTransport {
         )
         .record(elapsed.as_secs_f64());
 
-        send_outcome(self.name(), key, elapsed, result, taken)
+        send_outcome(self.name(), key, elapsed, result)
     }
 
     /// Whether a block send costs no more round trips than concurrent single
@@ -217,13 +206,12 @@ impl OutputTransport {
     }
 }
 
-/// What the caller does with `result`, noting in `taken` a wait the output asked for.
+/// What the caller does with `result`.
 fn send_outcome(
     name: &'static str,
     key: &str,
     elapsed: Duration,
     result: SendResult,
-    taken: &mut Taken,
 ) -> Result<()> {
     match result {
         SendResult::Ok => {
@@ -235,7 +223,8 @@ fn send_outcome(
             );
             Ok(())
         }
-        SendResult::Backpressured => {
+        // No transport built here asks for a wait of its own.
+        SendResult::Backpressured | SendResult::RetryAfter(_) => {
             debug!(
                 transport = name,
                 topic = key,
@@ -243,13 +232,6 @@ fn send_outcome(
             );
             Err(Error::Backpressured(format!(
                 "{name} transport backpressured"
-            )))
-        }
-        SendResult::RetryAfter(wait) => {
-            taken.ask_wait(wait);
-            Err(Error::Backpressured(format!(
-                "{name} transport asked for a {} ms wait",
-                wait.as_millis()
             )))
         }
         SendResult::Reject(e) => Err(Error::TransportRecord(format!(
@@ -270,7 +252,7 @@ fn send_outcome(
 /// Manages the fetcher's outputs: the default transports every record takes,
 /// plus the NAMED destination set a route can send a record to instead.
 ///
-/// Created from [`OutputConfig`] (with legacy [`KafkaConfig`](LegacyKafkaConfig)
+/// Created from [`OutputConfig`] (with the top-level `kafka` section as
 /// fallback). The default sends to all configured transports simultaneously;
 /// the named set is scalo's [`RoutedSender`], the same mechanism the receiver's
 /// destinations use.
@@ -305,8 +287,8 @@ impl OutputManager {
     /// Create a new output manager from configuration.
     ///
     /// If `output.kafka` is set, uses that. Otherwise falls back to the
-    /// legacy top-level `kafka` section by building a scalo `KafkaConfig`
-    /// from the legacy fields.
+    /// top-level `kafka` section by building a scalo `KafkaConfig` from its
+    /// fields.
     ///
     /// # Errors
     ///
@@ -442,10 +424,7 @@ impl OutputManager {
                 SendResult::FilteredDlq => {
                     refused.push(format!("destination {destination}: filtered to DLQ"));
                 }
-                waiting @ (SendResult::Backpressured | SendResult::RetryAfter(_)) => {
-                    if let SendResult::RetryAfter(wait) = waiting {
-                        taken.ask_wait(wait);
-                    }
+                SendResult::Backpressured | SendResult::RetryAfter(_) => {
                     backpressured.get_or_insert_with(|| {
                         Error::Backpressured(format!("destination {destination} backpressured"))
                     });
@@ -470,13 +449,6 @@ impl OutputManager {
         } else {
             Err(Error::TransportRecord(refused.join("; ")))
         }
-    }
-
-    /// Whether a named destination exists.
-    pub fn has_destination(&self, name: &str) -> bool {
-        self.destinations
-            .as_ref()
-            .is_some_and(|set| set.sender.has_route(name))
     }
 
     /// Send a message to all configured transports, as [`Self::send_all_but`] does.
@@ -511,7 +483,7 @@ impl OutputManager {
                 continue;
             }
             // Cheap ref-counted clone per transport (no buffer copy).
-            let sent = transport.send(key, payload.clone(), taken).await;
+            let sent = transport.send(key, payload.clone()).await;
             if sent.is_ok() {
                 taken.mark(position);
             }
@@ -579,13 +551,7 @@ impl OutputManager {
                 let result = results.next().unwrap_or_else(|| {
                     SendResult::Fatal(TransportError::Send("no answer for a record".into()))
                 });
-                match send_outcome(
-                    transport.name(),
-                    &records[i].0,
-                    elapsed,
-                    result,
-                    &mut taken[i],
-                ) {
+                match send_outcome(transport.name(), &records[i].0, elapsed, result) {
                     Ok(()) => taken[i].mark(position),
                     Err(e) => {
                         note_send_error(transport.name(), &e);
@@ -598,15 +564,6 @@ impl OutputManager {
             .into_iter()
             .map(|failure| failure.map_or(Ok(()), Err))
             .collect()
-    }
-
-    /// Check if all transports and named destinations are healthy.
-    pub fn all_healthy(&self) -> bool {
-        self.transports.iter().all(OutputTransport::is_healthy)
-            && self
-                .destinations
-                .as_ref()
-                .is_none_or(|set| set.sender.is_healthy())
     }
 
     /// Whether every default transport is healthy, which is what
@@ -694,7 +651,7 @@ async fn build_destinations(
 }
 
 /// Resolve the effective scalo Kafka config: `output.kafka` when set, else
-/// built from the legacy top-level `kafka` section. Produce-only: the empty
+/// built from the top-level `kafka` section. Produce-only: the empty
 /// consumer group never subscribes, though scalo still builds an idle consumer
 /// under a group id derived from the config. ONE resolution shared by the
 /// output transport and the DLQ's Kafka backend -- if they ever diverge,
@@ -712,8 +669,8 @@ pub fn resolve_kafka_config(
     kafka_config
 }
 
-/// Build a scalo [`KafkaConfig`](ScaloKafkaConfig) from the legacy
-/// fetcher-specific [`KafkaConfig`](LegacyKafkaConfig) section.
+/// Build a scalo [`KafkaConfig`](ScaloKafkaConfig) from the top-level
+/// `kafka` section.
 #[allow(clippy::module_name_repetitions)]
 pub fn build_scalo_kafka_config(legacy: &LegacyKafkaConfig) -> ScaloKafkaConfig {
     let mut config = ScaloKafkaConfig {
@@ -834,33 +791,29 @@ mod tests {
     use super::*;
     use crate::config::*;
 
-    /// A wait an output asks for holds the record, and the longest one is kept
-    /// until the emitter reads it.
+    /// A record the transport rejects or filters is dead-lettered. A fatal
+    /// send is the transport's fault whatever its text says, so none is.
     #[test]
-    fn a_wait_an_output_asks_for_is_kept_until_read() {
-        let mut taken = Taken::default();
-        for secs in [7, 3] {
-            let asked = SendResult::RetryAfter(Duration::from_secs(secs));
-            let outcome = send_outcome("kafka", "t", Duration::ZERO, asked, &mut taken);
-            assert!(
-                matches!(outcome, Err(Error::Backpressured(_))),
-                "{outcome:?}"
-            );
+    fn only_a_rejected_or_filtered_send_is_a_record_fault() {
+        let error = || {
+            TransportError::Send(
+                "Message production error: MessageSizeTooLarge (Broker: Message size too large)"
+                    .into(),
+            )
+        };
+        for (result, record_fault) in [
+            (SendResult::Reject(error()), true),
+            (SendResult::FilteredDlq, true),
+            (SendResult::Fatal(error()), false),
+        ] {
+            let outcome = send_outcome("kafka", "t", Duration::ZERO, result);
+            let as_expected = match &outcome {
+                Err(Error::TransportRecord(_)) => record_fault,
+                Err(Error::Transport(_)) => !record_fault,
+                _ => false,
+            };
+            assert!(as_expected, "{outcome:?}");
         }
-
-        assert_eq!(taken.take_wait(), Some(Duration::from_secs(7)));
-        assert_eq!(taken.take_wait(), None);
-    }
-
-    /// A fatal send is the transport's fault whatever its text says, so no
-    /// record is dead-lettered for it.
-    #[test]
-    fn a_fatal_send_is_never_a_record_fault() {
-        let fatal = SendResult::Fatal(TransportError::Send(
-            "Message production error: MessageSizeTooLarge (Broker: Message size too large)".into(),
-        ));
-        let outcome = send_outcome("kafka", "t", Duration::ZERO, fatal, &mut Taken::default());
-        assert!(matches!(outcome, Err(Error::Transport(_))), "{outcome:?}");
     }
 
     /// A bus destination that names a topic takes that topic with the suffix

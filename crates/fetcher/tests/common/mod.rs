@@ -771,9 +771,6 @@ pub async fn acquire_kafka(_test: &str) -> Option<(KafkaTestConfig, Option<Share
 /// container runtime, so an `acquire_*` helper should always find one of the
 /// two. If it finds neither, the test would pass VACUOUSLY -- green while
 /// exercising nothing.
-///
-/// The live-only probe in `skip_if_no_kafka!` stays a plain skip for the same
-/// reason: failing on it would assert an environment nobody agreed to provide.
 pub fn require_container_path_in_ci(service: &str, reason: &str) {
     assert!(
         std::env::var_os("CI").is_none(),
@@ -981,24 +978,6 @@ pub fn reassemble(frames: &[Vec<u8>]) -> (dfe_fetcher_core::envelope::Reassemble
         id = Some(envelope.head().snapshot_id);
     }
     (asm, id.expect("at least one frame"))
-}
-
-/// Skip test if Kafka is not reachable in the current test mode.
-///
-/// Usage: `skip_if_no_kafka!();` at the top of a test function.
-#[macro_export]
-macro_rules! skip_if_no_kafka {
-    () => {
-        let kf = common::kafka_test_config();
-        if !kf.is_reachable() {
-            eprintln!(
-                "Skipping: Kafka not reachable at {} (TEST_MODE={})",
-                kf.brokers,
-                common::TestMode::detect()
-            );
-            return;
-        }
-    };
 }
 
 // =============================================================================

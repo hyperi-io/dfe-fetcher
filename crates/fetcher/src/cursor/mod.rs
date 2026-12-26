@@ -13,7 +13,7 @@
 //! name it; this module keeps the file-backed store and re-exports the
 //! contract under its old path.
 //!
-//! Each connection keeps a cursor recording its last successful fetch window
+//! Each connection keeps a cursor recording how far each of its units has read
 //! (version 1); a framework unit keeps its checkpoint in the same store as a
 //! version-2 cursor. One JSON file per key; in-memory cache serves reads and
 //! an atomic write-then-rename persists each write.
@@ -146,6 +146,7 @@ units:
             last_fetch_records: 42,
             updated_at: Utc::now(),
             api_cursor: Some("next-page-token".to_string()),
+            units: std::collections::BTreeMap::new(),
             version: 1,
         };
 
@@ -166,6 +167,7 @@ units:
             last_fetch_records: 0,
             updated_at: Utc::now(),
             api_cursor: None,
+            units: std::collections::BTreeMap::new(),
             version: 1,
         };
 

@@ -7,17 +7,20 @@ description: |-
 
   The config file is re-read on SIGHUP, when the file changes, and every
   `config_reload_secs` when that is set. A reload that does not validate is
-  refused and the running config kept. Not every setting takes effect without
-  a restart.
+  refused and the running config kept, and an intake that cannot start on its
+  new settings goes back to its last working ones, or stays stopped when its
+  token, `allow_unauthenticated`, `allow_insecure_transport` or TLS changed.
+  Not every setting takes effect without a restart.
 
   **Hot-reloaded:**
   - `scheduler.default_interval_secs`, `scheduler.jitter_percent`,
     `cursor.default_window_hours`, `cursor.on_missing_cursor` -- the scheduler
     re-reads them on each tick
-  - `sources.*.filter`, `output.routes`, `output.topic_suffix`, `org_id`,
-    `default_org_id`, `unwrap_nested_json`, `accumulate`, `oversize`,
-    `self_regulation` -- each source re-reads them on each tick, and `org_id`
-    and `default_org_id` are also re-read for each extractor record
+  - `sources.*.filter`, `output.routes`, `output.topic_suffix`,
+    `kafka.topic_suffix`, `org_id`, `default_org_id`, `unwrap_nested_json`,
+    `accumulate`, `oversize`, `self_regulation` -- each source re-reads them
+    on each tick, and `org_id` and `default_org_id` are also re-read for each
+    extractor record
   - adding, removing or changing a source, `enabled` and credentials
     included -- its fetch task is started, stopped or rebuilt, its `env:` and
     `vault:` specs resolved first
@@ -30,12 +33,14 @@ description: |-
   **Requires pod restart:**
   - `output.*` other than the two above -- transports and destinations are
     built at startup
-  - `kafka.*` -- transport config bound at startup
+  - `kafka.*` other than `topic_suffix` -- transport config bound at startup
   - `metrics.*` -- metrics server binds at startup
   - `instance_id` -- cursor key prefix set at startup
   - `cursor.directory` -- cursor store created at startup
   - `scheduler.max_concurrent_fetches` -- semaphore created at startup
   - `dlq.*` -- DLQ created at startup
+  - `memory.*` -- memory guard created at startup
+  - `config_reload_secs` -- the reloader's own intervals are set at startup
   - `rest_client.*` -- the REST client and credential exchange client are
     built at startup
 type: object
@@ -180,6 +185,8 @@ properties:
       vector:
         enabled: false
         grpc_bind_address: 0.0.0.0:6000
+        listen_tls: null
+        allow_insecure_transport: false
         image: null
         instances: []
         acknowledgements:
@@ -345,7 +352,7 @@ properties:
     description: |-
       The memory-pressure brake on framework sources: when the memory guard
       crosses `pause_above` a source stops polling its provider until the
-      buffer drains below `resume_below`.
+      buffer drains below `resume_below`, or for `max_hold_secs`.
     $ref: "#/$defs/SelfRegulationConfig"
     default:
       enabled: true
@@ -567,11 +574,7 @@ $defs:
           topic: gcp_pubsub
           filter: null
       object_store:
-        description: |-
-          Object-store source family configuration (S3 / GCS / Azure Blob).
-
-          The S3 backend is live; GCS and Azure Blob are stubs that log-and-skip,
-          so naming them here does not fail the tick.
+        description: "Object-store source configuration: S3, and the stores that speak its API."
         $ref: "#/$defs/ObjectStoreSourceConfig"
         default:
           enabled: false
@@ -1953,7 +1956,7 @@ $defs:
         default: false
       token:
         description: |-
-          Org-admin user token (xoxa-... or xoxb-...) with `auditlogs:read`.
+          Org-admin user token (`xoxp-...`) with `auditlogs:read`.
           Always redacted on serialisation.
         type:
         - string
@@ -3425,6 +3428,7 @@ $defs:
           lookback: 3600s
           delay: null
           overlap: null
+          retention: null
       probe:
         description: The health-check request, when the API has a cheap one.
         anyOf:
@@ -3601,9 +3605,8 @@ $defs:
         A keyed digest over a canonical string of the built request, in the
         digest, the canonical string and the placement the profile's
         [`SignatureSpec`] names. Duo's Admin API signing is the `duo_v5` and
-        `duo_v2` presets of it; `duo_hmac` is the old spelling of the mode, and
-        a profile on that spelling with no `signature` block signs the `duo_v2`
-        the name used to mean.
+        `duo_v2` presets of it. A profile that accepts this mode with no
+        `signature` block is refused at load.
       type: string
       const: signature
     - description: |-
@@ -3915,8 +3918,7 @@ $defs:
 
       The same digest hashes the body and the signed headers where the canonical
       string carries those, because every supported scheme uses one hash
-      throughout. `sha1` is for Duo's legacy v2 scheme, which a signature block
-      that names no scheme falls back to.
+      throughout. `sha1` is for Duo's legacy v2 scheme.
     oneOf:
     - description: SHA-1; Duo v2 only.
       type: string
@@ -4236,6 +4238,16 @@ $defs:
         - $ref: "#/$defs/DurationText"
         - type: "null"
         default: null
+      retention:
+        description: |-
+          How far back the provider still serves records. Set it only where the
+          provider refuses a request for older ones: a unit further behind starts
+          a minute inside it, and the span it skipped is logged and counted when
+          it next reads.
+        anyOf:
+        - $ref: "#/$defs/DurationText"
+        - type: "null"
+        default: null
     additionalProperties: false
   WindowFormat:
     description: rfc3339_secs | rfc3339_millis | epoch_secs | epoch_millis | strftime:<pattern>
@@ -4452,8 +4464,8 @@ $defs:
               detail: Detail
       quoted:
         description: |-
-          Each framed row is a JSON string whose content is the row (AWS
-          Config's `Results`); it is unquoted before it is a row.
+          Each framed row is a JSON string holding the row, unquoted
+          before the row builder runs.
         type: boolean
         default: false
       builder:
@@ -4464,7 +4476,8 @@ $defs:
         default: null
       content:
         description: |-
-          What the rows are made of, `json` or `binary`, as a template rendered
+          What the rows are made of, `json`, `json_verbatim` (its string fields
+          are never unwrapped) or `binary`, as a template rendered
           once when the unit is bound (so a builder whose output a var decides
           can say `{{ vars.output_format == 'otlp' ? 'binary' : 'json' }}`); a
           binary row is emitted verbatim, never enriched, filtered, routed or
@@ -4843,6 +4856,16 @@ $defs:
       type: string
       const: cloudtrail_event
     - description: |-
+        An AWS Config rule passes as it came, unless its `CreatedBy` names the
+        service that made it: AWS refuses that rule's evaluations to anyone else.
+      type: string
+      const: config_rule
+    - description: |-
+        An AWS Config evaluation gets the rule the lookup asked about, as
+        `DescribeConfigRules` gave it, under `ConfigRuleInfo`.
+      type: string
+      const: config_evaluation
+    - description: |-
         A row's event time, from the field the unit's `time_field` var names,
         is also stamped as the `timestamp` the common header reads. The rest
         of the record is untouched, and a row with no usable time lands as it
@@ -5176,14 +5199,49 @@ $defs:
         - type: "null"
         default: null
       max_pages:
-        description: Page ceiling per batch.
+        description: |-
+          Page ceiling per batch. A batch with pages past it fails the unit: at
+          once when it reads a window or is a dump, else after the other batches
+          are read.
         type:
         - integer
         - "null"
         format: uint32
         minimum: 0
         default: null
+      skip_refused:
+        description: |-
+          The one refusal passed over rather than failing the unit, as of an item
+          deleted since the listing. Needs a `batch` of 1 and a unit that reads no
+          window and is no dump. The unit still fails when every batch is refused.
+        anyOf:
+        - $ref: "#/$defs/SkipRefusedSpec"
+        - type: "null"
+        default: null
     additionalProperties: false
+  SkipRefusedSpec:
+    description: |-
+      The provider's answer for an item that is gone, which its status alone does
+      not tell from a credential the provider no longer takes.
+    type: object
+    properties:
+      status:
+        description: The status the refusal carries.
+        type: integer
+        format: uint16
+        minimum: 0
+        maximum: 65535
+      body_contains:
+        description: The provider's error code, or other text only this refusal has.
+        type: string
+      name:
+        description: A template over `ids` for the name the warning gives the item.
+        type: string
+    additionalProperties: false
+    required:
+    - status
+    - body_contains
+    - name
   ManifestSpec:
     description: |-
       A manifest: the endpoint's rows are POINTERS to content, and the rows
@@ -5279,17 +5337,17 @@ $defs:
           The listing request reads `checkpoint` (`checkpoint.position`, RFC 3339,
           and `checkpoint.key`, both empty before the first commit) and lists only
           the items after it, in `(position, key)` order. The cap then ends the
-          tick and the next one lists the rest. Needs `key` and `position`, and no
-          `keyset`.
+          tick and the next one lists the rest, over the same window. Needs `key`
+          and `position`, no `keyset`, and a unit that is no dump.
         type: boolean
         default: false
       max_items:
         description: |-
-          Items fetched per key per tick. A lister with `key` and `position`
-          lists the rest on the next tick, from its committed item checkpoint.
-          A unit that reads the window, or a dump, fails the tick past the cap
-          rather than skip items. Any other unit stops paging at the cap and
-          counts the items left on that page.
+          Items fetched per key per tick. A lister with `key` and `position`, or
+          a manifest with `resume`, lists the rest on the next tick, from its
+          committed item checkpoint. Any other unit that reads the window, and a
+          dump, fails the tick past the cap rather than skip items. The rest stop
+          paging at the cap and count the items left on that page.
         type:
         - integer
         - "null"
@@ -5862,13 +5920,14 @@ $defs:
         default: 1000
       in_flight:
         description: |-
-          Concurrent sends per flush on a transport without a native batch call.
+          Records of a flush sent at a time: as one block when every default
+          output is Kafka, else as concurrent sends.
 
           Defaults to 1000, the default `max_rows`, and does not follow a
-          `max_rows` set higher: scalo's Kafka transport awaits each produce's
-          delivery report, so a bound below `max_rows` serialises the flush
-          against the broker's round trip. The batch does not grow with it, as
-          it is already in memory and already leased.
+          `max_rows` set higher. Each block or send waits for its delivery
+          report, so a bound below `max_rows` serialises the flush against the
+          broker's round trip. The batch does not grow with it, as it is already
+          in memory and already leased.
         type: integer
         format: uint
         minimum: 0
@@ -5913,6 +5972,13 @@ $defs:
         - $ref: "#/$defs/ClientTlsConfig"
         - type: "null"
         default: null
+      allow_insecure_transport:
+        description: |-
+          `clickhouse` only: take an `http://` connection string off loopback in
+          production. Default `false`: production refuses it, because the login
+          and the rows would cross the network in the clear.
+        type: boolean
+        default: false
       interval_secs:
         description: Fetch interval; the scheduler default when unset.
         type:
@@ -6467,7 +6533,13 @@ $defs:
     type: object
     properties:
       paths:
-        description: Globs of the files to read.
+        description: |-
+          Globs of the files to read. A symbolic link that leads to nothing or out
+          of the directory a glob starts in is skipped, and `**` enters no linked
+          folder. A `lost+found` at the root of a volume is skipped while it can't
+          be read. Anything else a glob reaches and can't read fails the tick. A
+          file is missed only when it lands after the listing with the change time
+          of the last file read and a path that sorts before it.
         type: array
         items:
           type: string
@@ -6567,7 +6639,9 @@ $defs:
     type: object
     properties:
       include:
-        description: Globs of the files to follow.
+        description: |-
+          Globs of the files to follow. Symbolic links are followed wherever they
+          lead, as `/var/log/containers` needs.
         type: array
         items:
           type: string
@@ -6698,6 +6772,8 @@ $defs:
         default:
           enabled: false
           grpc_bind_address: 0.0.0.0:6000
+          listen_tls: null
+          allow_insecure_transport: false
           image: null
           instances: []
           acknowledgements:
@@ -6859,6 +6935,23 @@ $defs:
           `grpc_bind_address` of its own, or on `vector` when there is none.
         type: string
         default: 0.0.0.0:6000
+      listen_tls:
+        description: |-
+          TLS for every listener of this section, as every scalo listener reads
+          it. `client_auth: required` is the one way a listener checks who is
+          pushing. Unset, the listeners serve plaintext, which production refuses
+          off loopback without `allow_insecure_transport`.
+        anyOf:
+        - $ref: "#/$defs/ServerTlsConfig"
+        - type: "null"
+        default: null
+      allow_insecure_transport:
+        description: |-
+          Let the listeners serve plaintext off loopback in production. Default
+          `false`. Set `true` only where something else protects the traffic,
+          such as a mesh that encrypts it.
+        type: boolean
+        default: false
       image:
         description: |-
           The image a container-mode instance runs when it names none, pinned by
@@ -6888,6 +6981,113 @@ $defs:
         $ref: "#/$defs/AcknowledgementsConfig"
         default:
           enabled: true
+  ServerTlsConfig:
+    description: |-
+      The `tls:` section every TLS server reads: a profile, and where its
+      certificate, key and client CA come from.
+
+      The certificate and key each take a `*_file` path or a `*_secret` spec,
+      never both, and the client CA takes `ca_files` or `ca_secret`. A spec is
+      anything `scalo::secrets::resolve` reads (`vault:`, `file:`, `aws:`,
+      `env:`) and needs the `secrets` feature.
+
+      ```yaml
+      tls:
+        profile: cnsa2
+        cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert
+        key_file: /etc/tls/tls.key        # or key_secret
+        ca_files: /etc/tls/ca.crt         # or a list, or ca_secret
+        client_auth: none                 # none | optional | required
+        reload_interval_secs: 30
+        handshake_timeout_ms: 10000
+      ```
+    type: object
+    properties:
+      profile:
+        description: |-
+          `cnsa2` (default) or `cnsa2-strict`. `public-web` is for clients
+          only and fails here.
+        $ref: "#/$defs/CryptoProfile"
+        default: cnsa2
+      exception:
+        description: |-
+          What this listener adds to `cnsa2` for clients that can't meet it,
+          with the reason, as in [`TlsException`].
+        anyOf:
+        - $ref: "#/$defs/TlsException"
+        - type: "null"
+        default: null
+      cert_file:
+        description: PEM certificate chain, leaf first.
+        type:
+        - string
+        - "null"
+        default: null
+      cert_secret:
+        description: Secret spec for the PEM certificate chain.
+        type:
+        - string
+        - "null"
+        default: null
+      key_file:
+        description: PEM private key.
+        type:
+        - string
+        - "null"
+        default: null
+      key_secret:
+        description: Secret spec for the PEM private key.
+        type:
+        - string
+        - "null"
+        default: null
+      ca_files:
+        description: PEM CA files client certificates must chain to. One path or a list.
+        anyOf:
+        - type: string
+        - type: array
+          items:
+            type: string
+        default: []
+      ca_secret:
+        description: Secret spec for the PEM CA bundle.
+        type:
+        - string
+        - "null"
+        default: null
+      client_auth:
+        description: Whether clients are asked for a certificate. Default `none`.
+        $ref: "#/$defs/ClientAuth"
+        default: none
+      reload_interval_secs:
+        description: |-
+          How often the sources are re-read, in seconds. `0` turns reload off.
+          Default 30.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 30
+      handshake_timeout_ms:
+        description: |-
+          How long a client has to finish its handshake, in milliseconds.
+          Default 10,000.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 10000
+    additionalProperties: false
+  ClientAuth:
+    description: Whether a server asks clients for a certificate.
+    oneOf:
+    - description: No client certificate is asked for.
+      type: string
+      const: none
+    - description: A client certificate is checked against the CA when one is presented.
+      type: string
+      const: optional
+    - description: Every client presents a certificate that chains to the CA.
+      type: string
+      const: required
   VectorInstance:
     description: A managed Vector instance configuration.
     type: object
@@ -7030,14 +7230,8 @@ $defs:
           enabled: true
   KafkaConfig:
     description: |-
-      Legacy Kafka producer configuration.
-
-      **Deprecated:** Use `output.kafka` (scalo `KafkaConfig`) instead.
-      This struct is kept for backward compatibility with existing config files
-      that use the top-level `kafka:` section. Will be removed in next major version.
-
-      Migration: move your `kafka:` settings under `output.kafka:` using scalo
-      `KafkaConfig` format (profiles, `librdkafka_overrides`, standard field names).
+      The Kafka producer. `output.kafka`, scalo's own section with its profiles,
+      replaces everything here but `topic_suffix` when set.
     type: object
     properties:
       brokers:
@@ -7098,7 +7292,7 @@ $defs:
           DLQ, and a bus destination with no broker settings of its own.
           `message.max.bytes` here sets the producer's record ceiling, and
           `producer.batch_size` is held under it. Not read when `output.kafka`
-          is set, which replaces this section.
+          is set.
         type: object
         additionalProperties:
           type: string
@@ -7591,7 +7785,7 @@ $defs:
       topic_suffix:
         description: |-
           Suffix appended to source topic names (e.g., "_land").
-          If set, takes precedence over legacy `kafka.topic_suffix`.
+          If set, takes precedence over `kafka.topic_suffix`.
         type:
         - string
         - "null"
@@ -8663,113 +8857,6 @@ $defs:
           enabled: true
           max_batch_bytes: 65536
           in_flight: 4
-  ServerTlsConfig:
-    description: |-
-      The `tls:` section every TLS server reads: a profile, and where its
-      certificate, key and client CA come from.
-
-      The certificate and key each take a `*_file` path or a `*_secret` spec,
-      never both, and the client CA takes `ca_files` or `ca_secret`. A spec is
-      anything `scalo::secrets::resolve` reads (`vault:`, `file:`, `aws:`,
-      `env:`) and needs the `secrets` feature.
-
-      ```yaml
-      tls:
-        profile: cnsa2
-        cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert
-        key_file: /etc/tls/tls.key        # or key_secret
-        ca_files: /etc/tls/ca.crt         # or a list, or ca_secret
-        client_auth: none                 # none | optional | required
-        reload_interval_secs: 30
-        handshake_timeout_ms: 10000
-      ```
-    type: object
-    properties:
-      profile:
-        description: |-
-          `cnsa2` (default) or `cnsa2-strict`. `public-web` is for clients
-          only and fails here.
-        $ref: "#/$defs/CryptoProfile"
-        default: cnsa2
-      exception:
-        description: |-
-          What this listener adds to `cnsa2` for clients that can't meet it,
-          with the reason, as in [`TlsException`].
-        anyOf:
-        - $ref: "#/$defs/TlsException"
-        - type: "null"
-        default: null
-      cert_file:
-        description: PEM certificate chain, leaf first.
-        type:
-        - string
-        - "null"
-        default: null
-      cert_secret:
-        description: Secret spec for the PEM certificate chain.
-        type:
-        - string
-        - "null"
-        default: null
-      key_file:
-        description: PEM private key.
-        type:
-        - string
-        - "null"
-        default: null
-      key_secret:
-        description: Secret spec for the PEM private key.
-        type:
-        - string
-        - "null"
-        default: null
-      ca_files:
-        description: PEM CA files client certificates must chain to. One path or a list.
-        anyOf:
-        - type: string
-        - type: array
-          items:
-            type: string
-        default: []
-      ca_secret:
-        description: Secret spec for the PEM CA bundle.
-        type:
-        - string
-        - "null"
-        default: null
-      client_auth:
-        description: Whether clients are asked for a certificate. Default `none`.
-        $ref: "#/$defs/ClientAuth"
-        default: none
-      reload_interval_secs:
-        description: |-
-          How often the sources are re-read, in seconds. `0` turns reload off.
-          Default 30.
-        type: integer
-        format: uint64
-        minimum: 0
-        default: 30
-      handshake_timeout_ms:
-        description: |-
-          How long a client has to finish its handshake, in milliseconds.
-          Default 10,000.
-        type: integer
-        format: uint64
-        minimum: 0
-        default: 10000
-    additionalProperties: false
-  ClientAuth:
-    description: Whether a server asks clients for a certificate.
-    oneOf:
-    - description: No client certificate is asked for.
-      type: string
-      const: none
-    - description: A client certificate is checked against the CA when one is presented.
-      type: string
-      const: optional
-    - description: Every client presents a certificate that chains to the CA.
-      type: string
-      const: required
   CoalesceConfig:
     description: |-
       How `send_batch` joins small blocks for one endpoint into one `RouteBatch`
@@ -8895,7 +8982,7 @@ $defs:
         description: |-
           The widest span one tick fetches, in hours, and the lookback when no
           cursor exists -- a source further behind than this drains a span per
-          tick, floored at the fetch interval.
+          tick, floored at the time from one tick to the next.
         type: integer
         format: uint64
         minimum: 0

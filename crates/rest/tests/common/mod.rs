@@ -660,7 +660,8 @@ async fn s3_object(
 ///
 /// Bucket `held` answers `ListMultipartUploads`; bucket `refused` refuses it
 /// `AccessDenied`, its times sit just behind the clock, and from the third
-/// listing the clock has moved two minutes on.
+/// listing the clock has moved two minutes on. Bucket `blank` is `held` with
+/// nothing inside `old.jsonl`.
 async fn s3mp_list(
     State(state): State<Shared>,
     Path(bucket): Path<String>,
@@ -739,7 +740,10 @@ async fn s3mp_list(
     ))
 }
 
-async fn s3mp_object(Path((_bucket, key)): Path<(String, String)>) -> Response {
+async fn s3mp_object(Path((bucket, key)): Path<(String, String)>) -> Response {
+    if bucket == "blank" && key == "old.jsonl" {
+        return String::new().into_response();
+    }
     format!("{{\"object\":\"{key}\"}}\n").into_response()
 }
 

@@ -40,14 +40,14 @@ scheduler:
 # =============================================================================
 # Native Sources (Rust-native, maintained in this repo)
 # =============================================================================
-# Decision: use native source when a good Rust crate exists.
-# Otherwise, use a container extractor.
+# Profile, container or Vector: see "Profile, container or Vector" in
+# docs/extractors.md.
 
-# Sources -- filter is HOT-RELOADED (re-evaluated per record).
-# enabled, credentials, services, topic REQUIRE RESTART.
+# Sources -- HOT-RELOADED. A source added, removed or changed is started,
+# stopped or rebuilt, and a filter is re-read on each tick.
 sources:
   aws:
-    enabled: false              # REQUIRES RESTART
+    enabled: false
     # region may be a literal value, env:VAR_NAME, or vault:<mount>/data/<path>:<key>.
     # A vault: spec names the KV v2 mount followed by a literal `data` segment;
     # without `data` the whole path is read under the default `secret` mount.
@@ -235,7 +235,7 @@ sources:
     enabled: false
     # Slack audit logs. Enterprise Grid only - the audit API isn't
     # available on Pro/Business+.
-    # token: ""                # xoxa-... or xoxb-... org-admin token with
+    # token: ""                # xoxp-... org-admin user token with
                                # `auditlogs:read` scope.
     # credential_secret: "vault:kv/data/slack:audit_token"
     services:
@@ -375,8 +375,7 @@ sources:
   #
   # Polls bucket prefixes for new objects, parses gzipped JSON-lines / JSON /
   # plain text, and emits one record per line. Used for log feeds that only
-  # deliver via bucket (CloudTrail, VPC Flow Logs, WAF, Cloud Logging storage
-  # sinks, Azure diagnostic-to-blob).
+  # deliver via bucket (WAF, GuardDuty exports, VPC Flow Logs).
   #
   # Formats: json_gz | jsonl | json | xml | text_gz | text
   # ---------------------------------------------------------------------------
@@ -384,7 +383,7 @@ sources:
   object_store:
     enabled: false
     topic: "object_store"
-    # filter: '_dfe_fetcher_object.bucket == "my-cloudtrail-bucket"'
+    # filter: '_dfe_fetcher_object.bucket == "aws-waf-logs-example"'
     backends: []
       # --- S3 example ---
       # - provider: s3
@@ -397,14 +396,14 @@ sources:
       #   # credential lacks s3:ListBucketMultipartUploads (default 300).
       #   # settle_secs: 300
       #   buckets:
-      #     - bucket: my-cloudtrail-bucket
+      #     - bucket: aws-waf-logs-example
       #       prefixes:
-      #         - prefix: "AWSLogs/123456789012/CloudTrail/ap-southeast-2/"
+      #         - prefix: "AWSLogs/123456789012/WAFLogs/ap-southeast-2/"
       #           format: json_gz
-      #           source_tag: "aws_cloudtrail"
-      #           # topic: "cloudtrail"   # override the source-level topic
+      #           source_tag: "aws_waf"
+      #           # topic: "waf"          # override the source-level topic
       #         - prefix: "AWSLogs/123456789012/vpcflowlogs/"
-      #           format: json_gz
+      #           format: text_gz
       #           source_tag: "aws_vpc_flow"
 
   # ---------------------------------------------------------------------------
@@ -487,7 +486,7 @@ sources:
     # filter: 'severity != "INFO"'  # hot-reloaded
 
   # ---------------------------------------------------------------------------
-  # Declarative REST sources (the source framework) -- REQUIRE RESTART
+  # Declarative REST sources (the source framework)
   # ---------------------------------------------------------------------------
   # An instance binds a PROFILE (the shape of an API: base URL template,
   # accepted auth modes, endpoints with their decoder and pager) to this
@@ -686,14 +685,14 @@ oversize:
 
 # The memory-pressure brake: when the memory guard crosses `pause_above` a
 # framework source stops polling its provider and flushes what it holds, and
-# resumes below `resume_below`.
+# resumes below `resume_below` or after `max_hold_secs`.
 self_regulation:
   enabled: true
   pause_above: 0.80
   resume_below: 0.65
 
 # =============================================================================
-# External Extractors -- ALL REQUIRE RESTART
+# External Extractors -- HOT-RELOADED: a changed one is stopped and replaced
 # =============================================================================
 # For tools that don't have good Rust crates -- wrap in containers.
 # One container per source + config. Can run N instances with different configs.
@@ -742,35 +741,8 @@ extractors:
     #     M365_CLIENT_ID: "client-beta-uuid"
     #     M365_CLIENT_SECRET: "vault:kv/data/m365/beta:client_secret"
 
-    # --- Filebeat sidecar examples -----------------------------------
-    # Use Filebeat for log sources that established tools handle well.
-    # Each runs as a container extractor -- stdout (JSON lines) or HTTP POST.
-
-    # Example: Syslog collection via Filebeat
-    # - name: filebeat-syslog
-    #   image: docker.elastic.co/beats/filebeat:8.17.0    # REQUIRES RESTART
-    #   mode: continuous                                    # REQUIRES RESTART
-    #   communication: http                                 # Posts to /ingest/syslog
-    #   topic: syslog
-    #   env:
-    #     FETCHER_INGEST_URL: "http://localhost:8080/ingest/syslog"
-    #   volumes:
-    #     - "/var/log/syslog:/var/log/syslog:ro"
-    #     - "./filebeat-syslog.yml:/usr/share/filebeat/filebeat.yml:ro"
-    #   max_restart_attempts: 0
-    #   max_restart_backoff_secs: 60
-
-    # Example: Windows event log forwarding
-    # - name: filebeat-winevt
-    #   image: docker.elastic.co/beats/filebeat:8.17.0
-    #   mode: continuous
-    #   communication: http
-    #   topic: windows_events
-    #   volumes:
-    #     - "/mnt/winevt:/var/log/winevt:ro"
-    #     - "./filebeat-winevt.yml:/usr/share/filebeat/filebeat.yml:ro"
-
-    # Example: Custom application logs (stdout JSON output)
+    # Filebeat with its console output, which prints JSON lines. It has no HTTP
+    # output, so it can't post to /ingest.
     # - name: filebeat-applog
     #   image: docker.elastic.co/beats/filebeat:8.17.0
     #   mode: continuous
@@ -790,6 +762,14 @@ extractors:
     # Unset, such an instance is refused at load. A deployment sets it from the
     # stack's pinned Vector with DFE_FETCHER_EXTRACTORS__VECTOR__IMAGE.
     # image: timberio/vector:<tag>@sha256:<digest>
+    # scalo's server TLS section for every Vector listener. Unset, they are
+    # cleartext, which production refuses off loopback unless
+    # allow_insecure_transport is true (a mesh or TLS proxy already in front).
+    # client_auth: required makes each sender present a certificate.
+    # listen_tls:
+    #   cert_file: /etc/dfe-tls/tls.crt
+    #   key_file: /etc/dfe-tls/tls.key
+    # allow_insecure_transport: false
     # On (the default), a push is answered only once its events reach the
     # outputs or the DLQ confirms them, and a failure answers UNAVAILABLE so
     # Vector re-sends. Off, a push is answered once queued and a crash loses it.
@@ -824,9 +804,13 @@ extractors:
     #   topic: firewall
 
 # =============================================================================
-# Ingest server -- REQUIRES RESTART
+# Ingest server -- HOT-RELOADED: a change closes the listener and starts it again
 # =============================================================================
-# HTTP server binds at startup; auth token resolved once.
+# A listener that can't bind stops the process at startup. A reload to one goes
+# back to the settings that last worked, unless it changed `auth_token` or
+# `allow_unauthenticated`: then the listener stays stopped and is tried again.
+# While a new `auth_token` can't be read, a listener with a token keeps that one
+# and a listener with none stops.
 # Off by default for two reasons. The listener counts as work, so turning it on
 # holds this fetcher out of idle whether or not anything ever posts to it. And
 # `/ingest/{source}/{topic}` takes its destination from the URL, so an enabled
@@ -852,7 +836,7 @@ ingest:
 # Output transport -- REQUIRES RESTART
 # =============================================================================
 # Transport connections are established at startup.
-# Default: kafka (backward compatible with top-level kafka: section)
+# Default: kafka, built from the top-level kafka: section.
 #
 # Every record goes to the transports under `type` -- its own topic on the bus,
 # the configured endpoint on the direct transport. `destinations` declares other
@@ -889,12 +873,12 @@ ingest:
 #       match_value: "refund"
 #       destination: ["orders", "orders_archive"]    # keeps the fetching _source
 
-# Kafka -- REQUIRES RESTART, topic_suffix included.
+# Kafka -- REQUIRES RESTART, all but topic_suffix.
 kafka:
   brokers:                        # REQUIRES RESTART
     - "localhost:9092"
   client_id: "dfe-fetcher"       # REQUIRES RESTART
-  topic_suffix: "_land"          # REQUIRES RESTART: the Vector extractor builds its topics once at start
+  topic_suffix: "_land"          # HOT-RELOADED
   sasl:
     enabled: false
     mechanism: "SCRAM-SHA-512"
@@ -922,7 +906,7 @@ kafka:
   #   message.max.bytes: "8388608"
 
 # =============================================================================
-# Buffer / Memory -- REQUIRES RESTART
+# Memory -- REQUIRES RESTART
 # =============================================================================
 # The memory guard, sized by the runtime. Env:
 # DFE_FETCHER_MEMORY_LIMIT_BYTES and DFE_FETCHER_MEMORY_PRESSURE_THRESHOLD.
@@ -973,13 +957,15 @@ version_check:
 # =============================================================================
 # Cursor Store (incremental fetching)
 # =============================================================================
-# Tracks the last successful fetch window per source so restarts resume
-# from where they left off instead of re-fetching the same time range.
+# Tracks how far each unit of a source has read so restarts resume from where
+# they left off instead of re-fetching the same time range. A unit the provider
+# rejects stays where it was and the source's other units read on.
 # One file PER KEY under a PVC-backed directory. Persists across pod restarts.
 # directory REQUIRES RESTART (cursor store created at startup).
 # default_window_hours is HOT-RELOADED. It caps how wide ONE tick's window can
 # be, so a source hours behind drains a span per tick instead of asking for the
-# whole backlog, and it is the lookback when no cursor exists.
+# whole backlog, and it is the lookback when no cursor exists. The time from one
+# tick to the next is the cap where that is longer.
 # Unset, the store falls back to the directory holding the config file.
 # A tick with no cursor stored, or no cursor store, is a cold start: it counts
 # in dfe_fetcher_cursor_cold_start_total{source}, and the first one per source
@@ -1005,9 +991,9 @@ version_check:
 # =============================================================================
 # Served at /scaling/pressure on the metrics listener for an external
 # autoscaler to read. The chart declares none: the fetcher polls its providers
-# and does not scale out. The pressure follows the buffered bytes against the
-# memory guard's limit and the memory in use, and reads 0 while every output
-# is down. `enabled` and `memory_gate_threshold` are its only keys.
+# and does not scale out. The pressure is the process's memory as a percentage of
+# the memory guard's limit, and reads 0 while any default output is down. Leave
+# `runtime_feed` off: the fetcher feeds the pressure itself.
 scaling:
   enabled: true
   memory_gate_threshold: 0.8  # pressure jumps to 100 at this memory ratio
@@ -1059,6 +1045,8 @@ scaling:
 #       enabled: true
 #       engine: clickhouse              # HTTP interface, server-side JSON; a tail binds typed placeholders whose types come from DESCRIBE
 #       connection_string: "vault:kv/data/<team>/clickhouse:http_url"   # http[s]://user:password@host:8123/database
+#       # Production refuses an http URL off loopback unless this is true.
+#       # allow_insecure_transport: false
 #       # For an https URL, scalo's client TLS section. A private CA is named here,
 #       # and ClickHouse 24.8 and 25.3 then need secp256r1 as well.
 #       # tls:

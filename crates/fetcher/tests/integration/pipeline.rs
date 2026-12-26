@@ -162,7 +162,7 @@ async fn test_cursor_file_store_incremental_window() {
     use dfe_fetcher::cursor::{CursorStore, CursorValue};
 
     let dir = tempfile::TempDir::new().unwrap();
-    let store = FileCursorStore::new(dir.path().to_str().unwrap()).unwrap();
+    let store = FileCursorStore::new(dir.path().to_str().unwrap());
 
     // No cursor: should return None
     let key = "test-instance.aws.cloudtrail";
@@ -176,6 +176,7 @@ async fn test_cursor_file_store_incremental_window() {
         last_fetch_records: 100,
         updated_at: now,
         api_cursor: None,
+        units: std::collections::BTreeMap::new(),
         version: 1,
     };
     store.set(key, &cursor).await.unwrap();
@@ -202,6 +203,7 @@ async fn test_cursor_file_store_incremental_window() {
         last_fetch_records: 250,
         updated_at: Utc::now(),
         api_cursor: Some("next-page-token".to_string()),
+        units: std::collections::BTreeMap::new(),
         version: 1,
     };
     store.set(key, &cursor2).await.unwrap();

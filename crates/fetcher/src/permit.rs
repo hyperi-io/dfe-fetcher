@@ -13,8 +13,9 @@
 //! it asks its provider for more.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::metrics::Metrics;
@@ -46,24 +47,20 @@ impl TickPermit {
         TICK.scope(Arc::clone(self), work).await
     }
 
-    fn slot(&self) -> MutexGuard<'_, Option<OwnedSemaphorePermit>> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     async fn take(&self) -> bool {
-        if self.slot().is_some() {
+        if self.held.lock().is_some() {
             return true;
         }
         let Ok(permit) = Arc::clone(&self.slots).acquire_owned().await else {
             return false;
         };
-        *self.slot() = Some(permit);
+        *self.held.lock() = Some(permit);
         self.metrics.inc_active_fetches();
         true
     }
 
     fn give_up(&self) {
-        if self.slot().take().is_some() {
+        if self.held.lock().take().is_some() {
             self.metrics.dec_active_fetches();
         }
     }
@@ -79,6 +76,12 @@ impl Drop for TickPermit {
 pub(crate) fn give_up() {
     // Outside a scheduled tick there is no permit to give up.
     let _ = TICK.try_with(|tick| tick.give_up());
+}
+
+/// Whether this task runs a tick that has given its permit up.
+pub(crate) fn given_up() -> bool {
+    TICK.try_with(|tick| tick.held.lock().is_none())
+        .unwrap_or(false)
 }
 
 /// Take a permit again for the tick this task runs, if it runs one and gave its

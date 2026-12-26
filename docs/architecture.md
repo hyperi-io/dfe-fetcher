@@ -56,7 +56,7 @@ config:
 ---
 flowchart LR
     accTitle: L3 Components -- dfe-fetcher
-    accDescr: dfe-engine writes the fetcher's config. APIs, databases and files feed the source framework, and external tools feed the extractors. Inside dfe-fetcher both hand records to the emitter, which sends them to Kafka topics or a DFE service over gRPC. A record the transport refuses for good goes to the dead letters.
+    accDescr: dfe-engine writes the fetcher's config. APIs, databases and files feed the source framework, and external tools feed the extractors. Inside dfe-fetcher both hand records to the emitter, which sends them to Kafka topics or a DFE service over gRPC. A record the transport rejects for good goes to the dead letters.
     engine("<b>dfe-engine</b><br/><span>writes the config</span>")
     subgraph IN["Inputs"]
         direction LR
@@ -78,7 +78,7 @@ flowchart LR
     IN --> FETCH
     FETCH --> kafka
     FETCH --> grpc
-    FETCH -.->|refused<br/>for good| dlq
+    FETCH -.->|rejected<br/>for good| dlq
   class providers,tools ext
   class engine control
   class framework,extractors,emitter part
@@ -109,8 +109,8 @@ flowchart LR
 2. The **Source framework** ticks each connection on its interval. A reader pulls one window of events, a whole store as a dump, or messages off a queue.
 3. The **Extractors** run alongside it. A container's stdout, a post to the ingest endpoint and a Vector push each arrive as records with no tick behind them.
 4. Each record is stamped with its source, org and timestamps and batched. The **Emitter** sends every batch.
-5. A record lands on Kafka, or goes straight to a DFE service over gRPC. One the transport refuses for good goes to the dead letters.
-6. Once the transport has taken a batch, the source framework commits its cursor. A tick that fails commits nothing and fetches again.
+5. A record lands on Kafka, or goes straight to a DFE service over gRPC. One the transport rejects for good goes to the dead letters, or is dropped and counted when no DLQ can hold it.
+6. Once a unit's records are all acknowledged, the source framework moves that unit's position. A unit that fails stays where it was and fetches again.
 
 ## Components
 
@@ -118,7 +118,7 @@ flowchart LR
 |---|---|---|
 | Source framework | Schedules each connection, runs its reader and holds its cursor | [internals.md](internals.md) |
 | Extractors | Runs external tools and listens for their records | [extractors.md](extractors.md) |
-| Emitter | Sends every batch, retries backpressure and dead-letters refused records | [delivery.md](delivery.md) |
+| Emitter | Sends every batch, retries backpressure and dead-letters rejected records | [delivery.md](delivery.md) |
 
 A reader is one of three types: `RestShape` for a REST profile, `DbShape` for a database and `FileShape` for files. A REST provider is a YAML profile, so adding one needs no Rust. The profile grammar is in [reference/profile-grammar.md](reference/profile-grammar.md).
 
@@ -126,10 +126,10 @@ A reader is one of three types: `RestShape` for a REST profile, `DbShape` for a 
 
 | Dependency | Needed for | Swappable |
 |---|---|---|
-| Kafka | The default transport and, on Kubernetes, the dead-letter topic `dfe_fetcher_dlq` | Any broker the `kafka.brokers` list reaches. `output.type: grpc` drops it from the data path |
+| Kafka | The default transport and the default dead-letter topic `dfe_fetcher_dlq` | Any broker the `kafka.brokers` list reaches. `output.type: grpc` drops it from the data path |
 | A DFE service over gRPC | `output.type: grpc` or `both`, and route destinations | dfe-loader, a transform or the archiver, by endpoint |
 | Persistent volume | The cursor store, 1 GiB at `/var/lib/dfe-fetcher` | Any storage class. Without it every restart starts cold |
-| Secrets manager | Provider credentials, as `vault:<mount>/<path>:<key>` specs | OpenBao or Vault, an env var, a file or a literal. `aws:` specs are refused |
+| Secrets manager | Provider credentials, as `vault:<mount>/<path>:<key>` specs | OpenBao or Vault, an env var, a file or a literal. `aws:` specs are rejected |
 | Docker or podman | Container extractors | Either runtime |
 | ODBC drivers | `sources.db` with the `odbc` engine | The image has the PostgreSQL, MariaDB and SQLite drivers ([reference/db-drivers.md](reference/db-drivers.md)) |
 
@@ -236,17 +236,17 @@ flowchart LR
 
 KEDA never scales a fetcher. It polls its upstreams rather than draining a queue, so a second replica would fetch the same windows twice. Several accounts of one provider can share a fetcher through a `connections` list or several `sources.rest` instances.
 
-The release image has every database engine, the file tailer and jemalloc. A source build without the `db-*` or `file-tail` features refuses a config naming the missing engine at load, and says which feature to build.
+The release image has every database engine, the file tailer and jemalloc. A source build without the `db-*` or `file-tail` features rejects a config naming the missing engine at load, and says which feature to build.
 
 ## Design considerations
 
 **Security.** Every provider connection is outbound. The ingest endpoint (8080) and the Vector receiver (6000) ship off. An enabled ingest listener with no `auth_token` will not start unless `ingest.allow_unauthenticated` is set, because `/ingest/{source}/{topic}` takes its topic from the URL.
 
-**Reliability.** A cursor or queue ack is written once the transport has taken the batch, never before. A failed tick fetches again, so delivery is at least once and a replay can duplicate. A container's stdout is best effort, because a pipe can't be read twice.
+**Reliability.** A cursor or queue ack is written once the transport has taken the batch, never before. Delivery is at least once, so a replay can duplicate. A container's stdout is best effort, because a pipe can't be read twice.
 
-**Operations.** The config file reloads on SIGHUP, a file change or a timer, and a reload that fails validation is refused. On Kubernetes the chart rolls the pod for most config edits. [reference/configuration.md](reference/configuration.md) has the cascade and what reloads. Metrics and health answer on 9090 (`/metrics`, `/livez`, `/readyz`).
+**Operations.** The config file reloads on SIGHUP, a file change or a timer, and a reload that fails validation is rejected. On Kubernetes the chart rolls the pod for most config edits. The cascade and what reloads are in [reference/configuration.md](reference/configuration.md). Metrics and health answer on 9090 (`/metrics`, `/livez`, `/readyz`).
 
-**Performance.** A provider's API sets the pace, so the fetcher spends most of its time waiting on remote calls. It doesn't follow the zero-allocation hot-path rules of the loader and receiver. When memory pressure crosses `self_regulation.pause_above`, a running tick stops polling for at most `max_hold_secs` and lets the provider hold the backlog.
+**Performance.** A provider's API sets the pace, so the fetcher spends most of its time waiting on remote calls. It doesn't follow the zero-allocation hot-path rules of the loader and receiver. When memory pressure crosses `self_regulation.pause_above`, a running tick flushes its batch, then stops polling for at most `max_hold_secs`.
 
 ## Why it's built this way
 

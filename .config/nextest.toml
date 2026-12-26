@@ -13,7 +13,8 @@ experimental = ["setup-scripts"]
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 10 }
 
-# Pulls every image the tests start, retrying a failed pull, before any test runs.
+# Pulls every image the tests start, retrying a failed pull, and flushes the
+# build's writes, before any test runs.
 [scripts.setup.pull-test-images]
 command = { command-line = "scripts/pull-test-images.sh", relative-to = "workspace-root" }
 # Ends a pull that hangs, rather than holding the run until the CI job times out.

@@ -134,13 +134,17 @@ cargo build --release
 
 `--config` goes before the subcommand. [config.example.yaml](config.example.yaml) enables no source, so the fetcher starts idle and logs `no work configured` until a source, an extractor or the ingest listener is switched on. Metrics and health answer on port 9090 (`/metrics`, `/livez`, `/readyz`), and `/readyz` answers `{"status":"ready"}` when idle. The ingest HTTP endpoint on 8080 and the Vector gRPC receiver on 6000 are off until a deployment turns them on.
 
-A default build has the REST sources and the file dump. The database engines and the file tailer are cargo features of `crates/fetcher/Cargo.toml` (`db-odbc`, `db-clickhouse`, `db-mongodb`, `db-hana`, `file-tail`), and a config naming an engine the binary lacks is refused at load with the feature to build. The release image is built with all five and `jemalloc` (`build.rust.features` in `.hyperi-ci.yaml`).
+A default build has the REST sources and the file dump. The database engines and the file tailer are cargo features of `crates/fetcher/Cargo.toml` (`db-odbc`, `db-clickhouse`, `db-mongodb`, `db-hana`, `file-tail`). A config naming an engine the binary lacks is rejected at load with the feature to build. The release image is built with all five and `jemalloc` (`build.rust.features` in `.hyperi-ci.yaml`).
 
 ## Configuration
 
-[config.example.yaml](config.example.yaml) is the annotated reference, [docs/config-schema.yaml](docs/config-schema.yaml) the generated list of every key, and [docs/reference/profile-grammar.md](docs/reference/profile-grammar.md) the profile grammar field by field. Settings load through a cascade: CLI flags, then `DFE_FETCHER_*` environment variables, then the config file, then defaults. The file is the one `--config` names, else the one `DFE_FETCHER_CONFIG` names. With neither, scalo's search for `settings.yaml` and `defaults.yaml` stands in, with `.env` read from the working directory, as [docs/reference/configuration.md](docs/reference/configuration.md) sets out. Each provider has its typed block (`sources.aws`, `sources.okta`, and so on), and `sources.rest.<id>` takes a shipped or inline profile. A second account of a provider, or an API with no typed block, is a `sources.rest.<id>` instance. The id is the connection id: the cursor key, the metric and log label, and the prefix of `_source_fetcher` on every record.
+[config.example.yaml](config.example.yaml) is the annotated reference, [docs/config-schema.yaml](docs/config-schema.yaml) the generated list of every key the fetcher defines and [docs/reference/profile-grammar.md](docs/reference/profile-grammar.md) the profile grammar field by field. The runtime's `memory` section is in [docs/reference/configuration.md](docs/reference/configuration.md#memory) and its `version_check` section in the example.
 
-Credential and identity fields take a spec: `vault:<mount>/<path>:<key>` (or its `bao:` and `openbao:` spellings), `env:NAME`, `file:<path>`, or a literal. Identity fields (tenant, account, client id and the like) resolve at startup, and one that cannot be resolved stops the process with a configuration error. A reload that changes a source resolves its specs again. A provider secret resolves on first use and is held until its source is rebuilt or the process restarts, so a secret rotated behind an unchanged spec takes a restart. An `aws:` spec is refused at load, because the fetcher is not built with the AWS Secrets Manager resolver. [Credentials in Kubernetes](docs/cloud-setup/README.md#credentials-in-kubernetes) shows how a deployment supplies them.
+Settings load through a cascade: CLI flags, then `DFE_FETCHER_*` environment variables, then the config file, then defaults. The file is the one `--config` names, else the one `DFE_FETCHER_CONFIG` names. With neither, scalo searches for `settings.yaml` and `defaults.yaml` and reads `.env` from the working directory.
+
+Most providers have a typed block (`sources.aws`, `sources.okta` and so on). A second account goes in that block's `connections` list where it has one, else in a `sources.rest.<id>` instance. An API with no typed block is also a `sources.rest.<id>` instance, on a shipped or inline profile. The id is the connection id. It follows the instance id in every cursor key, labels the metrics and logs and starts `_source_fetcher` on every record.
+
+Credentials take a spec: `vault:<mount>/<path>:<key>`, `env:NAME`, `file:<path>` or a literal. [Credential specs](docs/reference/configuration.md#credential-specs) lists which fields take one and when each resolves. [Credentials in Kubernetes](docs/cloud-setup/README.md#credentials-in-kubernetes) shows how a deployment supplies credentials.
 
 Each REST source is a shipped profile under `crates/fetcher/profiles/`, and databases and files are separate source kinds (`sources.db`, `sources.file`). A profile's `maturity` is repeated in [docs/capability-catalog.yaml](docs/capability-catalog.yaml), and the fetcher warns at startup for any enabled source that is not stable. [docs/cloud-setup/README.md](docs/cloud-setup/README.md) indexes the setup guides.
 
@@ -159,7 +163,7 @@ Each REST source is a shipped profile under `crates/fetcher/profiles/`, and data
 | Databases | `sources.db` | Any ODBC-reachable database, ClickHouse, MongoDB or SAP HANA, dumped whole or tailed by key |
 | Files | `sources.file` | Directories of NDJSON, JSON, CSV or XML dumps, or log files tailed |
 
-An API starts as a profile, shipped under `crates/fetcher/profiles/` or inline under `sources.rest.<id>.profile`. Rust is added for what the grammar cannot express and nothing else, as a variant on the matching axis in `crates/rest`.
+An API starts as a profile, shipped under `crates/fetcher/profiles/` or inline under `sources.rest.<id>.profile`. Rust is added for what the grammar can't express and nothing else, as a variant on the matching axis in `crates/rest`.
 
 ## Documentation
 

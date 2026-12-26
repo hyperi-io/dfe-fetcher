@@ -14,6 +14,7 @@
 //! with the instance's field path, so a bad profile never reaches a tick.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use dfe_fetcher_core::autoparse::Autoparsers;
 use dfe_fetcher_core::batch::AccumulateConfig;
@@ -208,10 +209,9 @@ pub struct BoundEndpoint {
     pub fail_when: Option<Predicate>,
     /// Page ceiling per window step.
     pub max_pages: u32,
-    /// The pace this unit's requests are held to, when it declares a rate;
-    /// one gate per unit, so its pages, window steps and ticks share the
-    /// one sequence of slots.
-    pub rate: Option<RateGate>,
+    /// The pace this unit's requests are held to: a gate of its own when it
+    /// declares a rate, else the one every unit on the defaults' rate shares.
+    pub rate: Option<Arc<RateGate>>,
     /// Bound on a page-bounded decoder's buffer.
     pub max_page_bytes: usize,
     /// The context every request of this unit renders from: the instance's
@@ -299,6 +299,29 @@ pub struct BoundLookup {
     pub pager: Pager,
     /// Page ceiling per batch.
     pub max_pages: u32,
+    /// The refusal the lookup passes over.
+    pub skip_refused: Option<SkipRefused>,
+}
+
+/// The one refusal a lookup passes over.
+#[derive(Debug)]
+pub struct SkipRefused {
+    status: u16,
+    body_contains: String,
+    /// The name of a batch in the log.
+    pub name: Template,
+}
+
+impl SkipRefused {
+    /// Whether `error` is that refusal. A throttle never is.
+    #[must_use]
+    pub fn matches(&self, error: &Error) -> bool {
+        matches!(
+            error,
+            Error::Api { status, text, throttled: false }
+                if *status == self.status && text.contains(&self.body_contains)
+        )
+    }
 }
 
 /// The health-check request with its templates compiled.
@@ -656,6 +679,20 @@ fn bind_endpoint(
                 pager: Pager::build(&spec.paginate.clone().unwrap_or_default())
                     .map_err(|e| Error::Config(format!("{}: {e}", lat("paginate"))))?,
                 max_pages: spec.max_pages.unwrap_or(super::DEFAULT_MAX_PAGES),
+                skip_refused: spec
+                    .skip_refused
+                    .as_ref()
+                    .map(|refusal| {
+                        let name = Template::compile(&refusal.name).map_err(|e| {
+                            Error::Config(format!("{}: {e}", lat("skip_refused.name")))
+                        })?;
+                        Ok::<_, Error>(SkipRefused {
+                            status: refusal.status,
+                            body_contains: refusal.body_contains.clone(),
+                            name,
+                        })
+                    })
+                    .transpose()?,
             })
         }
         (None, Some(spec)) => {
@@ -696,6 +733,7 @@ fn bind_endpoint(
                 builder: RowBuilder::build(spec.rows.builder),
                 pager: Pager::None,
                 max_pages: 1,
+                skip_refused: None,
             })
         }
         (None, None) => None,
@@ -739,9 +777,26 @@ fn bind_endpoint(
     };
     if lookup.as_ref().is_some_and(|l| l.resume) {
         let marked = lookup.as_ref().is_some_and(|l| l.item_mark.is_some());
-        if !marked || keyset.is_some() || !request.references("checkpoint") {
+        // A dump's snapshot would close on the part of the store one tick lists.
+        if !marked || keyset.is_some() || unit.is_dump() || !request.references("checkpoint") {
             return Err(Error::Config(at(
-                "construct.manifest.resume needs `key` and `position`, a listing request that reads `checkpoint`, and no keyset",
+                "construct.manifest.resume needs `key` and `position`, a listing request that reads `checkpoint`, and no keyset, on a unit that is no dump",
+            )));
+        }
+    }
+    if endpoint.lister.is_some()
+        && let Some(manifest) = &lookup
+    {
+        // One checkpoint holds the unit's place, so a prefix cut short would be
+        // passed over by the next one's objects.
+        if manifest.item_mark.is_some() && keyset.is_some() {
+            return Err(Error::Config(at(
+                "construct.manifest: a lister with `key` and `position` takes no keyset; give each prefix a unit",
+            )));
+        }
+        if manifest.item_mark.is_none() && manifest.max_items.is_some() {
+            return Err(Error::Config(at(
+                "construct.manifest.max_items on a lister needs `key` and `position`, or the objects past it are never read",
             )));
         }
     }
@@ -749,6 +804,12 @@ fn bind_endpoint(
         || lookup
             .as_ref()
             .is_some_and(|l| l.request.references("window"));
+    // Such a unit moves past the rows it did not read.
+    if (windowed || unit.is_dump()) && lookup.as_ref().is_some_and(|l| l.skip_refused.is_some()) {
+        return Err(Error::Config(at(
+            "construct.lookup.skip_refused needs a unit that reads no window and is no dump",
+        )));
+    }
     Ok(BoundEndpoint {
         unit,
         request,
@@ -774,9 +835,11 @@ fn bind_endpoint(
             .transpose()
             .map_err(|e| Error::Config(format!("{}: {e}", at("fail_when"))))?,
         max_pages: profile.max_pages_of(endpoint),
-        rate: profile
-            .rate_of(endpoint)
-            .and_then(|rate| RateGate::new(rate.requests_per_sec)),
+        rate: endpoint
+            .rate
+            .as_ref()
+            .and_then(|rate| RateGate::new(rate.requests_per_sec))
+            .map(Arc::new),
         max_page_bytes: profile.max_page_bytes_of(endpoint),
         ctx,
         keyset,
@@ -932,6 +995,9 @@ pub fn bind(
     } else {
         let mut copy = profile.clone();
         instance.window.apply(&mut copy.window);
+        if let Some(issue) = copy.window.issue() {
+            return Err(Error::Config(issue.to_string()));
+        }
         windowed_profile = copy;
         &windowed_profile
     };
@@ -1026,6 +1092,16 @@ pub fn bind(
         endpoints.push(bind_endpoint(
             profile, instance, endpoint, name, &ctx, plaintext, &autoparse,
         )?);
+    }
+    // A provider's rate limit counts every request, whichever unit sends it.
+    let shared = profile
+        .defaults
+        .rate
+        .as_ref()
+        .and_then(|rate| RateGate::new(rate.requests_per_sec))
+        .map(Arc::new);
+    for endpoint in &mut endpoints {
+        endpoint.rate = endpoint.rate.take().or_else(|| shared.clone());
     }
     refuse_per_unit_credentials(&profile.auth, instance.auth.mode, &ctx, &endpoints)?;
     let units = endpoints.iter().map(|e| e.unit.clone()).collect();

@@ -65,17 +65,20 @@ pub type SharedConfig = scalo::config::shared::SharedConfig<Config>;
 ///
 /// The config file is re-read on SIGHUP, when the file changes, and every
 /// `config_reload_secs` when that is set. A reload that does not validate is
-/// refused and the running config kept. Not every setting takes effect without
-/// a restart.
+/// refused and the running config kept, and an intake that cannot start on its
+/// new settings goes back to its last working ones, or stays stopped when its
+/// token, `allow_unauthenticated`, `allow_insecure_transport` or TLS changed.
+/// Not every setting takes effect without a restart.
 ///
 /// **Hot-reloaded:**
 /// - `scheduler.default_interval_secs`, `scheduler.jitter_percent`,
 ///   `cursor.default_window_hours`, `cursor.on_missing_cursor` -- the scheduler
 ///   re-reads them on each tick
-/// - `sources.*.filter`, `output.routes`, `output.topic_suffix`, `org_id`,
-///   `default_org_id`, `unwrap_nested_json`, `accumulate`, `oversize`,
-///   `self_regulation` -- each source re-reads them on each tick, and `org_id`
-///   and `default_org_id` are also re-read for each extractor record
+/// - `sources.*.filter`, `output.routes`, `output.topic_suffix`,
+///   `kafka.topic_suffix`, `org_id`, `default_org_id`, `unwrap_nested_json`,
+///   `accumulate`, `oversize`, `self_regulation` -- each source re-reads them
+///   on each tick, and `org_id` and `default_org_id` are also re-read for each
+///   extractor record
 /// - adding, removing or changing a source, `enabled` and credentials
 ///   included -- its fetch task is started, stopped or rebuilt, its `env:` and
 ///   `vault:` specs resolved first
@@ -88,12 +91,14 @@ pub type SharedConfig = scalo::config::shared::SharedConfig<Config>;
 /// **Requires pod restart:**
 /// - `output.*` other than the two above -- transports and destinations are
 ///   built at startup
-/// - `kafka.*` -- transport config bound at startup
+/// - `kafka.*` other than `topic_suffix` -- transport config bound at startup
 /// - `metrics.*` -- metrics server binds at startup
 /// - `instance_id` -- cursor key prefix set at startup
 /// - `cursor.directory` -- cursor store created at startup
 /// - `scheduler.max_concurrent_fetches` -- semaphore created at startup
 /// - `dlq.*` -- DLQ created at startup
+/// - `memory.*` -- memory guard created at startup
+/// - `config_reload_secs` -- the reloader's own intervals are set at startup
 /// - `rest_client.*` -- the REST client and credential exchange client are
 ///   built at startup
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -176,7 +181,7 @@ pub struct Config {
 
     /// The memory-pressure brake on framework sources: when the memory guard
     /// crosses `pause_above` a source stops polling its provider until the
-    /// buffer drains below `resume_below`.
+    /// buffer drains below `resume_below`, or for `max_hold_secs`.
     #[serde(default)]
     pub self_regulation: SelfRegulationConfig,
 
@@ -192,11 +197,17 @@ pub struct Config {
     #[serde(skip)]
     pub config_path: Option<String>,
 
-    /// Every top-level key of the file that no section is called (set by the
-    /// loader, not deserialized). The loader runs before the logger exists, so
-    /// it keeps them here for [`report_unknown_keys`](Self::report_unknown_keys).
+    /// Every top-level key of the file that no section is called, or every key
+    /// nothing reads when no file is named (set by the loader, not
+    /// deserialized). The loader runs before the logger exists, so it keeps
+    /// them here for [`report_unknown_keys`](Self::report_unknown_keys).
     #[serde(skip)]
     pub unknown_keys: Vec<String>,
+
+    /// Every nested environment variable no field takes, by the name it was set
+    /// under, kept for [`report_unknown_keys`](Self::report_unknown_keys) too.
+    #[serde(skip)]
+    pub unknown_variables: Vec<String>,
 }
 
 /// The memory-pressure brake, `self_regulation` in the cascade.
@@ -344,12 +355,13 @@ impl Default for Config {
             rest_client: RestClientConfig::default(),
             config_path: None,
             unknown_keys: Vec::new(),
+            unknown_variables: Vec::new(),
         }
     }
 }
 
 impl Config {
-    /// The output topic suffix in force, `output.topic_suffix` over the legacy
+    /// The output topic suffix in force, `output.topic_suffix` over
     /// `kafka.topic_suffix`.
     ///
     /// Every path that builds a topic or derives `_source` from one must use
@@ -396,7 +408,10 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns an error when the config file cannot be read or parsed, the cascade fails, or the result fails validation.
+    /// Returns an error when the config file cannot be read or parsed, the
+    /// cascade fails, or `kafka.tls` has a key nothing reads. A key nothing
+    /// reads anywhere else fails a named file and is warned of in the cascade,
+    /// whose files can be shared with other programs.
     pub fn load(config_path: Option<&str>) -> Result<Self> {
         // If an explicit config file is provided, load it directly
         if let Some(path) = config_path {
@@ -421,10 +436,10 @@ impl Config {
         // Store config path for reload support
         config.config_path = config_path.map(String::from);
 
-        // scalo's own merge strips exactly `DFE_FETCHER_`, so the
-        // `DFE_FETCHER__...` form lands on `_sources.aws....` and is dropped.
-        // Re-run the merge with the separator trimmed so both forms reach the key.
-        apply_nested_env(&mut config)?;
+        let cascade: serde_json::Value = cfg
+            .unmarshal()
+            .map_err(|e| Error::Config(format!("failed to parse configuration: {e}")))?;
+        apply_nested_env(&mut config, Some(&cascade))?;
 
         // Apply flat env var overrides (DFE_FETCHER_*)
         config.apply_flat_env("DFE_FETCHER");
@@ -455,16 +470,17 @@ impl Config {
                 unread.nested.join("`, `")
             )));
         }
-        apply_nested_env(&mut config)?;
+        apply_nested_env(&mut config, None)?;
         config.apply_flat_env("DFE_FETCHER");
         // After the env merge: it round-trips the config through serde, which
         // drops every `#[serde(skip)]` field.
         config.config_path = Some(path.to_string());
-        config.unknown_keys = unread.top_level;
+        config.unknown_keys.extend(unread.top_level);
         Ok(config)
     }
 
-    /// Warn of every top-level key the file names that no section is called.
+    /// Warn of every config key and nested environment variable that nothing
+    /// reads and that did not fail the load.
     ///
     /// The loader only records them, since it runs before the logger exists, so
     /// each caller that has a logger reports the config it loaded.
@@ -474,7 +490,13 @@ impl Config {
             tracing::warn!(
                 key,
                 path,
-                "unknown config section ignored -- check its spelling; it does nothing"
+                "unknown config key ignored -- check its spelling; it does nothing"
+            );
+        }
+        for variable in &self.unknown_variables {
+            tracing::warn!(
+                variable,
+                "unknown environment variable ignored -- check its spelling; it does nothing"
             );
         }
     }
@@ -518,10 +540,11 @@ impl Config {
     ///
     /// Returns an error naming the first contradictory or missing setting.
     pub fn validate(&self) -> Result<()> {
-        if let Some(field) = pem_in_a_path_field(&self.rest_client.tls) {
-            return Err(Error::Config(format!(
-                "rest_client.tls.{field}: {PEM_IN_PATH}"
-            )));
+        // Disabled and unused sections too: the loaded config is logged whole.
+        for (path, tls) in self.client_tls_sections() {
+            if let Some(field) = pem_in_a_path_field(tls) {
+                return Err(Error::Config(format!("{path}.{field}: {PEM_IN_PATH}")));
+            }
         }
 
         // A missing broker or endpoint is a contradiction only once something
@@ -529,7 +552,7 @@ impl Config {
         // of work and the idle gate holds it (main.rs `work_state`).
         if self.has_work() {
             if self.output.includes_kafka() {
-                // Check output.kafka first, then legacy kafka section
+                // Check output.kafka first, then the top-level kafka section
                 let has_output_brokers = self
                     .output
                     .kafka
@@ -699,20 +722,54 @@ impl Config {
         // Validate the Vector listeners: which instance each serves, and each
         // address.
         if self.extractors.vector.enabled {
+            let mut seen = std::collections::HashSet::new();
             for instance in &self.extractors.vector.instances {
+                if !seen.insert(&instance.name) {
+                    return Err(Error::Config(format!(
+                        "duplicate Vector instance name: '{}'",
+                        instance.name
+                    )));
+                }
                 if instance.mode == VectorMode::Container {
                     self.extractors.vector.image_for(instance)?;
+                    let clash = format!("vector-{}", instance.name);
+                    if self.extractors.containers.iter().any(|c| c.name == clash) {
+                        return Err(Error::Config(format!(
+                            "container extractor '{clash}' and Vector instance '{}' would run \
+                             containers of the same name, so rename one",
+                            instance.name
+                        )));
+                    }
                 }
             }
-            for listener in self.extractors.vector.listeners()? {
-                if listener
-                    .bind_address
-                    .parse::<std::net::SocketAddr>()
-                    .is_err()
-                {
+            let vector = &self.extractors.vector;
+            let plaintext_allowed = vector.listen_tls.is_some()
+                || vector.allow_insecure_transport
+                || !scalo::env::is_production();
+            let mut bound = std::collections::BTreeSet::new();
+            for listener in vector.listeners()? {
+                let Ok(address) = listener.bind_address.parse::<std::net::SocketAddr>() else {
                     return Err(Error::Config(format!(
                         "invalid vector gRPC bind address: '{}'",
                         listener.bind_address
+                    )));
+                };
+                // Port 0 takes a free one each time.
+                if !bound.insert(address) && address.port() != 0 {
+                    return Err(Error::Config(format!(
+                        "extractors.vector: two listeners bind {address}. Give each instance its \
+                         own grpc_bind_address"
+                    )));
+                }
+                // scalo refuses the same listener at bind, after a reload has
+                // already stopped the running one.
+                if !plaintext_allowed && !address.ip().to_canonical().is_loopback() {
+                    return Err(Error::Config(format!(
+                        "extractors.vector: the listener on {address} would take records \
+                         unencrypted, which production refuses off loopback. Set \
+                         extractors.vector.listen_tls, or \
+                         extractors.vector.allow_insecure_transport: true where something else \
+                         protects the traffic"
                     )));
                 }
             }
@@ -721,6 +778,8 @@ impl Config {
         self.accumulate.validate()?;
         self.self_regulation.hysteresis()?;
         self.validate_builtin_instances()?;
+        // After the instances, so a misspelt service is refused by its own name.
+        self.validate_service_settings()?;
         self.validate_rest_instances()?;
         self.validate_db_instances()?;
         self.validate_file_instances()?;
@@ -729,6 +788,36 @@ impl Config {
         self.validate_instance_id()?;
 
         Ok(())
+    }
+
+    /// Every client TLS section of the config, by its path.
+    fn client_tls_sections(&self) -> Vec<(String, &scalo::tls::ClientTlsConfig)> {
+        let mut sections = vec![
+            ("rest_client.tls".to_owned(), &self.rest_client.tls),
+            ("kafka.tls".to_owned(), &self.kafka.tls.client),
+        ];
+        let output = &self.output;
+        if let Some(kafka) = &output.kafka {
+            sections.push(("output.kafka.tls".to_owned(), &kafka.tls));
+        }
+        if let Some(tls) = output.grpc.as_ref().and_then(|grpc| grpc.tls.as_ref()) {
+            sections.push(("output.grpc.tls".to_owned(), tls));
+        }
+        for (name, spec) in &output.destinations {
+            if let Some(tls) = spec.grpc.as_ref().and_then(|grpc| grpc.tls.as_ref()) {
+                sections.push((format!("output.destinations.{name}.grpc.tls"), tls));
+            }
+            if let Some(kafka) = spec.kafka.as_ref().and_then(|kafka| kafka.config.as_ref()) {
+                let path = format!("output.destinations.{name}.kafka.config.tls");
+                sections.push((path, &kafka.tls));
+            }
+        }
+        for (id, instance) in &self.sources.db {
+            if let Some(tls) = &instance.tls {
+                sections.push((format!("sources.db.{id}.tls"), tls));
+            }
+        }
+        sections
     }
 
     /// Refuse a typed block, enabled or not, whose `credential_secret` or
@@ -740,6 +829,18 @@ impl Config {
         for block in REGISTRY {
             if let Some(settings) = sources.get(block.name) {
                 refuse_secret_literals(&format!("sources.{}", block.name), settings)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a service setting nothing reads, in a typed block enabled or not.
+    fn validate_service_settings(&self) -> Result<()> {
+        let sources = serde_json::to_value(&self.sources)
+            .map_err(|e| Error::Config(format!("sources cannot be read: {e}")))?;
+        for block in REGISTRY {
+            if let Some(settings) = sources.get(block.name) {
+                builtin::refuse_unread_service_settings(block.name, settings)?;
             }
         }
         Ok(())
@@ -841,12 +942,6 @@ impl Config {
                 return Err(Error::Config(
                     "sources.db: every instance needs a non-empty id".into(),
                 ));
-            }
-            // A disabled section too: the loaded config is logged whole.
-            if let Some(field) = instance.tls.as_ref().and_then(pem_in_a_path_field) {
-                return Err(Error::Config(format!(
-                    "sources.db.{id}.tls.{field}: {PEM_IN_PATH}"
-                )));
             }
             if typed.contains(&id.as_str()) || self.sources.rest.contains_key(id) {
                 return Err(Error::Config(format!(
@@ -1014,11 +1109,13 @@ impl Config {
 /// one, so a key whose field wants a string and was given digits (a numeric
 /// secret, an account id) is merged again as the exact text. An error names
 /// each key and the type it found, never the value, because the value may be
-/// a secret.
+/// a secret. A variable no field takes is left in `unknown_variables`, and with
+/// `cascade`, the merged settings files, a key nothing reads in `unknown_keys`.
+/// Either fails the merge under `kafka.tls`.
 ///
 /// `config_path` is `#[serde(skip)]`, so the round trip through serde loses it --
 /// it is carried across by hand.
-fn apply_nested_env(config: &mut Config) -> Result<()> {
+fn apply_nested_env(config: &mut Config, cascade: Option<&serde_json::Value>) -> Result<()> {
     use figment::Figment;
     use figment::error::{Actual, Kind};
     use figment::providers::{Env, Serialized};
@@ -1052,22 +1149,36 @@ fn apply_nested_env(config: &mut Config) -> Result<()> {
                     .iter()
                     .any(|(k, _)| key.as_str().eq_ignore_ascii_case(k))
             });
-            verbatim
-                .iter()
-                .fold(
-                    Figment::from(Serialized::defaults(&*config)).merge(parsed),
-                    |figment, (key, value)| figment.merge(Serialized::default(key, value)),
-                )
-                .extract::<Config>()
-                .map_err(Box::new)
+            let over = |base: Figment| {
+                verbatim
+                    .iter()
+                    .fold(base.merge(parsed.clone()), |figment, (key, value)| {
+                        figment.merge(Serialized::default(key, value))
+                    })
+            };
+            let figment = over(Figment::from(Serialized::defaults(&*config)));
+            let merged = figment.extract::<Config>().map_err(Box::new)?;
+            // The config itself has no trace of a key it took no field for.
+            Ok((
+                merged,
+                cascade.map_or(figment, |c| over(Figment::from(Serialized::defaults(c)))),
+            ))
         });
         let causes: Vec<figment::Error> = match extracted {
-            Ok(merged) => {
+            Ok((merged, whole)) => {
                 *config = merged;
                 config.config_path = config_path;
+                let unread = unknown::unread_merged(&whole, cascade.is_some())?;
+                config.unknown_variables = unread.variables;
+                if cascade.is_some() {
+                    config.unknown_keys = unread.keys;
+                }
                 return Ok(());
             }
-            Err(e) => (*e).into_iter().collect(),
+            Err(e) => {
+                let e: Box<figment::Error> = e;
+                (*e).into_iter().collect()
+            }
         };
         let mut retry = false;
         for cause in &causes {
@@ -1147,6 +1258,15 @@ fn overlay_opt<T: Clone>(dst: &mut Option<T>, src: &Option<T>) {
     if src.is_some() {
         dst.clone_from(src);
     }
+}
+
+/// An empty secret reference is an unset one, so it can't win over the literal
+/// credential beside it.
+fn empty_is_unset<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<SensitiveString>, D::Error> {
+    Ok(Option::<SensitiveString>::deserialize(deserializer)?
+        .filter(|secret| !secret.expose().is_empty()))
 }
 
 /// Refuse the first `credential_secret` or `private_key_secret` at or below
@@ -1511,10 +1631,7 @@ pub struct SourcesConfig {
     /// Requires a tenant-side Log Sink, Pub/Sub topic and subscription.
     pub gcp_pubsub: GcpPubsubSourceConfig,
 
-    /// Object-store source family configuration (S3 / GCS / Azure Blob).
-    ///
-    /// The S3 backend is live; GCS and Azure Blob are stubs that log-and-skip,
-    /// so naming them here does not fail the tick.
+    /// Object-store source configuration: S3, and the stores that speak its API.
     pub object_store: ObjectStoreSourceConfig,
 
     /// Salesforce audit source configuration (SetupAuditTrail,
@@ -1840,7 +1957,11 @@ pub struct AwsConnection {
     pub assume_role_arn: Option<String>,
 
     /// Secret source for credentials ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Endpoint URL override for testing.
@@ -1874,6 +1995,7 @@ pub struct AwsSourceConfig {
     /// Secret source for credentials.
     /// Format: `vault:<mount>/data/<path>:<key>` (e.g. `vault:kv/data/aws:credentials`);
     /// the literal `data` segment names the KV v2 mount.
+    #[serde(deserialize_with = "empty_is_unset")]
     pub credential_secret: Option<SensitiveString>,
 
     /// Fetch interval override in seconds.
@@ -1985,7 +2107,11 @@ pub struct AzureConnection {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source for credentials ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Subscription ID.
@@ -2026,6 +2152,7 @@ pub struct AzureSourceConfig {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source for credentials.
+    #[serde(deserialize_with = "empty_is_unset")]
     pub credential_secret: Option<SensitiveString>,
 
     /// Subscription ID.
@@ -2155,7 +2282,11 @@ pub struct M365Connection {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source for credentials ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Management API (manage.office.com) base URL override for testing.
@@ -2192,6 +2323,7 @@ pub struct M365SourceConfig {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source for credentials.
+    #[serde(deserialize_with = "empty_is_unset")]
     pub credential_secret: Option<SensitiveString>,
 
     /// Fetch interval override in seconds.
@@ -2319,7 +2451,11 @@ pub struct GcpConnection {
     pub service_account_key: Option<SensitiveString>,
 
     /// Secret source for credentials ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base URL override for testing.
@@ -2350,6 +2486,7 @@ pub struct GcpSourceConfig {
     pub service_account_key: Option<SensitiveString>,
 
     /// Secret source for credentials.
+    #[serde(deserialize_with = "empty_is_unset")]
     pub credential_secret: Option<SensitiveString>,
 
     /// Fetch interval override in seconds.
@@ -2476,7 +2613,11 @@ pub struct GithubSourceConfig {
     pub token: Option<SensitiveString>,
 
     /// Secret source spec for the token (e.g. `vault:kv/data/github:token`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base URL override for testing (e.g. wiremock).
@@ -2524,7 +2665,11 @@ pub struct GithubConnection {
     pub token: Option<SensitiveString>,
 
     /// Secret source spec for the token ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base URL override for testing.
@@ -2626,7 +2771,11 @@ pub struct OktaSourceConfig {
     pub use_ssws_header: bool,
 
     /// Secret source spec for the token (e.g. `vault:kv/data/okta:token`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -2674,7 +2823,11 @@ pub struct OktaConnection {
     pub use_ssws_header: Option<bool>,
 
     /// Secret source spec for the token ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -2780,7 +2933,11 @@ pub struct CloudflareSourceConfig {
     pub token: Option<SensitiveString>,
 
     /// Secret source spec for the token (e.g. `vault:kv/data/cloudflare:token`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -2824,7 +2981,11 @@ pub struct CloudflareConnection {
     pub token: Option<SensitiveString>,
 
     /// Secret source spec for the token ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -2916,7 +3077,11 @@ pub struct OnePasswordSourceConfig {
 
     /// Secret source spec for the token
     /// (e.g. `vault:kv/data/onepassword:events_token`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -2958,7 +3123,11 @@ pub struct OnePasswordConnection {
     pub token: Option<SensitiveString>,
 
     /// Secret source spec for the token ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -3060,7 +3229,11 @@ pub struct CrowdstrikeSourceConfig {
 
     /// Secret source spec for the client_secret
     /// (e.g. `vault:kv/data/crowdstrike:client_secret`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Fetch interval override in seconds.
@@ -3104,7 +3277,11 @@ pub struct CrowdstrikeConnection {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source spec for the client_secret ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Per-connection fetch-interval override in seconds.
@@ -3186,14 +3363,18 @@ pub struct SlackSourceConfig {
     /// Enable Slack source.
     pub enabled: bool,
 
-    /// Org-admin user token (xoxa-... or xoxb-...) with `auditlogs:read`.
+    /// Org-admin user token (`xoxp-...`) with `auditlogs:read`.
     /// Always redacted on serialisation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<SensitiveString>,
 
     /// Secret source spec for the token
     /// (e.g. `vault:kv/data/slack:audit_token`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -3233,7 +3414,11 @@ pub struct SlackConnection {
     pub token: Option<SensitiveString>,
 
     /// Secret source spec for the token ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -3331,7 +3516,11 @@ pub struct BitwardenSourceConfig {
 
     /// Secret source spec for the client_secret
     /// (e.g. `vault:kv/data/bitwarden:client_secret`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override (default `https://api.bitwarden.com`).
@@ -3382,7 +3571,11 @@ pub struct BitwardenConnection {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source spec for the client_secret ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override.
@@ -3520,7 +3713,11 @@ pub struct DuoSourceConfig {
 
     /// Secret source spec for the secret_key
     /// (e.g. `vault:kv/data/duo:skey`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Which version of Duo's request signing the tenant verifies; `v5`
@@ -3573,7 +3770,11 @@ pub struct DuoConnection {
     pub secret_key: Option<SensitiveString>,
 
     /// Secret source spec for the secret_key ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing.
@@ -3775,7 +3976,11 @@ pub struct GoogleWorkspaceSourceConfig {
 
     /// Secret source spec for the SA key
     /// (e.g. `vault:kv/data/google_workspace:sa_key`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Admin email the SA impersonates (the `sub` claim of the signed JWT).
@@ -3833,7 +4038,11 @@ pub struct GoogleWorkspaceConnection {
     pub service_account_key: Option<SensitiveString>,
 
     /// Secret source spec for the SA key ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Admin email the SA impersonates (the `sub` claim of the signed JWT).
@@ -3983,7 +4192,11 @@ pub struct SalesforceSourceConfig {
     /// Secret source spec resolving to the RSA private key PEM
     /// (e.g. `vault:kv/data/salesforce:private_key`). Takes precedence over
     /// `private_key` when set. JWT-bearer flow only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub private_key_secret: Option<SensitiveString>,
 
     /// Connected app consumer secret. client-credentials flow only.
@@ -3993,7 +4206,11 @@ pub struct SalesforceSourceConfig {
     /// Secret source spec resolving to the consumer secret
     /// (e.g. `vault:kv/data/salesforce:client_secret`). Takes precedence
     /// over `client_secret` when set. client-credentials flow only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Pin the API instance URL instead of using the token response's
@@ -4050,7 +4267,11 @@ pub struct SalesforceConnection {
     pub private_key: Option<SensitiveString>,
 
     /// Secret source spec resolving to the RSA private key PEM.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub private_key_secret: Option<SensitiveString>,
 
     /// Connected app consumer secret (client-credentials flow only).
@@ -4058,7 +4279,11 @@ pub struct SalesforceConnection {
     pub client_secret: Option<SensitiveString>,
 
     /// Secret source spec resolving to the consumer secret ("provider:path:key").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Pin the API instance URL for this connection.
@@ -4182,7 +4407,11 @@ pub struct GcpPubsubSourceConfig {
 
     /// Secret source spec for the SA key
     /// (e.g. `vault:kv/data/gcp-pubsub:sa_key`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// API base override for testing
@@ -4327,7 +4556,11 @@ pub struct S3BackendConfig {
 
     /// Vault secret spec containing both access_key_id +
     /// secret_access_key as a JSON object.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "empty_is_unset",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credential_secret: Option<SensitiveString>,
 
     /// Seconds an object must age before it is read, used only where the
@@ -4551,7 +4784,8 @@ pub struct ContainerExtractorConfig {
     /// `env:`, `vault:` or `file:` spec, resolved at each launch; values reach
     /// the runtime through its environment, never its argument list.
     #[serde(default)]
-    pub env: HashMap<String, String>,
+    // Ordered, so an unchanged extractor compares equal across reloads.
+    pub env: BTreeMap<String, String>,
 
     /// Volume mounts (host:container format).
     #[serde(default)]
@@ -4643,6 +4877,17 @@ pub struct VectorExtractorConfig {
     /// `grpc_bind_address` of its own, or on `vector` when there is none.
     pub grpc_bind_address: String,
 
+    /// TLS for every listener of this section, as every scalo listener reads
+    /// it. `client_auth: required` is the one way a listener checks who is
+    /// pushing. Unset, the listeners serve plaintext, which production refuses
+    /// off loopback without `allow_insecure_transport`.
+    pub listen_tls: Option<scalo::tls::ServerTlsConfig>,
+
+    /// Let the listeners serve plaintext off loopback in production. Default
+    /// `false`. Set `true` only where something else protects the traffic,
+    /// such as a mesh that encrypts it.
+    pub allow_insecure_transport: bool,
+
     /// The image a container-mode instance runs when it names none, pinned by
     /// digest (`timberio/vector:<tag>@sha256:<digest>`). Unset, a container
     /// instance without its own `image` is refused at load. A deployment sets
@@ -4667,6 +4912,8 @@ impl Default for VectorExtractorConfig {
         Self {
             enabled: false,
             grpc_bind_address: "0.0.0.0:6000".to_string(),
+            listen_tls: None,
+            allow_insecure_transport: false,
             image: None,
             instances: vec![],
             acknowledgements: AcknowledgementsConfig::default(),
@@ -4860,14 +5107,8 @@ impl IngestConfig {
 // Kafka configuration (output)
 // =============================================================================
 
-/// Legacy Kafka producer configuration.
-///
-/// **Deprecated:** Use `output.kafka` (scalo `KafkaConfig`) instead.
-/// This struct is kept for backward compatibility with existing config files
-/// that use the top-level `kafka:` section. Will be removed in next major version.
-///
-/// Migration: move your `kafka:` settings under `output.kafka:` using scalo
-/// `KafkaConfig` format (profiles, `librdkafka_overrides`, standard field names).
+/// The Kafka producer. `output.kafka`, scalo's own section with its profiles,
+/// replaces everything here but `topic_suffix` when set.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct KafkaConfig {
@@ -4899,7 +5140,7 @@ pub struct KafkaConfig {
     /// DLQ, and a bus destination with no broker settings of its own.
     /// `message.max.bytes` here sets the producer's record ceiling, and
     /// `producer.batch_size` is held under it. Not read when `output.kafka`
-    /// is set, which replaces this section.
+    /// is set.
     pub librdkafka_overrides: HashMap<String, String>,
 }
 
@@ -4973,49 +5214,6 @@ pub struct KafkaTlsConfig {
     /// The client TLS section. A private CA is `trust: bundle` with `ca_paths`.
     #[serde(flatten)]
     pub client: scalo::tls_config::ClientTlsConfig,
-
-    /// Removed: `ca_paths` with `trust: bundle`.
-    #[doc(hidden)]
-    #[serde(skip_serializing, deserialize_with = "removed_kafka_ca_file")]
-    #[schemars(skip)]
-    pub ca_file: scalo::tls_config::Removed,
-
-    /// Removed: `client_cert_path`.
-    #[doc(hidden)]
-    #[serde(skip_serializing, deserialize_with = "removed_kafka_cert_file")]
-    #[schemars(skip)]
-    pub cert_file: scalo::tls_config::Removed,
-
-    /// Removed: `client_key_path`.
-    #[doc(hidden)]
-    #[serde(skip_serializing, deserialize_with = "removed_kafka_key_file")]
-    #[schemars(skip)]
-    pub key_file: scalo::tls_config::Removed,
-}
-
-/// The error for a TLS key the `tls` section replaced. Any value for it fails
-/// the load, so a config written for the old shape can't run with its CA or
-/// client certificate dropped.
-fn removed<E: serde::de::Error>(old: &str, new: &str) -> E {
-    E::custom(format!("`{old}` is removed: set {new}"))
-}
-
-fn removed_kafka_ca_file<'de, D: serde::Deserializer<'de>>(
-    _: D,
-) -> std::result::Result<scalo::tls_config::Removed, D::Error> {
-    Err(removed("ca_file", "ca_paths with trust: bundle"))
-}
-
-fn removed_kafka_cert_file<'de, D: serde::Deserializer<'de>>(
-    _: D,
-) -> std::result::Result<scalo::tls_config::Removed, D::Error> {
-    Err(removed("cert_file", "client_cert_path"))
-}
-
-fn removed_kafka_key_file<'de, D: serde::Deserializer<'de>>(
-    _: D,
-) -> std::result::Result<scalo::tls_config::Removed, D::Error> {
-    Err(removed("key_file", "client_key_path"))
 }
 
 /// Kafka producer settings.
@@ -5121,7 +5319,7 @@ pub struct OutputConfig {
     pub grpc: Option<scalo::transport::GrpcConfig>,
 
     /// Suffix appended to source topic names (e.g., "_land").
-    /// If set, takes precedence over legacy `kafka.topic_suffix`.
+    /// If set, takes precedence over `kafka.topic_suffix`.
     #[serde(default)]
     pub topic_suffix: Option<String>,
 
@@ -5352,7 +5550,7 @@ pub struct CursorConfig {
 
     /// The widest span one tick fetches, in hours, and the lookback when no
     /// cursor exists -- a source further behind than this drains a span per
-    /// tick, floored at the fetch interval.
+    /// tick, floored at the time from one tick to the next.
     pub default_window_hours: u64,
 
     /// What a tick does when its source has no cursor. A cursor never stored
@@ -6061,6 +6259,43 @@ mod tests {
         cfg.validate().expect("a declared unit name loads");
     }
 
+    /// A service setting nothing reads is refused by its path, in a disabled
+    /// block too, and a setting the service reads loads.
+    #[test]
+    fn a_misspelt_service_setting_is_refused_by_its_path() {
+        for (block, service, typo, setting) in [
+            ("m365", "audit_log", "content_type", "content_types"),
+            ("gcp", "cloud_logging", "filters", "filter"),
+            ("onepassword", "signin_attempts", "limits", "limit"),
+            ("aws", "cloudtrail", "limit", ""),
+        ] {
+            let load = |setting: &str| {
+                from_yaml(&format!(
+                    "sources: {{ {block}: {{ services: [{{ name: {service}, config: {{ {setting}: [x] }} }}] }} }}"
+                ))
+                .validate()
+            };
+            let err = load(typo).expect_err(typo).to_string();
+            let path = format!("sources.{block}.services.{service}.config.{typo}");
+            assert!(err.contains(&path) && err.contains(setting), "{err}");
+            if !setting.is_empty() {
+                load(setting).expect(setting);
+            }
+        }
+    }
+
+    /// An empty secret reference leaves the literal credential in force.
+    #[test]
+    fn an_empty_credential_secret_is_an_unset_one() {
+        let cfg = from_yaml(
+            "sources:\n  github: { token: t, credential_secret: '' }\n  \
+             aws: { credential_secret: '' }\n  salesforce: { private_key_secret: '' }\n",
+        );
+        assert_eq!(cfg.sources.github.credential_secret, None);
+        assert_eq!(cfg.sources.aws.credential_secret, None);
+        assert_eq!(cfg.sources.salesforce.private_key_secret, None);
+    }
+
     #[test]
     fn test_validate_grpc_output_without_endpoint() {
         let mut cfg = valid_config();
@@ -6139,7 +6374,7 @@ mod tests {
             communication: Communication::Stdout,
             topic: "topic-a".to_string(),
             interval_secs: None,
-            env: HashMap::new(),
+            env: BTreeMap::new(),
             volumes: vec![],
             network: None,
             memory_limit: None,
@@ -6173,7 +6408,7 @@ mod tests {
             communication: Communication::Stdout,
             topic: "t".to_string(),
             interval_secs: None,
-            env: HashMap::from([("AWS_SECRET_ACCESS_KEY".to_string(), value.to_string())]),
+            env: BTreeMap::from([("AWS_SECRET_ACCESS_KEY".to_string(), value.to_string())]),
             volumes: vec![],
             network: None,
             memory_limit: None,
@@ -6230,7 +6465,7 @@ mod tests {
             communication: Communication::Stdout,
             topic: "t".to_string(),
             interval_secs: None,
-            env: HashMap::from([(key.to_string(), "value".to_string())]),
+            env: BTreeMap::from([(key.to_string(), "value".to_string())]),
             volumes: vec![],
             network: None,
             memory_limit: None,
@@ -6279,7 +6514,7 @@ mod tests {
             communication: Communication::Stdout,
             topic: String::new(), // empty
             interval_secs: None,
-            env: HashMap::new(),
+            env: BTreeMap::new(),
             volumes: vec![],
             network: None,
             memory_limit: None,
@@ -6408,6 +6643,19 @@ mod tests {
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("syslog, firewall"), "{err}");
 
+        cfg.extractors.vector.instances[1] = vector_instance("syslog", Some("127.0.0.1:6001"));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate Vector instance name: 'syslog'"),
+            "{err}"
+        );
+        cfg.extractors.vector.instances[1] = vector_instance("firewall", None);
+
+        // The shared address named outright is the same clash.
+        cfg.extractors.vector.instances[1].grpc_bind_address = Some("0.0.0.0:6000".into());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("two listeners bind 0.0.0.0:6000"), "{err}");
+
         cfg.extractors.vector.instances[1].grpc_bind_address = Some("127.0.0.1:6001".into());
         cfg.validate()
             .expect("one shared instance and one on its own listener load");
@@ -6424,6 +6672,64 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// The config refuses exactly the Vector listeners scalo refuses to bind,
+    /// so `config-check` and a reload find out before anything is stopped.
+    #[tokio::test]
+    async fn a_plaintext_vector_listener_is_refused_at_load_where_scalo_refuses_it() {
+        use scalo::transport::GrpcTransport;
+
+        for app_env in ["development", "production"] {
+            // SAFETY: nextest gives each test a process.
+            unsafe { std::env::set_var("APP_ENV", app_env) };
+            for address in ["127.0.0.1:0", "[::1]:0", "0.0.0.0:0"] {
+                for allow in [false, true] {
+                    let mut cfg = valid_config();
+                    cfg.extractors.vector = serde_json::from_value(serde_json::json!({
+                        "enabled": true,
+                        "grpc_bind_address": address,
+                        "allow_insecure_transport": allow,
+                    }))
+                    .unwrap();
+                    let grpc = scalo::transport::GrpcConfig {
+                        allow_insecure_transport: allow,
+                        ..scalo::transport::GrpcConfig::server(address)
+                    };
+                    // A host without IPv6 fails the bind for a reason of its own.
+                    let refused = GrpcTransport::builder(&grpc)
+                        .start()
+                        .await
+                        .is_err_and(|e| e.to_string().contains("listen_tls"));
+                    let loaded = cfg.validate();
+                    assert_eq!(
+                        loaded.is_err(),
+                        refused,
+                        "{app_env} {address} allow {allow}: {loaded:?}"
+                    );
+                }
+            }
+        }
+        let own = |tls: serde_json::Value| {
+            let mut cfg = valid_config();
+            cfg.extractors.vector = serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "grpc_bind_address": "127.0.0.1:0",
+                "listen_tls": tls,
+                "instances": [
+                    {"name": "a", "topic": "a", "mode": "sidecar", "grpc_bind_address": "0.0.0.0:6001"}
+                ],
+            }))
+            .unwrap();
+            cfg.validate()
+        };
+        let err = own(serde_json::Value::Null).unwrap_err().to_string();
+        assert!(
+            err.contains("0.0.0.0:6001") && err.contains("listen_tls"),
+            "{err}"
+        );
+        own(serde_json::json!({"cert_file": "/tls.crt", "key_file": "/tls.key"}))
+            .expect("TLS serves any address");
     }
 
     /// An instance's own listener address is checked like the shared one.
@@ -6475,6 +6781,20 @@ mod tests {
         cfg.extractors.vector.instances[0] = container("syslog", Some(OWN));
         let vector = &cfg.extractors.vector;
         assert_eq!(vector.image_for(&vector.instances[0]).unwrap(), OWN);
+
+        cfg.extractors.containers = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "vector-syslog",
+                "image": "img:1",
+                "topic": "t",
+            }))
+            .unwrap(),
+        ];
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("'vector-syslog' and Vector instance 'syslog'"),
+            "{err}"
+        );
     }
 
     // =========================================================================
@@ -6627,6 +6947,48 @@ kafka:
                 let cfg = Config::load_from_file(path).unwrap();
                 assert_eq!(cfg.unknown_keys, ["schedular"], "{label}");
                 assert_eq!(cfg.config_path.as_deref(), Some(path), "{label}");
+            });
+        }
+    }
+
+    /// A nested variable no field takes is named as it was set, and never its
+    /// value. One the fetcher or scalo reads isn't, nor is a flat one.
+    #[test]
+    fn a_nested_env_var_nothing_reads_is_named_without_its_value() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "DFE_FETCHER_SOURCES__AWS__ACCES_KEY_ID",
+                &["DFE_FETCHER_SOURCES__AWS__ACCES_KEY_ID"],
+            ),
+            (
+                "DFE_FETCHER__SOURCES__OKTA__TOKN",
+                &["DFE_FETCHER__SOURCES__OKTA__TOKN"],
+            ),
+            (
+                "DFE_FETCHER_SORCES__AWS__REGION",
+                &["DFE_FETCHER_SORCES__AWS__REGION"],
+            ),
+            (
+                "DFE_FETCHER_METRICS__ADRESS",
+                &["DFE_FETCHER_METRICS__ADRESS"],
+            ),
+            ("DFE_FETCHER_SOURCES__AWS__ACCESS_KEY_ID", &[]),
+            ("DFE_FETCHER_METRICS__NAMESPACE", &[]),
+            ("DFE_FETCHER_LOGGER__LEVEL", &[]),
+            ("DFE_FETCHER_SERVICE_HOST", &[]),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "org_id: acme\n").unwrap();
+        // A map in one variable sets every key in it.
+        let map = "DFE_FETCHER_SOURCES__AWS";
+        let maps = [("{regoin=\"x\"}", &[map][..]), ("{region=\"x\"}", &[])];
+        let one = cases.iter().map(|(var, want)| (*var, "123456", *want));
+        for (var, value, want) in one.chain(maps.map(|(value, want)| (map, value, want))) {
+            with_env(&[(var, value)], || {
+                let config = Config::load_from_file(path.to_str().unwrap()).unwrap();
+                assert_eq!(config.unknown_variables, want, "{var}={value}");
+                assert_eq!(config.unknown_keys, [] as [String; 0], "{var}");
             });
         }
     }
@@ -7277,7 +7639,7 @@ sources:
     fn an_output_type_set_by_env_that_names_no_transport_is_refused() {
         with_env(&[("DFE_FETCHER_OUTPUT__TYPE", "file")], || {
             let mut config = Config::default();
-            let err = apply_nested_env(&mut config).expect_err("file is no transport");
+            let err = apply_nested_env(&mut config, None).expect_err("file is no transport");
             let err = err.to_string();
             assert!(err.contains("output.type") && err.contains("grpc"), "{err}");
         });
@@ -7713,29 +8075,43 @@ sources:
         }
     }
 
-    /// The same refusal for `rest_client.tls`, and for a disabled store's
-    /// section, which the loaded-config log line would otherwise print.
+    /// The same refusal for every client TLS section, a disabled store's
+    /// included, which the loaded-config log line would otherwise print.
     #[test]
     fn pem_text_in_a_tls_path_field_fails_the_load_without_its_value() {
-        let pasted = std::path::PathBuf::from("-----BEGIN PRIVATE KEY-----\nMIIsecret\n");
-        let mut rest = Config::default();
-        rest.rest_client.tls.client_key_path = Some(pasted);
-        let mut disabled = Config::default();
-        disabled.sources.db.insert(
-            "ch".to_owned(),
-            scalo::yaml::from_str(
-                "enabled: false\nengine: clickhouse\nconnection_string: 'https://ch.example'\ntls: { ca_paths: \"-----BEGIN MIIsecret\" }\ntopic: t\n",
-                "config.yaml",
-                scalo::yaml::Profile::Config,
-            )
-            .expect("instance parses"),
-        );
-        for (config, want) in [
-            (rest, "rest_client.tls.client_key_path: "),
-            (disabled, "sources.db.ch.tls.ca_paths: "),
+        let key = r#"{ client_key_path: "-----BEGIN PRIVATE KEY-----\nMIIsecret\n" }"#;
+        for (yaml, want) in [
+            (format!("rest_client: {{ tls: {key} }}"), "rest_client.tls"),
+            (format!("kafka: {{ tls: {key} }}"), "kafka.tls"),
+            (
+                format!("output: {{ kafka: {{ tls: {key} }} }}"),
+                "output.kafka.tls",
+            ),
+            (
+                format!("output: {{ grpc: {{ tls: {key} }} }}"),
+                "output.grpc.tls",
+            ),
+            (
+                format!("output: {{ destinations: {{ a: {{ grpc: {{ tls: {key} }} }} }} }}"),
+                "output.destinations.a.grpc.tls",
+            ),
+            (
+                format!(
+                    "output: {{ destinations: {{ a: {{ kafka: {{ config: {{ tls: {key} }} }} }} }} }}"
+                ),
+                "output.destinations.a.kafka.config.tls",
+            ),
+            (
+                format!(
+                    "sources: {{ db: {{ ch: {{ enabled: false, engine: clickhouse, \
+                     connection_string: 'https://ch.example', topic: t, tls: {key} }} }} }}"
+                ),
+                "sources.db.ch.tls",
+            ),
         ] {
-            let err = config.validate().expect_err(want).to_string();
-            assert!(err.contains(want), "{err}");
+            let want = format!("{want}.client_key_path: ");
+            let err = from_yaml(&yaml).validate().expect_err(&want).to_string();
+            assert!(err.contains(&want), "{err}");
             assert!(!err.contains("MIIsecret"), "the value is printed: {err}");
         }
     }

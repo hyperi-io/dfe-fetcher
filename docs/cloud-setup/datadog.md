@@ -16,8 +16,8 @@ organisation's audit trail and security signals.
 dfe-fetcher reads two Datadog v2 endpoints, one Datadog organisation per
 `sources.rest` instance:
 
-- `GET /api/v2/audit/events` -- the Audit Trail, as the `audit_events` unit.
-- `GET /api/v2/security_monitoring/signals` -- security signals, as the
+- `GET /api/v2/audit/events` - the Audit Trail, as the `audit_events` unit.
+- `GET /api/v2/security_monitoring/signals` - security signals, as the
   `security_signals` unit.
 
 Each tick asks for the scheduler's window as `filter[from]` and `filter[to]`
@@ -29,24 +29,17 @@ optional `filter[query]` in Datadog's search syntax narrows either unit.
 Datadog authenticates a call with two credentials in two headers.
 `DD-API-KEY` names the organisation and grants nothing by itself.
 `DD-APPLICATION-KEY` has the permissions of the user who created it. The
-call is refused without both. These are separate objects created in separate
+call is rejected without both. These are separate objects created in separate
 places, which is the part operators get wrong most often.
 
 The source is the shipped `datadog` profile
 (`crates/fetcher/profiles/datadog.yaml`), configured as an instance under
 `sources.rest`. There is no typed `sources.datadog` block.
 
-A 408, 429 or 5xx is retried with backoff, honouring `Retry-After`. A 401 or
-403 ends the tick and is never retried, because a refusal will not resolve
-itself. A tick that fails does not advance the fetch window, so the next tick
-re-fetches. Datadog returns its reason as `{"errors": ["..."]}` and the fetcher
-reports that as the tick's failure. The site's rate-limit headers
-`x-ratelimit-limit` and `x-ratelimit-remaining` surface as the
-`dfe_fetcher_api_quota_api_rate_limit` and
-`dfe_fetcher_api_quota_api_rate_remaining` gauges.
+A 408, 429 or 5xx is retried with backoff (honouring `Retry-After`). A 401 or 403 is not retried inside the tick and holds back that unit alone. It asks for the same window next tick while the other unit reads on. Datadog returns its reason as `{"errors": ["..."]}` and the fetcher logs that as the failure. The site's rate-limit headers `x-ratelimit-limit` and `x-ratelimit-remaining` surface as the `dfe_fetcher_api_quota_api_rate_limit` and `dfe_fetcher_api_quota_api_rate_remaining` gauges.
 
 `vars.api_url` is the API host of the organisation's site and defaults to US1.
-An organisation on any other site needs a different one -- see the site table below.
+An organisation on any other site needs a different one - see the site table below.
 
 ## Prerequisites
 
@@ -66,16 +59,18 @@ An organisation on any other site needs a different one -- see the site table be
 
 ## Required Permissions
 
+The permission each unit's call needs, held by the application key's owner:
+
 | Unit | Endpoint | Permission | In by default |
 | --- | --- | --- | --- |
-| `audit_events` | `GET /api/v2/audit/events` | **Audit Trail Read** (`audit_logs_read`), under Compliance | Datadog Admin Role |
-| `security_signals` | `GET /api/v2/security_monitoring/signals` | **Security Signals Read** (`security_monitoring_signals_read`), under Cloud Security Platform | Datadog Read Only Role |
+| `audit_events` | `GET /api/v2/audit/events` | Audit Trail Read (`audit_logs_read`), under Compliance | Datadog Admin Role |
+| `security_signals` | `GET /api/v2/security_monitoring/signals` | Security Signals Read (`security_monitoring_signals_read`), under Cloud Security Platform | Datadog Read Only Role |
 
 Both are read permissions. dfe-fetcher never writes, modifies or deletes
 anything in Datadog.
 
 Grant them to the user who will hold the application key, through a role under
-**Organization Settings** -> **Roles**. A custom role does not pick up newly
+**Organization Settings** -> **Roles**. A custom role doesn't pick up newly
 released permissions unless it is set to take automatic updates, so add each
 one explicitly. Turning Audit Trail on is a different permission again,
 **Audit Trail Write**, needed once at setup and never by the fetcher.
@@ -112,7 +107,7 @@ has no permissions itself.
 Signed in as the user from step 2: **Organization Settings** -> **Application
 Keys** -> **New Key**. Copy the value. The key has that user's permissions
 as they stand at each call, and Datadog revokes a user's application keys when
-their account is disabled -- an api key the same user created stays valid.
+their account is disabled - an api key the same user created stays valid.
 Pick an owner who will not be offboarded out from under the fetcher.
 
 Key names are unique across the organisation, so name the pair for the
@@ -174,7 +169,7 @@ sources:
 `units.<name>.vars.filter_query` narrows one unit with Datadog's search
 syntax, and a value that renders empty is left off the request, which is why
 the profile's default sends no `filter[query]` at all.
-`units.<name>.enabled: false` leaves a unit out -- set it on
+`units.<name>.enabled: false` leaves a unit out - set it on
 `security_signals` on an organisation that runs nothing producing signals.
 `vars.page_limit` sets `page[limit]`, which Datadog caps at 1000.
 
@@ -212,7 +207,7 @@ config as a literal.
 
 2. Validate the config. `dfe-fetcher --config <file> config-check` loads
    the config without running (`--config` goes before the subcommand). An instance supplying one of `api_key` and
-   `application_key` is refused at load, naming the field the profile could
+   `application_key` is rejected at load, naming the field the profile could
    not read.
 
 3. Smoke-test the key pair against the site's API host:
@@ -229,8 +224,8 @@ config as a literal.
    history, and `printf` is a shell builtin, so it starts no
    process. `--globoff` stops curl reading the brackets in `page[limit]` as a
    range. Swap the path for `/api/v2/security_monitoring/signals` to test the
-   other unit -- the two permissions are granted separately, so one endpoint
-   can answer and the other refuse.
+   other unit - the two permissions are granted separately, so one endpoint
+   can answer and the other reject.
 
 4. Watch the first tick. The driver logs `unit tick complete` per unit
    with `rows`, `filtered`, `oversize` and `flushes`. Datadog's rate-limit
@@ -243,11 +238,10 @@ config as a literal.
      running fetcher this points at something between the fetcher and Datadog
      stripping a header.
    - `403` with `{"errors":["Forbidden"]}`: both headers arrived and the pair
-     was refused. The body does not say which half. Check that the two keys
+     was rejected. The body doesn't say which half. Check that the two keys
      belong to the same organisation and that `vars.api_url` is that
      organisation's site, then check the application key owner's roles.
-   - Either ends the tick, neither is retried, and the fetch window does not
-     advance.
+   - Either one holds back the unit that got it. The unit asks for the same window every tick until the call is allowed and the other unit reads on.
    - `429`: the site's rate limit. Retried with backoff. Lengthen
      `interval_secs` if it recurs.
    - `audit_events` returns an empty page every tick: Audit Trail is not
@@ -255,18 +249,18 @@ config as a literal.
      matches nothing.
    - `security_signals` returns an empty page every tick: no detection rules
      are producing signals.
-   - Every call is refused after a period of working: the application key's owner
+   - Every call is rejected after a period of working: the application key's owner
      was disabled, which revokes their application keys.
 
 ## Cost
 
-dfe-fetcher never writes. Datadog's Audit Trail documentation does not state a
+dfe-fetcher never writes. Datadog's Audit Trail documentation doesn't state a
 plan requirement or a charge for reading audit events through the API, and
-Audit Trail does not appear on Datadog's pricing documentation. It is off
+Audit Trail doesn't appear on Datadog's pricing documentation. It is off
 until an administrator turns it on, so treat it as a product to enable rather
 than a feature that is included, and confirm it against your Datadog
 contract. Cloud SIEM, which produces the security signals, is billed on the
-volume of logs it analyses -- reading the signals back adds nothing to that.
+volume of logs it analyses - reading the signals back adds nothing to that.
 
 Each tick is one request per unit plus one per further page. Size
 `interval_secs` and `vars.page_limit` to the organisation's event volume

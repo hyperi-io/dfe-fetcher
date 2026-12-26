@@ -32,7 +32,7 @@ The source is the shipped `github` REST profile
 (`crates/fetcher/profiles/github.yaml`), and the `sources.github` block below
 maps onto an instance of it at load, so the profile's retry policy applies:
 a 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403
-ends the tick, and a tick that fails does not advance the fetch window.
+ends the tick, and a tick that fails doesn't advance the fetch window.
 
 ## Prerequisites
 
@@ -47,7 +47,7 @@ ends the tick, and a tick that fails does not advance the fetch window.
   GitHub App support for the audit-log list endpoint exists but has been
   inconsistent in practice - prefer a classic PAT unless your org policy
   blocks them. Fine-grained PATs are NOT supported for the audit-log
-  streaming endpoints (dfe-fetcher does not use those. It uses the list
+  streaming endpoints (dfe-fetcher doesn't use those. It uses the list
   endpoint).
 
 ## Required Permissions
@@ -109,7 +109,7 @@ GitHub Apps**) with the `Administration: Read` (org) or `Enterprise
 administration: Read` permission, install it on the org/enterprise, and have
 dfe-fetcher's caller supply the short-lived installation token as `token`.
 The fetcher reads `token` once and holds it until the source is rebuilt or
-the process restarts, and it does not renew an installation token. Once the
+the process restarts, and it doesn't renew an installation token. Once the
 token expires every tick fails until a fresh one arrives through a changed
 config or a restart. Use a classic or fine-grained PAT for a fetcher that runs
 unattended.

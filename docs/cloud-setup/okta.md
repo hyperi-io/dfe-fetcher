@@ -29,7 +29,9 @@ admin who minted it, where a service app is granted `okta.logs.read` alone and
 the private half of its key never leaves the deployment. SSWS remains supported
 and is the simplest path.
 
-The source is the shipped `okta` REST profile (`crates/fetcher/profiles/okta.yaml`), and the `sources.okta` block below maps onto an instance of it at load, so the profile's retry policy applies: a 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 ends the tick, and a tick that fails does not advance the fetch window.
+The source is the shipped `okta` REST profile (`crates/fetcher/profiles/okta.yaml`), and the `sources.okta` block below maps onto an instance of it at load, so the profile's retry policy applies: a 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 ends the tick, and a tick that fails doesn't advance the fetch window.
+
+A field Okta sends as JSON text (`debugContext.debugData.logOnlySecurityData`, `device.device_integrator`) lands as that text whatever `unwrap_nested_json` says, because Elastic's Okta pipeline parses it.
 
 ## Prerequisites
 
@@ -83,7 +85,7 @@ All access is read-only.
    Integration -> API Services**. Name it `dfe-fetcher`.
 2. On the app's **General** tab, configure the client-credentials flow with a
    public/private key pair (JWT client assertion). The assertion is signed
-   RS256, so generate an **RSA** key pair - an EC key is refused when the
+   RS256, so generate an **RSA** key pair - an EC key is rejected when the
    fetcher reads it. Save the public key in Okta and keep the private key for
    the fetcher. Note the key id (`kid`) Okta shows beside the public key.
 3. **Okta API Scopes** tab -> grant **`okta.logs.read`**.
@@ -115,7 +117,7 @@ sources:
     # filter: 'eventType != "user.session.access_token"'   # CEL, hot-reloaded
 ```
 
-For an access token someone else mints, set `use_ssws_header: false` and supply it as `token` (preferably via `credential_secret`). The fetcher reads that token once and holds it for the life of the source, so a token that expires is not replaced until a restart. The service app below renews its token itself.
+For an access token someone else mints, set `use_ssws_header: false` and supply it as `token` (preferably via `credential_secret`). The fetcher reads that token once and holds it for the life of the source. An expired token isn't replaced until the block's settings change or the fetcher restarts. The service app below renews its token itself.
 
 For the service app, configure the same profile as a `sources.rest` instance so
 the fetcher can hold the key and mint the token itself:
@@ -190,16 +192,16 @@ sources:
   - `401 Unauthorized`: wrong scheme - SSWS token sent as Bearer (or vice
     versa). Flip `use_ssws_header` to match the token type.
   - `401` on the token exchange with `invalid_client`: the public key Okta
-    holds does not pair with the configured `private_key`, or the `client_id`
+    holds doesn't pair with the configured `private_key`, or the `client_id`
     is another app's.
   - `401` on the token exchange naming the `kid`: the app has more than one key
     pair registered and the instance sets no `private_key_id`, or sets one the
-    app does not hold. This is what a half-finished key rotation looks like.
+    app doesn't hold. This is what a half-finished key rotation looks like.
   - `403 Forbidden`: the token's admin role lacks System Log access, or the
     OAuth app was not granted `okta.logs.read`.
   - `404` / connection error: `tenant_url` typo, trailing slash, or wrong
     domain (note `oktapreview.com` for preview orgs). An empty or missing
-    `tenant_url` is refused at load, naming `sources.okta`.
+    `tenant_url` is rejected at load, naming `sources.okta`.
   - Token silently stops working after a quiet period: SSWS tokens are
     revoked after 30 days of inactivity.
 

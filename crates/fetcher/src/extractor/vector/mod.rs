@@ -22,9 +22,10 @@
 //! The receiver is built armed, so with `acknowledgements.enabled` (the
 //! default) a push is answered only once its events are emitted: `OK` when
 //! the outputs took them or the DLQ confirmed them, `UNAVAILABLE` otherwise,
-//! which Vector's sink retries. At shutdown the receiver refuses new pushes
-//! and delivers what it has queued before the outputs close. While the
-//! fetcher's memory-pressure latch holds, pushes are refused `UNAVAILABLE`.
+//! which Vector's sink retries. When told to stop, by shutdown or by a reload
+//! that rebuilds the extractor, a listener closes at once and its receiver
+//! delivers what it has queued. While the fetcher's memory-pressure latch
+//! holds, pushes are refused `UNAVAILABLE`.
 //!
 //! ## Topics
 //!
@@ -45,8 +46,8 @@
 //!    `image`, else `extractors.vector.image`, and is refused when neither is
 //!    set. Either is pinned by digest. The container's stderr is forwarded to
 //!    the fetcher's log at the level Vector gave each line. A container that
-//!    cannot be spawned fails the start, and one that exits is run again on
-//!    the container extractor's backoff.
+//!    cannot start or that exits is run again on the container extractor's
+//!    backoff.
 //!
 //! 2. **Sidecar mode** -- Vector runs alongside the fetcher (e.g., in same pod),
 //!    connecting to the fetcher's gRPC endpoint.
@@ -85,6 +86,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use scalo::governor::UnifiedPressure;
+use scalo::tls::ClientAuth;
 use scalo::transport::ack::HOLD_RELEASE_MARGIN;
 use scalo::transport::{
     DeliveryStatus, GrpcConfig, GrpcToken, GrpcTransport, SourceAck, TransportBase, TransportError,
@@ -132,13 +134,8 @@ fn inline_config_file(dir: &Path, index: usize, config: &str) -> PathBuf {
     dir.join(format!("instance-{index}.{extension}"))
 }
 
-/// How long [`VectorManager::stop`] and [`VectorManager::join`] wait for each
-/// task.
+/// How long [`VectorManager::stop`] and [`VectorManager::join`] each wait.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Pause before a container that is still up is asked to stop again: the
-/// runtime finds nothing to stop until it has created the container.
-const STOP_AGAIN: Duration = Duration::from_secs(1);
 
 /// Forward a managed instance's stderr to the fetcher's log until it closes,
 /// then log how the runtime client exited, and return whether it succeeded.
@@ -187,6 +184,8 @@ impl ManagedContainer {
             .args(&self.args)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
+            // An aborted supervisor takes its client with it.
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| {
                 Error::Source(format!(
@@ -198,14 +197,18 @@ impl ManagedContainer {
         Ok(child)
     }
 
-    /// Keep the container running from its first `child` until told to stop:
-    /// one that exits is run again on the container extractor's schedule.
-    async fn supervise(self, child: Child) {
+    /// Keep the container running until told to stop: one that exits or can't
+    /// start is run again on the container extractor's backoff.
+    async fn supervise(self) {
         let mut restarts = Restarts::new(default_restart_backoff_max(), default_stable_after());
-        let mut run = Ok(child);
         loop {
             let started = std::time::Instant::now();
-            let succeeded = match run {
+            let spawned = tokio::select! {
+                biased;
+                () = self.stopping.cancelled() => return,
+                spawned = self.spawn() => spawned,
+            };
+            let succeeded = match spawned {
                 Ok(child) => self.until_exit(child).await,
                 Err(e) => {
                     error!(name = %self.name, error = %e, "Failed to start the Vector container");
@@ -229,7 +232,6 @@ impl ManagedContainer {
                 () = self.stopping.cancelled() => return,
                 () = tokio::time::sleep(backoff) => {}
             }
-            run = self.spawn().await;
         }
     }
 
@@ -238,12 +240,7 @@ impl ManagedContainer {
     async fn until_exit(&self, child: Child) -> bool {
         let stop = async {
             self.stopping.cancelled().await;
-            loop {
-                if let Err(e) = runtime::stop(&self.runtime, &self.container).await {
-                    warn!(container = %self.container, error = %e, "Could not run the container runtime to stop Vector");
-                }
-                tokio::time::sleep(STOP_AGAIN).await;
-            }
+            runtime::keep_stopping(&self.runtime, &self.container).await
         };
         tokio::select! {
             succeeded = forward_output(&self.name, child) => succeeded,
@@ -285,12 +282,22 @@ fn vector_line_level(line: &str) -> Option<Level> {
 ///
 /// `_source` carries this value and dfe-loader picks the record's table from
 /// it, so the suffix must come off with the same string the topic was built
-/// from -- `Config::topic_suffix`, not the legacy `kafka.topic_suffix` alone.
+/// from -- `Config::topic_suffix`, not `kafka.topic_suffix` alone.
 fn source_from_topic<'a>(topic: &'a str, suffix: &str) -> &'a str {
     if suffix.is_empty() {
         return topic;
     }
     topic.strip_suffix(suffix).unwrap_or(topic)
+}
+
+/// Close `transport` once `shutdown` is cancelled, which frees its port
+/// whatever its receiver is still delivering.
+async fn close_on(transport: Arc<GrpcTransport>, shutdown: CancellationToken) {
+    shutdown.cancelled().await;
+    info!("Vector listener closing: refusing new pushes, delivering what is queued");
+    if let Err(e) = transport.close().await {
+        warn!(error = %e, "Error closing Vector transport");
+    }
 }
 
 /// The receive loop: each block the gRPC server queued is emitted, then its
@@ -303,48 +310,20 @@ struct VectorReceiver {
 }
 
 impl VectorReceiver {
-    /// Deliver blocks until shutdown, then refuse new pushes and deliver what
-    /// is already queued.
-    async fn run(self, transport: GrpcTransport, shutdown: CancellationToken) {
+    /// Deliver blocks until the transport is closed and everything it queued
+    /// is delivered.
+    async fn run(self, transport: Arc<GrpcTransport>) {
         loop {
-            let received = tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                received = transport.recv(RECV_MAX) => received,
-            };
-            match received {
+            match transport.recv(RECV_MAX).await {
                 Ok(batch) => self.deliver(&transport, batch).await,
-                Err(TransportError::Closed) => return,
+                Err(TransportError::Closed) => break,
                 Err(e) => {
                     warn!(error = %e, "Vector gRPC receive error");
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
         }
-
-        info!("Vector receiver shutting down: refusing new pushes, delivering what is queued");
-        if let Err(e) = transport.close().await {
-            warn!(error = %e, "Error closing Vector transport");
-        }
-        let mut drained: u64 = 0;
-        loop {
-            match transport.recv(RECV_MAX).await {
-                // A push that reserved room before the close may still land, so
-                // only Closed ends the drain, and each empty receive waits out
-                // the server's receive timeout rather than spinning.
-                Ok(batch) if batch.records.is_empty() && batch.commit_tokens.is_empty() => {}
-                Ok(batch) => {
-                    drained += batch.records.len() as u64;
-                    self.deliver(&transport, batch).await;
-                }
-                Err(TransportError::Closed) => break,
-                Err(e) => {
-                    warn!(error = %e, "Vector gRPC receive error while draining");
-                    break;
-                }
-            }
-        }
-        info!(records = drained, "Vector receiver drained");
+        info!("Vector receiver drained");
     }
 
     /// Emit one received block and answer its pushes from the outcome.
@@ -362,8 +341,8 @@ impl VectorReceiver {
         let piece = ack.piece();
 
         let suffix = self.sink.state().topic_suffix();
-        // A record's key names its instance (mapped to the instance's topic) or
-        // the topic itself. Vector-compat events carry none.
+        // A native push's key is the sender's to choose, so it picks among the
+        // configured instances and never a topic. Vector-compat events carry none.
         let records: Vec<_> = batch
             .records
             .into_iter()
@@ -371,11 +350,10 @@ impl VectorReceiver {
                 let topic = record
                     .key
                     .as_ref()
-                    .and_then(|k| self.topic_map.get(k.as_ref()).cloned())
-                    .or_else(|| record.key.as_ref().map(|k| k.to_string()))
-                    .unwrap_or_else(|| self.default_topic.clone());
-                let source = source_from_topic(&topic, &suffix);
-                self.sink.record(source, "vector", &topic, record.payload)
+                    .and_then(|k| self.topic_map.get(k.as_ref()))
+                    .unwrap_or(&self.default_topic);
+                let source = source_from_topic(topic, &suffix);
+                self.sink.record(source, "vector", topic, record.payload)
             })
             .collect();
 
@@ -454,8 +432,8 @@ pub struct VectorManager {
     /// The private directory holding the managed instances' inline configs,
     /// removed at stop.
     config_dir: Mutex<Option<tempfile::TempDir>>,
-    /// The receive loops, for [`VectorManager::join`].
-    receivers: Mutex<Vec<JoinHandle<()>>>,
+    /// What closes each listener, for [`VectorManager::join`].
+    listeners: Mutex<Vec<JoinHandle<()>>>,
     /// The managed instances' supervisors, for [`VectorManager::stop`].
     supervisors: Mutex<Vec<JoinHandle<()>>>,
     /// Tells every supervisor to stop its container for good.
@@ -479,7 +457,7 @@ impl VectorManager {
             pressure: None,
             runtime: "docker".to_owned(),
             config_dir: Mutex::new(None),
-            receivers: Mutex::new(Vec::new()),
+            listeners: Mutex::new(Vec::new()),
             supervisors: Mutex::new(Vec::new()),
         }
     }
@@ -507,9 +485,9 @@ impl VectorManager {
     ///
     /// Returns [`Error::Config`] when more than one instance shares the
     /// shared listener or a container instance has no image, and
-    /// [`Error::Source`] when an inline config cannot be written, a listener
-    /// cannot bind, a container cannot be spawned, or its name is held by a
-    /// container that is not the fetcher's. No container is left running.
+    /// [`Error::Source`] when an inline config cannot be written or a listener
+    /// cannot bind. A container that cannot start is logged, counted and tried
+    /// again on its backoff.
     pub async fn start(&self) -> Result<Vec<SocketAddr>> {
         if !self.config.enabled {
             return Ok(Vec::new());
@@ -549,19 +527,18 @@ impl VectorManager {
                         .as_deref()
                         .map(|config| inline_config_file(dir.path(), index, config))
                 });
-                if let Err(e) = self
-                    .start_vector_container(instance, image, inline.as_deref())
-                    .await
-                {
-                    self.stop().await?;
-                    return Err(e);
-                }
+                self.start_vector_container(instance, image, inline.as_deref());
             }
         }
         *self.config_dir.lock() = config_dir;
 
         let suffix = self.sink.state().topic_suffix();
         let topic_map = self.build_topic_map();
+        let checks_clients = self
+            .config
+            .listen_tls
+            .as_ref()
+            .is_some_and(|tls| tls.client_auth == ClientAuth::Required);
         let mut addresses = Vec::with_capacity(transports.len());
         for (listener, transport) in listeners.iter().zip(transports) {
             let default_topic = format!("{}{suffix}", listener.topic);
@@ -570,6 +547,15 @@ impl VectorManager {
                 topic = %default_topic,
                 "Vector gRPC listener serving"
             );
+            if !checks_clients {
+                warn!(
+                    address = %listener.bind_address,
+                    topic = %default_topic,
+                    "The Vector gRPC listener takes no credential, so anything that can reach the \
+                     port can write to its topic. extractors.vector.listen_tls with client_auth: \
+                     required makes each sender present a certificate"
+                );
+            }
             addresses.extend(transport.local_addr());
             let receiver = VectorReceiver {
                 sink: self.sink.clone(),
@@ -577,14 +563,14 @@ impl VectorManager {
                 default_topic,
                 topic_map: topic_map.clone(),
             };
+            let transport = Arc::new(transport);
+            self.listeners.lock().push(tokio::spawn(close_on(
+                Arc::clone(&transport),
+                self.shutdown.clone(),
+            )));
             // On the intake tracker, so shutdown keeps the outputs open while
             // the receiver delivers what it has queued.
-            let task = self
-                .sink
-                .state()
-                .intake()
-                .spawn(receiver.run(transport, self.shutdown.clone()));
-            self.receivers.lock().push(task);
+            self.sink.state().intake().spawn(receiver.run(transport));
         }
         Ok(addresses)
     }
@@ -592,7 +578,12 @@ impl VectorManager {
     /// Bind one Vector listener, armed before it listens so no push is
     /// answered before its receive loop has delivered it.
     async fn listen(&self, bind_address: &str) -> Result<GrpcTransport> {
-        let grpc_config = GrpcConfig::server(bind_address).with_vector_compat();
+        let grpc_config = GrpcConfig {
+            listen_tls: self.config.listen_tls.clone(),
+            allow_insecure_transport: self.config.allow_insecure_transport,
+            ..GrpcConfig::server(bind_address)
+        }
+        .with_vector_compat();
         let mut builder = GrpcTransport::builder(&grpc_config)
             .acknowledgements(self.config.acknowledgements)
             .armed(true)
@@ -678,12 +669,12 @@ impl VectorManager {
 
     /// Start a managed Vector container instance, reading its inline config
     /// from `inline` and its `vector_config_path`, each mounted read-only.
-    async fn start_vector_container(
+    fn start_vector_container(
         &self,
         instance: &VectorInstance,
         image: &str,
         inline: Option<&Path>,
-    ) -> Result<()> {
+    ) {
         info!(
             name = %instance.name,
             image = %image,
@@ -733,11 +724,9 @@ impl VectorManager {
             metrics: Arc::clone(&self.metrics),
             stopping: self.stopping.clone(),
         };
-        let child = managed.spawn().await?;
         self.supervisors
             .lock()
-            .push(tokio::spawn(managed.supervise(child)));
-        Ok(())
+            .push(tokio::spawn(managed.supervise()));
     }
 
     /// Stop all managed Vector instances, then remove their inline configs.
@@ -767,17 +756,21 @@ impl VectorManager {
         Ok(())
     }
 
-    /// Wait, after its token is cancelled, for the listeners to close.
+    /// Wait, after its token is cancelled, for the listeners to close. What
+    /// they queued is still delivered after that.
     pub async fn join(&self) {
-        Self::ended(&self.receivers).await;
+        Self::ended(&self.listeners).await;
     }
 
-    /// Wait up to [`JOIN_TIMEOUT`] for each of `tasks` to end.
+    /// Wait up to [`JOIN_TIMEOUT`] for all of `tasks` to end, then abort the
+    /// rest: a supervisor left running would stop its own replacement by name.
     async fn ended(tasks: &Mutex<Vec<JoinHandle<()>>>) {
-        let tasks = std::mem::take(&mut *tasks.lock());
-        for task in tasks {
-            if tokio::time::timeout(JOIN_TIMEOUT, task).await.is_err() {
-                warn!("A Vector task did not end in time");
+        let mut tasks = std::mem::take(&mut *tasks.lock());
+        let all = futures::future::join_all(tasks.iter_mut());
+        if tokio::time::timeout(JOIN_TIMEOUT, all).await.is_err() {
+            warn!("A Vector task did not end in time, so it is aborted");
+            for task in tasks {
+                task.abort();
             }
         }
     }
@@ -823,8 +816,8 @@ mod tests {
             enabled: true,
             grpc_bind_address: "127.0.0.1:0".into(),
             image: Some(TEST_IMAGE.into()),
-            instances: vec![],
             acknowledgements: scalo::transport::AcknowledgementsConfig::new(acknowledgements),
+            ..VectorExtractorConfig::default()
         }
     }
 
@@ -1004,6 +997,55 @@ mod tests {
         assert_eq!(
             topics(&output).await,
             ["vector_land", "syslog_land", "firewall_land"]
+        );
+        shutdown.cancel();
+    }
+
+    /// A native push lands on the topic of the instance its key names, and on
+    /// the listener's own topic for any other key, so a sender picks no topic.
+    #[tokio::test]
+    async fn a_native_push_lands_on_a_configured_topic_whatever_its_key() {
+        use scalo::transport::TransportSender;
+
+        let output = memory_output();
+        let (state, metrics) = pipeline_over(&output);
+        let shutdown = CancellationToken::new();
+        let warned =
+            crate::logged::Events::at(tracing::Level::WARN, "dfe_fetcher::extractor::vector");
+        let _guard = tracing::subscriber::set_default(warned.clone());
+        let mut config = receiver_config(true);
+        config.instances = vec![
+            instance("syslog-collector", "syslog", None),
+            instance("firewall", "firewall", Some("127.0.0.1:0")),
+        ];
+        let manager = VectorManager::new(config, state, metrics, shutdown.clone());
+        let addresses = manager.start().await.expect("start");
+
+        for (listener, key, topic) in [
+            (0, "firewall", "firewall_land"),
+            (0, "audit_land", "syslog_land"),
+            (0, "", "syslog_land"),
+            (1, "syslog_land", "firewall_land"),
+        ] {
+            let client = GrpcConfig::client(&format!("http://{}", addresses[listener]));
+            let client = GrpcTransport::builder(&client)
+                .start()
+                .await
+                .expect("client");
+            let sent = client
+                .send(key, bytes::Bytes::from_static(b"{\"id\":1}"))
+                .await;
+            assert!(sent.is_ok(), "{key}: {sent:?}");
+            assert_eq!(
+                topics(&output).await,
+                [topic],
+                "listener {listener}, key {key:?}"
+            );
+        }
+        assert_eq!(
+            warned.count(),
+            2,
+            "each listener says it takes no credential"
         );
         shutdown.cancel();
     }
@@ -1231,26 +1273,34 @@ esac
         );
     }
 
-    /// A runtime that cannot be run fails the start, as a listener that
-    /// cannot bind does.
+    /// A runtime that cannot be run fails its own instance and not the start,
+    /// so the listeners and every other source run on, and it is tried again.
     #[tokio::test]
-    async fn a_container_that_cannot_be_spawned_fails_the_start() {
+    async fn a_container_that_cannot_be_spawned_is_tried_again() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (manager, _shutdown) = supervised(dir.path(), vec![managed("syslog")]);
-        let manager = manager.with_runtime(dir.path().join("absent").display().to_string());
+        let (manager, shutdown) = supervised(dir.path(), vec![managed("syslog")]);
+        let script = manager.runtime.clone();
+        let late = dir.path().join("late").display().to_string();
+        let manager = manager.with_runtime(late.clone());
 
-        let err = manager.start().await.expect_err("the start fails");
+        let listeners = manager.start().await.expect("the start goes ahead");
+        // The shared listener and the instance's own.
+        assert_eq!(listeners.len(), 2, "the listeners serve");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        std::fs::rename(script, late).expect("install the runtime");
 
-        assert!(matches!(err, Error::Source(_)), "{err:?}");
-        assert!(
-            err.to_string().contains("dfe-fetcher-vector-syslog"),
-            "{err}"
+        assert_eq!(
+            calls(dir.path(), 1).await,
+            ["run dfe-fetcher-vector-syslog"]
         );
+        shutdown.cancel();
+        manager.stop().await.expect("stop");
+        manager.join().await;
     }
 
     /// A container left under an instance's name is removed only when it has
-    /// the fetcher's label. Any other one fails the start, which names it,
-    /// leaves it alone and stops the instance already started.
+    /// the fetcher's label. Any other one is left alone and its instance is not
+    /// run, while the instance beside it is.
     #[tokio::test]
     async fn a_leftover_container_is_removed_only_with_our_label() {
         for (label, ours) in [
@@ -1265,31 +1315,22 @@ esac
             let (manager, shutdown) =
                 supervised(dir.path(), vec![managed("first"), managed("syslog")]);
 
-            let started = manager.start().await;
+            manager.start().await.expect("start");
 
-            assert_eq!(leftover.exists(), !ours, "label {label:?}");
-            let mut seen = calls(dir.path(), 2).await;
-            seen.sort();
-            if ours {
-                started.expect("start");
-                assert_eq!(
-                    seen,
-                    [
-                        "run dfe-fetcher-vector-first",
-                        "run dfe-fetcher-vector-syslog"
-                    ]
-                );
-            } else {
-                let err = started.expect_err("someone else's container").to_string();
-                assert!(err.contains("dfe-fetcher-vector-syslog"), "{err}");
-                assert_eq!(
-                    seen,
-                    [
-                        "run dfe-fetcher-vector-first",
-                        "stop dfe-fetcher-vector-first"
-                    ]
-                );
+            let runs = [
+                "run dfe-fetcher-vector-first",
+                "run dfe-fetcher-vector-syslog",
+            ];
+            let wanted = if ours { &runs[..] } else { &runs[..1] };
+            let mut seen = calls(dir.path(), wanted.len()).await;
+            if !ours {
+                // Past the backoff's first wait, so a retry had its turn.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                seen = calls(dir.path(), wanted.len()).await;
             }
+            seen.sort();
+            assert_eq!(seen, wanted, "label {label:?}");
+            assert_eq!(leftover.exists(), !ours, "label {label:?}");
             shutdown.cancel();
             manager.stop().await.expect("stop");
             manager.join().await;
@@ -1508,7 +1549,14 @@ esac
             default_topic: "vector_land".into(),
             topic_map: HashMap::new(),
         };
-        tokio::time::timeout(Duration::from_secs(10), receiver.run(transport, shutdown))
+        let transport = Arc::new(transport);
+        let stopped = async {
+            tokio::join!(
+                close_on(Arc::clone(&transport), shutdown),
+                receiver.run(Arc::clone(&transport))
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(10), stopped)
             .await
             .expect("the drain ends once the queue is empty");
 
@@ -1557,7 +1605,14 @@ esac
             default_topic: "vector_land".into(),
             topic_map: HashMap::new(),
         };
-        tokio::time::timeout(Duration::from_secs(10), receiver.run(transport, shutdown))
+        let transport = Arc::new(transport);
+        let stopped = async {
+            tokio::join!(
+                close_on(Arc::clone(&transport), shutdown),
+                receiver.run(Arc::clone(&transport))
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(10), stopped)
             .await
             .expect("the drain ends");
 

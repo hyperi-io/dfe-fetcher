@@ -275,18 +275,21 @@ pub enum Enriched {
 }
 
 impl Enriched {
-    /// The rows the record goes out as on `topic`, to `route` when one
-    /// matched. One row counts `ingested`, the record's length as fetched,
+    /// The rows the record from `source` goes out as on `topic`, to `route`
+    /// when one matched. One row counts `ingested`, the record's length as fetched,
     /// and each element of a split counts its own length before the stamp.
     pub fn into_rows(
         self,
         topic: &str,
+        source: &Arc<str>,
         ingested: u64,
         route: Option<Arc<[Arc<str>]>>,
     ) -> impl Iterator<Item = Outbound> + use<> {
         let topic: Arc<str> = Arc::from(topic);
+        let source = Arc::clone(source);
         let row = move |payload: Bytes, ingested_bytes: u64, tenancy: Tenancy| Outbound {
             topic: Arc::clone(&topic),
+            source: Arc::clone(&source),
             payload,
             route: route.clone(),
             ingested_bytes,
@@ -339,10 +342,32 @@ static REFUSED_WARNED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 pub struct DeadLetter {
     /// The topic the record was bound for.
     pub topic: Arc<str>,
+    /// The connection and unit, or the intake, it came from.
+    pub source: Arc<str>,
+    /// Whether the fetcher stamped it, so its stamps can be believed.
+    pub stamped: bool,
     /// The record as it would have been sent.
     pub payload: Bytes,
     /// Why it was not sent.
     pub reason: String,
+}
+
+impl DeadLetter {
+    /// When a stamped record was fetched, for the log line of one that is
+    /// dropped. Empty for one the fetcher did not stamp, because a field of
+    /// that name is then the sender's.
+    #[must_use]
+    pub fn fetched_at(&self) -> String {
+        if !self.stamped {
+            return String::new();
+        }
+        serde_json::from_slice::<serde_json::Value>(&self.payload)
+            .ok()
+            .and_then(|record| record["_timestamp_fetcher"].as_i64())
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map(|at| at.to_rfc3339())
+            .unwrap_or_default()
+    }
 }
 
 /// An intake's acknowledgement in the shape scalo's guarantee reads. Enabled,
@@ -778,8 +803,11 @@ impl PipelineState {
                 dropped += 1;
                 self.metrics.add_dead_letters_dropped(refusal.as_str(), 1);
                 if scalo::logger::log_debounced(&DLQ_REFUSED_WARNED_AT, DLQ_LOG_EVERY_MS) {
-                    warn!(
+                    error!(
+                        source = %letter.source,
                         topic = %letter.topic,
+                        fetched_at = letter.fetched_at(),
+                        bytes = letter.payload.len(),
                         reason = %letter.reason,
                         refusal = %refusal,
                         "A dead letter no DLQ backend can hold was dropped. Counted in \
@@ -1332,11 +1360,12 @@ mod tests {
     fn enriched_records_go_out_as_rows_on_their_topic_and_route() {
         let route: Arc<[Arc<str>]> = Arc::from([Arc::from("siem")]);
         let one: Vec<Outbound> = Enriched::One(Bytes::from("text"), Tenancy::Unstamped)
-            .into_rows("t_land", 4, Some(Arc::clone(&route)))
+            .into_rows("t_land", &"conn.unit".into(), 4, Some(Arc::clone(&route)))
             .collect();
         assert_eq!(
             one,
             [Outbound::new("t_land", "text")
+                .with_source("conn.unit".into())
                 .with_tenancy(Tenancy::Unstamped)
                 .with_route(Arc::clone(&route))]
         );
@@ -1344,7 +1373,7 @@ mod tests {
             (Bytes::from("{\"a\":1}"), 3),
             (Bytes::from("{\"b\":2}"), 5),
         ])
-        .into_rows("t_land", 99, None)
+        .into_rows("t_land", &"conn.unit".into(), 99, None)
         .map(|row| (row.ingested_bytes, row.tenancy))
         .collect();
         assert_eq!(split, [(3, Tenancy::Stamped), (5, Tenancy::Stamped)]);
@@ -1661,6 +1690,8 @@ mod tests {
         .expect("pipeline state");
         let letter = DeadLetter {
             topic: Arc::from("t_land"),
+            source: Arc::default(),
+            stamped: false,
             payload: Bytes::from_static(br#"{"id":1}"#),
             reason: "refused".into(),
         };
@@ -1711,6 +1742,8 @@ mod tests {
         );
         let letter = |id: u8| DeadLetter {
             topic: Arc::from("t_land"),
+            source: Arc::default(),
+            stamped: false,
             payload: Bytes::from(format!(r#"{{"id":{id}}}"#)),
             reason: "refused".into(),
         };
@@ -1775,6 +1808,8 @@ mod tests {
         );
         let big = DeadLetter {
             topic: Arc::from("t_land"),
+            source: Arc::default(),
+            stamped: false,
             payload: Bytes::from(vec![b'x'; 4_000]),
             reason: "refused".into(),
         };
@@ -1846,6 +1881,29 @@ mod tests {
             .unwrap()
             .matches(&needle)
             .count()
+    }
+
+    #[test]
+    fn a_dropped_records_fetch_time_is_read_off_its_own_stamp_alone() {
+        let state = make_pipeline_state();
+        let before = chrono::Utc::now().timestamp_millis();
+        let payload = stamped(state.enrich_record(
+            Bytes::from(r#"{"event":"x"}"#),
+            "ingest",
+            "ingest.source",
+        ));
+        let letter = |stamped| DeadLetter {
+            topic: "ingest_land".into(),
+            source: "ingest.source".into(),
+            stamped,
+            payload: payload.clone(),
+            reason: "refused".into(),
+        };
+
+        let fetched_at = letter(true).fetched_at();
+        let fetched_at = chrono::DateTime::parse_from_rfc3339(&fetched_at).expect("RFC 3339");
+        assert!(fetched_at.timestamp_millis() >= before, "{fetched_at}");
+        assert_eq!(letter(false).fetched_at(), "", "a sender's own field");
     }
 
     #[test]
@@ -2299,6 +2357,8 @@ mod tests {
         let err = state
             .dead_letter(vec![DeadLetter {
                 topic: Arc::from("t"),
+                source: Arc::default(),
+                stamped: false,
                 payload: Bytes::from_static(b"{}"),
                 reason: "refused".into(),
             }])

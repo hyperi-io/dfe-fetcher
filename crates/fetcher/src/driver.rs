@@ -39,9 +39,9 @@ use scalo::governor::{
 };
 use scalo::memory::MemoryGuard;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use dfe_fetcher_core::batch::{AccumulateConfig, Batcher, Lease, Tenancy, Trigger};
 use dfe_fetcher_core::checkpoint::{
     CHECKPOINT_CURSOR_VERSION, Checkpoint, CheckpointValue, CursorStore,
@@ -50,7 +50,7 @@ use dfe_fetcher_core::envelope::{OversizePolicy, Snapshot};
 use dfe_fetcher_core::metric_names;
 use dfe_fetcher_core::rules::{Routed, RowRules, Verdict};
 use dfe_fetcher_core::{
-    FetchWindow, Mark, Row, RowSource, SourceMaturity, TickCtx, TickReport, UnitSpec,
+    FetchWindow, Mark, Row, RowContent, RowSource, SourceMaturity, TickCtx, TickReport, UnitSpec,
 };
 use dfe_fetcher_rest::{ExchangeClients, HttpClient, RestShape};
 
@@ -69,8 +69,28 @@ const NARROWED_WARN_EVERY_MS: u64 = 10_000;
 /// When a window halved under a page ceiling was last warned of.
 static NARROWED_WARNED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Least time between two warnings of rows dropped over `max_record_bytes`.
-const OVERSIZE_WARN_EVERY_MS: u64 = 10_000;
+/// Most bytes of a dropped row's name in the log.
+const ROW_NAME_MAX: usize = 256;
+
+/// Least time between two errors logged for rows dropped over `max_record_bytes`.
+const OVERSIZE_LOG_EVERY_MS: u64 = 10_000;
+
+/// Log and count the span from `from` to `to` that `unit` skipped because its
+/// provider no longer serves it.
+pub(crate) fn report_expired(source: &str, unit: &str, from: DateTime<Utc>, to: DateTime<Utc>) {
+    let skipped_secs = (to - from).num_seconds();
+    metrics::histogram!(metric_names::WINDOW_EXPIRED_SECONDS, "source" => source.to_owned(), "unit" => unit.to_owned())
+        .record(skipped_secs as f64);
+    warn!(
+        source,
+        unit,
+        skipped_from = %from,
+        skipped_to = %to,
+        skipped_secs,
+        "Records skipped: the provider no longer serves them. \
+         Counted in dfe_fetcher_window_expired_seconds"
+    );
+}
 
 /// `window` split at a whole second into its earlier and later halves, or
 /// `None` when a half would be under one second.
@@ -206,6 +226,8 @@ struct UnitRun {
 /// What one unit stamps on its records: its own source, or the source a
 /// route names.
 struct UnitStamps<'a> {
+    /// The unit's `_source_fetcher`.
+    source: Arc<str>,
     own: Stamp<'a>,
     /// One per route, in declared order: `Some` where the route names a source.
     routed: Vec<Option<Stamp<'a>>>,
@@ -216,6 +238,7 @@ impl<'a> UnitStamps<'a> {
     /// it cannot move a record into another org.
     fn new(rules: &'a RowRules, topic: &'a str, source_fetcher: &'a str, org: &'a str) -> Self {
         Self {
+            source: Arc::from(source_fetcher),
             own: Stamp::new(topic, source_fetcher, org),
             routed: rules
                 .routes()
@@ -238,6 +261,20 @@ impl<'a> UnitStamps<'a> {
     }
 }
 
+/// What one tick did, a unit at a time.
+#[derive(Debug, Default)]
+pub struct TickOutcome {
+    /// Everything the tick emitted.
+    pub report: TickReport,
+    /// The units whose window was read whole and whose rows are all
+    /// acknowledged, so their positions may pass it.
+    pub read: Vec<Arc<str>>,
+    /// The units that failed.
+    pub failed: Vec<Arc<str>>,
+    /// The first failure, or [`Error::Shutdown`] when the tick was stopped.
+    pub error: Option<Error>,
+}
+
 /// One connection of one source, as the scheduler ticks it.
 pub struct Driver {
     shape: Box<dyn RowSource>,
@@ -252,8 +289,8 @@ pub struct Driver {
     lease: Arc<dyn Lease>,
     checkpoints: Option<Arc<dyn CursorStore>>,
     metrics: Arc<Metrics>,
-    /// When rows dropped over `max_record_bytes` were last warned of.
-    oversize_warned_at: std::sync::atomic::AtomicU64,
+    /// When rows dropped over `max_record_bytes` were last logged.
+    oversize_logged_at: std::sync::atomic::AtomicU64,
     shutdown: CancellationToken,
 }
 
@@ -286,7 +323,7 @@ impl Driver {
             memory_guard: parts.memory_guard,
             checkpoints: parts.checkpoints,
             metrics: parts.metrics,
-            oversize_warned_at: std::sync::atomic::AtomicU64::new(0),
+            oversize_logged_at: std::sync::atomic::AtomicU64::new(0),
             shutdown: parts.shutdown,
         }
     }
@@ -317,11 +354,14 @@ impl Driver {
         self.shape.window_delay()
     }
 
-    /// The shape itself, for a caller that must stop what it runs (a file
-    /// tailer's background task) before the driver is dropped.
+    /// How far back a window of `unit` may start, or `None` where the provider
+    /// sets no limit. The overlap read before every window counts against it.
     #[must_use]
-    pub fn shape(&self) -> &dyn RowSource {
-        self.shape.as_ref()
+    pub fn window_retention(&self, unit: &UnitSpec) -> Option<Duration> {
+        let overlap = self.shape.window_overlap();
+        self.shape
+            .window_retention(unit)
+            .map(|retention| retention.saturating_sub(overlap))
     }
 
     /// Stop what the shape runs in the background and wait for it to finish.
@@ -336,7 +376,7 @@ impl Driver {
                 committed.insert(unit.name.to_string(), checkpoint);
             }
         }
-        self.shape.stop_at(&committed).await;
+        self.shape.stop(&committed).await;
     }
 
     /// The connection id.
@@ -533,7 +573,10 @@ impl Driver {
     /// Buffer a frame of the fetcher's own, a snapshot marker, which ingests
     /// nothing and carries no mark.
     fn push_frame(&self, frame: Bytes, run: &mut UnitRun, stamps: &UnitStamps<'_>, topic: &str) {
-        for out in self.enrich(frame, None, stamps).into_rows(topic, 0, None) {
+        let rows = self
+            .enrich(frame, None, stamps)
+            .into_rows(topic, &stamps.source, 0, None);
+        for out in rows {
             run.batch.push(out, None);
         }
     }
@@ -596,7 +639,7 @@ impl Driver {
     /// With no queue the row is gone for good: it can never be sent, and
     /// holding the checkpoint for it would stall the unit for ever. That loss
     /// is counted in `pipeline_dead_letters_dropped_total{reason="too_large"}`
-    /// and warned of, debounced, never logged below warn.
+    /// and logged as an error that names the row, debounced.
     ///
     /// # Errors
     ///
@@ -607,12 +650,16 @@ impl Driver {
         unit: &UnitSpec,
         topic: &str,
         raw: &Bytes,
+        mark: Option<&Mark>,
         oversize: &OversizePolicy,
         run: &mut UnitRun,
     ) -> Result<()> {
+        let nth = run.report.rows + run.report.filtered + run.report.oversize + 1;
         run.report.oversize += 1;
         let letter = DeadLetter {
             topic: Arc::from(topic),
+            source: Arc::from(unit.store(&self.connection_id)),
+            stamped: false,
             payload: oversize.truncate(raw),
             reason: format!(
                 "row exceeds max_record_bytes ({} > {})",
@@ -625,10 +672,12 @@ impl Driver {
             DeadLettered::NoQueue => {
                 self.metrics
                     .add_dead_letters_dropped(DroppedDeadLetter::TooLarge.as_str(), 1);
-                if scalo::logger::log_debounced(&self.oversize_warned_at, OVERSIZE_WARN_EVERY_MS) {
-                    warn!(
+                if scalo::logger::log_debounced(&self.oversize_logged_at, OVERSIZE_LOG_EVERY_MS) {
+                    error!(
                         source = self.name,
                         unit = %unit.name,
+                        topic,
+                        row = %row_identity(unit, raw, mark, nth),
                         bytes = raw.len(),
                         max_record_bytes = oversize.max_record_bytes,
                         "Row over max_record_bytes dropped: no dead-letter queue is configured. \
@@ -689,10 +738,12 @@ impl Driver {
             self.admit(unit, &mut run, settings.gate.as_deref(), settings.max_hold)
                 .await?;
             // A held flush gave the tick's permit up, and asking the provider for more needs one.
-            tokio::select! {
-                biased;
-                () = self.shutdown.cancelled() => return Err(Error::Shutdown),
-                () = crate::permit::take_back() => {}
+            if crate::permit::given_up() {
+                tokio::select! {
+                    biased;
+                    () = self.shutdown.cancelled() => return Err(Error::Shutdown),
+                    () = crate::permit::take_back() => {}
+                }
             }
             let next = match run.batch.window_deadline() {
                 Some(deadline) => tokio::select! {
@@ -727,6 +778,10 @@ impl Driver {
                     return Err(e.into());
                 }
             };
+            if row.mark == Some(Mark::Capped) {
+                run.report.capped = true;
+                continue;
+            }
             if row.is_mark_only() {
                 self.consume(unit, &mut run, row.mark).await?;
                 continue;
@@ -750,7 +805,7 @@ impl Driver {
                     item = Some(key.clone());
                 }
             }
-            let raw = if settings.unwrap_nested_json && !binary {
+            let raw = if settings.unwrap_nested_json && unit.content == RowContent::Json {
                 unwrap_nested_json(&raw)
             } else {
                 raw
@@ -761,14 +816,28 @@ impl Driver {
                     let key = unit.row_key.as_deref().and_then(|p| row_key_at(&raw, p));
                     let stub = s.oversize(key.as_deref(), raw.len());
                     metrics::counter!(metric_names::SNAPSHOT_ROWS_OVERSIZE_TOTAL, "store" => store.clone()).increment(1);
-                    self.dead_letter_oversize(unit, &topic, &raw, &settings.oversize, &mut run)
-                        .await?;
+                    self.dead_letter_oversize(
+                        unit,
+                        &topic,
+                        &raw,
+                        mark.as_ref(),
+                        &settings.oversize,
+                        &mut run,
+                    )
+                    .await?;
                     (stub, true)
                 }
                 Some(s) => (s.row(&raw), false),
                 None if oversize => {
-                    self.dead_letter_oversize(unit, &topic, &raw, &settings.oversize, &mut run)
-                        .await?;
+                    self.dead_letter_oversize(
+                        unit,
+                        &topic,
+                        &raw,
+                        mark.as_ref(),
+                        &settings.oversize,
+                        &mut run,
+                    )
+                    .await?;
                     self.consume(unit, &mut run, mark).await?;
                     continue;
                 }
@@ -801,7 +870,9 @@ impl Driver {
                 let enriched = self.enrich(payload, route.as_ref(), &stamps);
                 (enriched, ingested, route.map(|r| r.destinations))
             };
-            let mut rows = enriched.into_rows(&topic, ingested, route).peekable();
+            let mut rows = enriched
+                .into_rows(&topic, &stamps.source, ingested, route)
+                .peekable();
             if rows.peek().is_none() {
                 self.consume(unit, &mut run, mark).await?;
                 continue;
@@ -845,6 +916,22 @@ impl Driver {
     }
 }
 
+/// What names a row in the log without quoting it: the key its unit declares,
+/// else the item, tail key or message it was read under, else its place in the
+/// run.
+fn row_identity(unit: &UnitSpec, raw: &Bytes, mark: Option<&Mark>, nth: u64) -> String {
+    let declared = unit.row_key.as_deref().and_then(|p| row_key_at(raw, p));
+    let mut name = declared.unwrap_or_else(|| match mark {
+        Some(Mark::Item { key, .. }) => key.to_string(),
+        Some(Mark::Keyset(values)) => serde_json::json!(values.as_slice()).to_string(),
+        Some(Mark::Line { end_offset, .. }) => format!("line ending at byte {end_offset}"),
+        Some(Mark::Ack(id)) => id.to_string(),
+        Some(Mark::Capped) | None => format!("row {nth} of the run"),
+    });
+    name.truncate(name.floor_char_boundary(ROW_NAME_MAX));
+    name
+}
+
 /// The string or number at a JSON pointer in a raw row, for the oversize stub.
 fn row_key_at(payload: &[u8], pointer: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
@@ -858,20 +945,42 @@ fn row_key_at(payload: &[u8], pointer: &str) -> Option<String> {
 }
 
 impl Driver {
-    /// Run one scheduled tick: every unit of the shape in turn, each
-    /// streamed, emitted and checkpointed inside the tick, and the report
-    /// of what was emitted. `window` is the scheduler's; a dump unit ignores
-    /// it.
+    /// [`run_units`](Self::run_units) with every unit over the one `window`.
     ///
     /// # Errors
     ///
-    /// Every unit is attempted, and each failed unit is counted once in
-    /// `dfe_fetcher_api_errors_total`. The first unit's error is returned once
-    /// the rest have run, and [`Error::Shutdown`] returns at once.
+    /// The first unit's error, once the rest have run, or [`Error::Shutdown`]
+    /// at once.
     pub async fn run_tick(&self, window: Option<&FetchWindow>) -> Result<TickReport> {
+        let outcome = self.run_units(|_| window.cloned()).await;
+        match outcome.error {
+            Some(e) => Err(e),
+            None => Ok(outcome.report),
+        }
+    }
+
+    /// Run one scheduled tick: every unit of the shape in turn over the window
+    /// `window_of` gives it, each streamed, emitted and checkpointed inside the
+    /// tick. A dump unit is given none.
+    ///
+    /// Every unit is attempted, and each failed unit is counted once in
+    /// `dfe_fetcher_api_errors_total`. A shutdown ends the tick at once.
+    pub async fn run_units<F>(&self, window_of: F) -> TickOutcome
+    where
+        F: Fn(&UnitSpec) -> Option<FetchWindow>,
+    {
+        let mut outcome = TickOutcome::default();
         let (version, config) = self.config_snapshot();
+        let rules = match self.rules_for(version, &config) {
+            Ok(rules) => rules,
+            Err(e) => {
+                outcome.failed = self.units().iter().map(|u| Arc::clone(&u.name)).collect();
+                outcome.error = Some(e);
+                return outcome;
+            }
+        };
         let settings = TickSettings {
-            rules: self.rules_for(version, &config)?,
+            rules,
             topic_suffix: config.topic_suffix().to_owned(),
             org: Arc::from(config.stamped_org()),
             unwrap_nested_json: config.unwrap_nested_json,
@@ -883,12 +992,13 @@ impl Driver {
                 .unwrap_or(config.accumulate),
             oversize: config.oversize,
         };
-        let mut total = TickReport::default();
-        let mut first_error: Option<Error> = None;
         for unit in self.shape.units() {
-            let unit_window = if unit.is_dump() { None } else { window };
-            match self.run_unit(unit, unit_window, &settings).await {
+            let window = (!unit.is_dump()).then(|| window_of(unit)).flatten();
+            match self.run_unit(unit, window.as_ref(), &settings).await {
                 Ok(report) => {
+                    if !report.capped {
+                        outcome.read.push(Arc::clone(&unit.name));
+                    }
                     info!(
                         source = self.name,
                         unit = %unit.name,
@@ -898,9 +1008,12 @@ impl Driver {
                         flushes = report.flushes,
                         "unit tick complete"
                     );
-                    total.absorb(report);
+                    outcome.report.absorb(report);
                 }
-                Err(Error::Shutdown) => return Err(Error::Shutdown),
+                Err(Error::Shutdown) => {
+                    outcome.error = Some(Error::Shutdown);
+                    return outcome;
+                }
                 Err(e) => {
                     // The one count of a failure, whatever shape raised it.
                     metrics::counter!(
@@ -912,25 +1025,23 @@ impl Driver {
                     if unit.is_dump() {
                         metrics::counter!(metric_names::SNAPSHOTS_TOTAL, "store" => unit.store(&self.connection_id), "status" => "aborted").increment(1);
                     }
-                    warn!(source = self.name, unit = %unit.name, error = %e, "unit tick failed; the connection's cursor will not advance");
-                    first_error.get_or_insert(e);
+                    warn!(source = self.name, unit = %unit.name, error = %e.logged(), "unit tick failed; the unit stays where it had read to");
+                    outcome.failed.push(Arc::clone(&unit.name));
+                    outcome.error.get_or_insert(e);
                 }
             }
         }
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(total),
-        }
+        outcome
     }
 
     /// Run one unit over `window`, loading its checkpoint afresh for each run.
     ///
-    /// The window is read from `window_overlap` before its start. A windowed run that stops at the unit's page ceiling is run again over
-    /// the earlier half of its window and then the later half, halving down
-    /// to one second, so the unit covers the whole window inside this tick
-    /// and the connection's other units never fetch it twice. A window that
-    /// cannot be halved further returns the ceiling, which fails the tick and
-    /// holds the cursor where it is.
+    /// The window is read from `window_overlap` before its start. A windowed
+    /// run that stops at the unit's page ceiling is run again over the earlier
+    /// half of its window and then the later half, halving down to one second,
+    /// so the unit covers the whole window inside this tick. A window that
+    /// cannot be halved further returns the ceiling, which fails the unit and
+    /// leaves it where it was.
     ///
     /// # Errors
     ///
@@ -951,7 +1062,14 @@ impl Driver {
             end: w.end,
         })];
         let mut total = TickReport::default();
-        while let Some(span) = spans.pop() {
+        let mut halved = false;
+        while let Some(mut span) = spans.pop() {
+            if let Some(half) = span.as_mut().filter(|_| halved) {
+                self.keep_served(unit, half);
+                if half.start >= half.end {
+                    continue;
+                }
+            }
             let checkpoint = self.load_checkpoint(unit).await;
             let tick = TickCtx {
                 window: span.as_ref(),
@@ -965,7 +1083,10 @@ impl Driver {
                 Err(e) => {
                     let ceiling = matches!(
                         e,
-                        Error::Framework(dfe_fetcher_core::Error::PageCeiling { .. })
+                        Error::Framework(dfe_fetcher_core::Error::PageCeiling {
+                            windowed: true,
+                            ..
+                        })
                     );
                     let Some((earlier, later)) = span.as_ref().filter(|_| ceiling).and_then(halve)
                     else {
@@ -983,6 +1104,7 @@ impl Driver {
                              Counted in dfe_fetcher_windows_narrowed_total"
                         );
                     }
+                    halved = true;
                     spans.push(Some(later));
                     spans.push(Some(earlier));
                     continue;
@@ -991,6 +1113,25 @@ impl Driver {
             total.absorb(report);
         }
         Ok(total)
+    }
+
+    /// Move the start of `span` up when the provider stopped serving it while
+    /// the runs before this one took their time.
+    fn keep_served(&self, unit: &UnitSpec, span: &mut FetchWindow) {
+        let Some(served) = self
+            .shape
+            .window_retention(unit)
+            .and_then(|retention| chrono::Duration::from_std(retention).ok())
+            .map(|retention| Utc::now() - retention)
+            .filter(|served| span.start < *served)
+        else {
+            return;
+        };
+        let margin = chrono::Duration::from_std(dfe_fetcher_core::RETENTION_MARGIN)
+            .unwrap_or_else(|_| chrono::Duration::zero());
+        let start = (served + margin).min(span.end);
+        report_expired(&self.connection_id, &unit.name, span.start, start);
+        span.start = start;
     }
 
     /// Health check: the credential resolves and the provider answers.
@@ -1037,6 +1178,28 @@ mod tests {
         }
         fn rows<'a>(&'a self, _tick: TickCtx<'a>) -> RowStream<'a> {
             futures::stream::iter(self.rows.clone().into_iter().map(Ok)).boxed()
+        }
+        fn probe(&self) -> BoxFuture<'_, dfe_fetcher_core::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A shape whose one unit fails, naming this text.
+    struct Failing(Vec<UnitSpec>, String);
+
+    impl RowSource for Failing {
+        fn name(&self) -> &'static str {
+            "failing"
+        }
+        fn maturity(&self) -> SourceMaturity {
+            SourceMaturity::Alpha
+        }
+        fn units(&self) -> &[UnitSpec] {
+            &self.0
+        }
+        fn rows<'a>(&'a self, _tick: TickCtx<'a>) -> RowStream<'a> {
+            let problem = dfe_fetcher_core::Error::Decode(self.1.clone());
+            futures::stream::iter([Err(problem)]).boxed()
         }
         fn probe(&self) -> BoxFuture<'_, dfe_fetcher_core::Result<()>> {
             Box::pin(async { Ok(()) })
@@ -1638,13 +1801,14 @@ mod tests {
 
     /// A row over `max_record_bytes` with no dead-letter queue can never be
     /// sent, so the unit goes on past it, but never silently: every row is
-    /// counted and the loss is warned of, debounced to one line.
+    /// counted and the loss is logged as an error that names the row and quotes
+    /// none of it, debounced to one line.
     #[tokio::test]
-    async fn an_oversize_row_with_no_dlq_is_counted_and_warned_of() {
+    async fn an_oversize_row_with_no_dlq_is_counted_and_logged_by_name() {
         let recorder = Recorder::new();
         let _recording = recorder.install();
-        let warnings = crate::logged::Events::at(tracing::Level::WARN, "dfe_fetcher::driver");
-        let _guard = tracing::subscriber::set_default(warnings.clone());
+        let errors = crate::logged::Events::at(tracing::Level::ERROR, "dfe_fetcher::driver");
+        let _guard = tracing::subscriber::set_default(errors.clone());
         let (rx, endpoint) = listener().await;
         let (mut config, _) = Config::parse_yaml("{}\n", "fetcher.yaml").unwrap();
         config.dlq.enabled = false;
@@ -1656,7 +1820,13 @@ mod tests {
             config,
             vec![
                 Row::new(r#"{"id":"a"}"#),
-                Row::new(big("big1")),
+                Row {
+                    mark: Some(Mark::Item {
+                        key: "logs/big1.json".into(),
+                        position: Utc::now(),
+                    }),
+                    ..Row::new(big("big1"))
+                },
                 Row::new(big("big2")),
             ],
         ))
@@ -1675,11 +1845,33 @@ mod tests {
             Some(2),
             "each dropped row is counted"
         );
-        assert_eq!(
-            warnings.count(),
-            1,
-            "one WARN for the burst, not a debug line"
-        );
+        assert_eq!(errors.count(), 1, "one line for the burst");
+        let logged = errors.last();
+        assert!(logged.contains("row=logs/big1.json"), "{logged}");
+        assert!(!logged.contains("xxxx"), "{logged}");
+    }
+
+    /// A failed unit's error can quote the provider at any length, so the line
+    /// logged for it is cut.
+    #[tokio::test]
+    async fn a_failed_unit_logs_a_bounded_error() {
+        let warnings = crate::logged::Events::at(tracing::Level::WARN, "dfe_fetcher::driver");
+        let _guard = tracing::subscriber::set_default(warnings.clone());
+        let (_rx, endpoint) = listener().await;
+        let (mut config, _) = Config::parse_yaml("{}\n", "fetcher.yaml").unwrap();
+        config.dlq.enabled = false;
+        config.output.output_type = OutputType::Grpc;
+        config.output.grpc = Some(GrpcConfig::client(&endpoint));
+        let mut d = Box::pin(driver_over(config, vec![])).await;
+        let unit = UnitSpec::new("events", UnitShape::Incremental, "s");
+        d.shape = Box::new(Failing(vec![unit], "x".repeat(1 << 20)));
+
+        d.run_tick(None).await.expect_err("the unit fails");
+
+        assert_eq!(warnings.count(), 1);
+        let logged = warnings.last();
+        assert!(logged.contains("decode error: xxx"), "{logged:.200}");
+        assert!(logged.len() < 5000, "{} bytes", logged.len());
     }
 
     /// The memory-pressure brake follows the live config too: switched on by
