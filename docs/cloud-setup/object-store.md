@@ -28,7 +28,9 @@ ListObjectsV2 + GetObject, tested live. It also works against S3-compatible
 stores (MinIO, Cloudflare R2, Backblaze B2) via `endpoint_override`. A `gcs` or
 `azure_blob` entry is an unknown provider and fails the config at load.
 
-The S3 backend runs on the shipped `object_store` profile (`crates/fetcher/profiles/object_store.yaml`), and the `sources.object_store` block below maps onto one instance of it at load, one unit per prefix. The highest `last_modified` (and key) a tick delivered is the prefix's checkpoint, committed once the prefix's whole tick is delivered, and the next listing starts there. So an object is read once while ticks succeed. A tick that fails partway, or a crash before the commit, commits nothing, and the next tick reads again the objects it had already delivered: delivery is at least once, so a consumer that counts records dedupes on `_dfe_fetcher_object.key`. A first tick, with no checkpoint, starts at the start of the scheduler's window: `cursor.default_window_hours` back (one hour by default, or one fetch interval if that is longer), so objects already older than that are never read. A refused listing (401 or 403) fails that prefix's tick and the other prefixes still run. An object that keeps failing is retried per the profile's policy and then fails the prefix's tick, so the checkpoint never advances past it.
+The S3 backend runs on the shipped `object_store` profile (`crates/fetcher/profiles/object_store.yaml`), and the `sources.object_store` block below maps onto one instance of it at load, one unit per prefix. The highest `last_modified` (and key) a tick delivered is the prefix's checkpoint, committed once the prefix's whole tick is delivered, and the next listing starts there. So an object is read once while ticks succeed. A tick that fails partway, or a crash before the commit, commits nothing, and the next tick reads again the objects it had already delivered: delivery is at least once, so a consumer that counts records dedupes on `_dfe_fetcher_object.key`.
+
+A first tick, with no checkpoint, starts at the start of the scheduler's window: `cursor.default_window_hours` back (one hour by default, or one fetch interval if that is longer), so objects already older than that are never read. A rejected listing (401 or 403) fails that prefix's tick and the other prefixes still run. An object that keeps failing is retried per the profile's policy and then fails the prefix's tick, so the checkpoint never advances past it.
 
 Supported object formats: `json_gz`, `jsonl`, `json`, `xml`, `text_gz`, `text`. A field with JSON text in it lands as that text from the three JSON formats whatever `unwrap_nested_json` says, as CloudTrail and GuardDuty rows do from the API. Each tick walks the prefix's whole listing (1000 keys a page, at most 1000 pages, past which the unit fails and wants a narrower prefix) and reads at most 1000 objects, oldest first. The remainder waits for the next tick. One S3 backend per block: a second bucket account runs as a `sources.rest` instance of the `object_store` profile with its own key pair.
 
@@ -40,7 +42,7 @@ objects, buckets, or containers.
 For the live S3 backend:
 
 - An S3 bucket (or S3-compatible store) that already receives log objects
-  from the producing service. dfe-fetcher does not provision delivery -
+  from the producing service. dfe-fetcher doesn't provision delivery -
   see Source-Side Setup for links on configuring each producer.
 - An IAM user with read-only access to the bucket and prefixes you intend
   to poll.
@@ -72,11 +74,11 @@ target bucket must also allow the fetcher principal.
 
 S3 lists an object written by multipart upload under the time the upload BEGAN, not when it completed. A large object can land behind newer ones the fetcher has already read, and a checkpoint alone would skip it. So before each listing the fetcher calls `ListMultipartUploads` on the prefix and reads nothing modified at or after the start of the oldest upload still in progress.
 
-Without `s3:ListBucketMultipartUploads` (a 403), or on a store that does not support the call, the fetcher logs one warning per prefix naming the permission and falls back to `settle_secs`: only objects older than that many seconds are read. The default is 300, one default fetch interval. An upload that takes longer than `settle_secs` can still be skipped on that path, so grant the permission or raise `settle_secs` past your longest upload.
+Without `s3:ListBucketMultipartUploads` (a 403), or on a store that doesn't support the call, the fetcher logs one warning per prefix naming the permission and falls back to `settle_secs`: only objects older than that many seconds are read. The default is 300, one default fetch interval. An upload that takes longer than `settle_secs` can still be skipped on that path, so grant the permission or raise `settle_secs` past your longest upload.
 
 An upload that is never completed or aborted holds its prefix until it goes, and the fetcher warns once it has held for a day. Add an `AbortIncompleteMultipartUpload` lifecycle rule to the bucket so abandoned uploads are removed.
 
-MinIO lists a completed multipart object under its completion time, so this case does not arise there, and the hold only delays objects written while an upload runs.
+MinIO lists a completed multipart object under its completion time, so this case doesn't arise there, and the hold only delays objects written while an upload runs.
 
 ## Source-Side Setup
 
@@ -193,11 +195,11 @@ Field reference (S3 backend):
 | `access_key_id`, `secret_access_key` | Static credentials, each an inline value, an `env:VAR` spec, or a `vault:` spec |
 | `endpoint_override` | Optional, for MinIO, R2, B2, or VPC endpoints |
 | `credential_secret` | Optional vault spec holding both keys as JSON (see Secrets Manager below). Wins over the inline key fields |
-| `settle_secs` | Optional, default 300. How old an object must be before it is read, used only where `ListMultipartUploads` is refused (see Multipart Uploads) |
+| `settle_secs` | Optional, default 300. How old an object must be before it is read, used only where `ListMultipartUploads` is rejected (see Multipart Uploads) |
 | `buckets[].bucket` | Bucket name |
 | `buckets[].prefixes[].prefix` | Key prefix to poll (may be empty to scan the whole bucket) |
 | `buckets[].prefixes[].format` | One of `json_gz`, `jsonl`, `json`, `xml`, `text_gz`, `text`. `xml` gives one JSON row per record element and unwraps a SOAP envelope. A Fault (`soap_fault`), a DOCTYPE, a nest past 64 elements or a file that ends inside an element fails the prefix's tick and the checkpoint stays put |
-| `buckets[].prefixes[].source_tag` | Record source tag (`object_store.<source_tag>`). A tag that names a format or repeats is refused at load |
+| `buckets[].prefixes[].source_tag` | Record source tag (`object_store.<source_tag>`). A tag that names a format or repeats is rejected at load |
 | `buckets[].prefixes[].topic` | Optional per-prefix topic override |
 
 Prefixes run in tag order, not config order.
@@ -284,7 +286,7 @@ The keys `AccessKeyId` / `SecretAccessKey` (AWS casing) are also accepted.
 
 2. Start dfe-fetcher with the object_store source enabled and watch the
    logs. A working prefix logs `unit tick complete` with its `rows`,
-   `filtered`, `oversize` and `flushes` counts on every tick. A refused
+   `filtered`, `oversize` and `flushes` counts on every tick. A rejected
    listing logs `unit tick failed` with the API's text.
 
    An object key with a `.` or `..` path segment is never read, because its

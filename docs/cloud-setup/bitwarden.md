@@ -19,7 +19,7 @@ across the organization. The endpoint is poll-based (Bitwarden offers no
 outbound webhooks). dfe-fetcher authenticates with the organization API key
 using the OAuth2 client_credentials flow: it exchanges `client_id` + `client_secret` (scope `api.organization`) at the identity server's `/connect/token` for a bearer token, then GETs `/public/events` with a `start`/`end` window and follows the `continuationToken` for pagination.
 
-The source is the shipped `bitwarden` profile (`crates/fetcher/profiles/bitwarden.yaml`), and the `sources.bitwarden` block below maps onto an instance of it at load. The token is cached per instance and refreshed shortly before it expires. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a refused exchange or a 401 or 403 ends the tick, and a tick that fails does not advance the fetch window. A missing client id or secret is refused at load, naming `sources.bitwarden`.
+The source is the shipped `bitwarden` profile (`crates/fetcher/profiles/bitwarden.yaml`), and the `sources.bitwarden` block below maps onto an instance of it at load. The token is cached per instance and refreshed shortly before it expires. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a rejected exchange or a 401 or 403 ends the tick, and a tick that fails doesn't advance the fetch window. A missing client id or secret is rejected at load, naming `sources.bitwarden`.
 
 ## Prerequisites
 
@@ -31,6 +31,8 @@ The source is the shipped `bitwarden` profile (`crates/fetcher/profiles/bitwarde
 - No paid add-on beyond the Teams/Enterprise subscription.
 
 ## Required Permissions
+
+The two hosts the fetcher calls and what each checks:
 
 | Service | Object/Endpoint | Permission or Scope | Notes |
 | --- | --- | --- | --- |
@@ -136,7 +138,7 @@ keys.
 ## Verification
 
 The health check is the OAuth2 token exchange: a minted token proves the
-client, and no data endpoint is touched. A refused exchange is a health error
+client, and no data endpoint is touched. A rejected exchange is a health error
 carrying the response.
 
 Smoke tests against a live Bitwarden organisation live in `crates/fetcher/tests/e2e/smoke_remote.rs` and are `#[ignore]`d by default. They read `BITWARDEN_CLIENT_ID` and `BITWARDEN_CLIENT_SECRET` (required), plus `BITWARDEN_API_BASE` and `BITWARDEN_IDENTITY_URL` (optional region/self-host overrides), from the environment, with `.env-cloud` and then `.env` at the repo root loaded over it:

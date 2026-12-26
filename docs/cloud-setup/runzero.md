@@ -61,6 +61,8 @@ The row key names the object's identity for the oversize stub and the logs. On t
 
 ## Required Permissions
 
+The two credentials a console issues and what each reads:
+
 | Path | Credential | Where it is created | Grants |
 | --- | --- | --- | --- |
 | Export token | The organisation's export token, sent as `Authorization: Bearer` | Organizations -> the organisation -> Export token | Read-only access to every export of that one organisation, and bound to it, so no `_oid` is needed |

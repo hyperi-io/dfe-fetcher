@@ -13,9 +13,11 @@ log entries delivered through a Cloud Logging sink into a Pub/Sub topic.
 
 ## Overview
 
-dfe-fetcher consumes Pub/Sub via **REST synchronous pull**. For each configured subscription it calls `POST /v1/projects/<project>/subscriptions/<sub>:pull` once per tick, delivers the messages, and then, not before, acknowledges them with `POST /v1/projects/<project>/subscriptions/<sub>:acknowledge`, 500 ids a request: a batch the transport rejects is never acknowledged, so the broker redelivers it rather than losing it. Each message's base64 `data` field is decoded. A JSON object (typical for Cloud Logging sink payloads, where `data` is a base64-encoded `LogEntry`) is emitted as itself, any other JSON value as `{"payload": <value>}`, and text that is not JSON as `{"data": "..."}`. The Pub/Sub envelope (the subscription's full `projects/<p>/subscriptions/<s>` path, message ID, publish time, attributes, ordering key) is attached under `_dfe_fetcher_pubsub` on every record. Each subscription produces records tagged `gcp_pubsub.<subscription-id>`. A field inside the message with JSON text in it lands as that text whatever `unwrap_nested_json` says.
+dfe-fetcher consumes Pub/Sub via **REST synchronous pull**. For each configured subscription it calls `POST /v1/projects/<project>/subscriptions/<sub>:pull` once per tick, delivers the messages, and then, not before, acknowledges them with `POST /v1/projects/<project>/subscriptions/<sub>:acknowledge`, 500 ids a request: a batch the transport rejects is never acknowledged, so the broker redelivers it rather than losing it.
 
-The source is the shipped `gcp_pubsub` profile (`crates/fetcher/profiles/gcp_pubsub.yaml`) on the framework's queue unit kind. The `sources.gcp_pubsub` block below maps onto an instance of it at load, one unit per subscription. A pull that keeps failing fails that subscription's tick and the others still run. A refused token exchange fails the tick before any pull.
+Each message's base64 `data` field is decoded. A JSON object (typical for Cloud Logging sink payloads, where `data` is a base64-encoded `LogEntry`) is emitted as itself, any other JSON value as `{"payload": <value>}`, and text that is not JSON as `{"data": "..."}`. The Pub/Sub envelope (the subscription's full `projects/<p>/subscriptions/<s>` path, message ID, publish time, attributes, ordering key) is attached under `_dfe_fetcher_pubsub` on every record. Each subscription produces records tagged `gcp_pubsub.<subscription-id>`. A field inside the message with JSON text in it lands as that text whatever `unwrap_nested_json` says.
+
+The source is the shipped `gcp_pubsub` profile (`crates/fetcher/profiles/gcp_pubsub.yaml`) on the framework's queue unit kind. The `sources.gcp_pubsub` block below maps onto an instance of it at load, one unit per subscription. A pull that keeps failing fails that subscription's tick and the others still run. A rejected token exchange fails the tick before any pull.
 
 Authentication is a GCP **service account** (a JSON key file, or the key
 resolved from a secrets manager), signing an RS256 JWT exchanged for an access
@@ -41,13 +43,15 @@ administers Pub/Sub.
 
 ## Required Permissions
 
+The role each identity on the path needs:
+
 | Service | Object/Endpoint/Scope | IAM role or grant | Notes |
 | --- | --- | --- | --- |
-| Cloud Logging sink | `pubsub.googleapis.com/projects/<p>/topics/<t>` | `roles/logging.configWriter` (operator, to create the sink) | gcloud does NOT auto-grant the publish role |
+| Cloud Logging sink | `pubsub.googleapis.com/projects/<p>/topics/<t>` | `roles/logging.configWriter` (operator, to create the sink) | gcloud doesn't auto-grant the publish role |
 | Sink writer identity | the sink's `writerIdentity` SA | `roles/pubsub.publisher` on the topic | Without this, no messages are routed |
 | Fetcher service account | `.../subscriptions/<sub>:pull` and `:acknowledge`, scope `https://www.googleapis.com/auth/pubsub` | `roles/pubsub.subscriber` on the subscription | Subscription-scoped (least privilege) |
 
-The fetcher's access is **read-side only** - pull and acknowledge. It cannot
+The fetcher's access is **read-side only** - pull and acknowledge. It can't
 publish or change subscription configuration.
 
 ## Source-Side Setup
@@ -78,7 +82,7 @@ Other useful filters: `severity>=WARNING`,
 
 ### 3. Grant the sink writer identity publish rights on the topic
 
-Creating a sink via gcloud does NOT authorise the destination - you must do it
+Creating a sink via gcloud doesn't authorise the destination - you must do it
 manually. Read the sink's writer identity, then bind `roles/pubsub.publisher` on
 the topic:
 
@@ -138,7 +142,7 @@ gcloud pubsub subscriptions add-iam-policy-binding dfe-audit-fetcher \
 
 ## dfe-fetcher Configuration
 
-Each entry under `subscriptions` is one `project_id` + `subscription_id` pair. `max_messages` defaults to 1000 (the REST cap), and `return_immediately` defaults to `true` (single-shot per tick, fitting the polling model). The `subscription_id` is the short name, not the fully-qualified path. A repeated id, or the id `pull`, is refused at load.
+Each entry under `subscriptions` is one `project_id` + `subscription_id` pair. `max_messages` defaults to 1000 (the REST cap), and `return_immediately` defaults to `true` (single-shot per tick, fitting the polling model). The `subscription_id` is the short name, not the fully-qualified path. A repeated id, or the id `pull`, is rejected at load.
 
 In the config file:
 

@@ -204,7 +204,9 @@ instead of the key it is given: it calls STS `AssumeRole` once per connection
 which is `us-east-1` when the Health unit signs first, session name
 `dfe-fetcher`), keeps the session credentials until shortly before they
 expire, then assumes the role again, and every signed request has the
-session token in `x-amz-security-token`. The key's principal needs
+session token in `x-amz-security-token`.
+
+The key's principal needs
 `sts:AssumeRole` on the role, and the role's trust policy must name that
 principal. The role then needs the read permissions listed above, not the
 key. A role in another partition (GovCloud, China) is checked against the
@@ -277,7 +279,7 @@ Notes: `inspector` calls the Inspector v2 REST API (`inspector2`), and
 
 `config` lists the account's Config rules with `DescribeConfigRules` and reads each one's evaluations with `GetComplianceDetailsByConfigRule`. A row is one evaluation: the resource, its `ComplianceType` and the times, with the rule under `ConfigRuleInfo`. That is the row Elastic's `aws.config` pipeline reads. The API has no time filter, so every tick lands the current result of every rule and resource, up to 100,000 results a rule. Past that the rest of the rule's results are left out of every tick: a warning names the rule and `dfe_fetcher_pages_truncated_total` counts it.
 
-A rule another AWS service made (`CreatedBy` is set, as Security Hub's are) is skipped, because AWS answers `AccessDeniedException` for its evaluations. A rule AWS refuses for any other reason, such as one deleted since the listing, is passed over with a warning and counted in `dfe_fetcher_lookups_refused_total`. The unit fails when AWS refuses every rule.
+A rule another AWS service made (`CreatedBy` is set, as Security Hub's are) is skipped, because AWS answers `AccessDeniedException` for its evaluations. A rule AWS rejects for any other reason, such as one deleted since the listing, is passed over with a warning and counted in `dfe_fetcher_lookups_refused_total`. The unit fails when AWS rejects every rule.
 
 `config` runs after the account's other services at 1 request a second, because AWS publishes no rate for `GetComplianceDetailsByConfigRule`. One tick takes at least a second for each rule, and an account can have 1,000. Read an account with many rules through its own `sources.rest` instance of the `aws` profile with a longer `interval_secs`, so the other services aren't held up.
 

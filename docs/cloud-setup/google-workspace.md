@@ -51,9 +51,11 @@ dfe-fetcher never writes, modifies, or deletes anything.
 
 ## Required Permissions
 
+What each part of the delegated call needs:
+
 | Service | Object/Endpoint/Scope | IAM role or grant | Notes |
 | --- | --- | --- | --- |
-| Admin SDK API (Reports) | `admin/reports/v1/activity/users/all/applications/<app>` | n/a (API enabled on the GCP project) | Must be enabled on the host project or every call 403s |
+| Admin SDK API (Reports) | `admin/reports/v1/activity/users/all/applications/<app>` | API enabled on the GCP project | Must be enabled on the host project or every call 403s |
 | Domain-wide delegation | `https://www.googleapis.com/auth/admin.reports.audit.readonly` | SA numeric client ID authorised in Admin console | Scope string must match EXACTLY |
 | Impersonated admin | `admin_email` (the JWT `sub`) | Workspace **Reports** administrator role | Logs belong to the domain, so the SA can't read them without impersonating an admin |
 

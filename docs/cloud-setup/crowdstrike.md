@@ -30,7 +30,7 @@ Falcon tenants live on different cloud regions, each with a separate API host.
 The admin's one job is to create an OAuth2 API client with the right scope
 and tell dfe-fetcher which region to use.
 
-The source is the shipped `crowdstrike` profile (`crates/fetcher/profiles/crowdstrike.yaml`), and the `sources.crowdstrike` block below maps onto an instance of it at load. The id query walks `offset` against `meta.pagination.total` and the entity lookup runs per batch of ids. Both calls are reads, so a 429 or 5xx on either is retried with backoff (honouring `Retry-After`), a refused exchange or a 401 or 403 ends the tick, and a tick that fails does not advance the fetch window. A missing client id or secret is refused at load, naming `sources.crowdstrike`.
+The source is the shipped `crowdstrike` profile (`crates/fetcher/profiles/crowdstrike.yaml`), and the `sources.crowdstrike` block below maps onto an instance of it at load. The id query walks `offset` against `meta.pagination.total` and the entity lookup runs per batch of ids. Both calls are reads, so a 429 or 5xx on either is retried with backoff (honouring `Retry-After`), a rejected exchange or a 401 or 403 ends the tick, and a tick that fails doesn't advance the fetch window. A missing client id or secret is rejected at load, naming `sources.crowdstrike`.
 
 > **History.** CrowdStrike renamed "Detections" to "Alerts" and decommissioned the legacy `/detects/*` endpoints. dfe-fetcher uses the Alerts API (`/alerts/queries/alerts/v2` and `/alerts/entities/alerts/v2`), which needs the **Alerts: Read** scope.
 
@@ -44,10 +44,12 @@ The source is the shipped `crowdstrike` profile (`crates/fetcher/profiles/crowds
 
 ## Required Permissions
 
+The scope each call needs on the API client:
+
 | Service | Object/Endpoint | Permission or Scope | Notes |
 | --- | --- | --- | --- |
-| Alerts | `GET /alerts/queries/alerts/v2` (stage 1) | **Alerts: Read** | Read-only. Returns alert composite IDs |
-| Alerts | `POST /alerts/entities/alerts/v2` (stage 2) | **Alerts: Read** | Read-only. Returns full alert entities |
+| Alerts | `GET /alerts/queries/alerts/v2` (stage 1) | Alerts: Read | Read-only. Returns alert composite IDs |
+| Alerts | `POST /alerts/entities/alerts/v2` (stage 2) | Alerts: Read | Read-only. Returns full alert entities |
 | OAuth2 token | `POST /oauth2/token` | (no scope - the API client itself) | `client_credentials` grant. Always required |
 
 Select the scope your flow needs and no other (least privilege). No write scope is
@@ -71,7 +73,7 @@ required.
 
 5. Save and capture credentials. Click **Create**. Falcon shows the
    **Client ID**, **Client Secret**, and **Base URL** once. Copy all
-   three before you leave the page - the secret cannot be retrieved later (a reset is required if
+   three before you leave the page - the secret can't be retrieved later (a reset is required if
    lost).
 
 6. Note the Base URL for your region:
@@ -153,7 +155,7 @@ precedence over an inline `client_secret`.
 
 **Health check.** The health check is the token exchange (the cheapest valid
 auth probe). A healthy result means the client ID/secret and region base URL
-are correct - it does NOT confirm the Alerts: Read scope. A refused exchange
+are correct - it doesn't confirm the Alerts: Read scope. A rejected exchange
 is a health error carrying the response.
 
 **Live smoke tests.** `crates/fetcher/tests/e2e/smoke_remote.rs` has env-gated, `#[ignore]`d tests that hit a live tenant. They read these variables from the environment, with `.env-cloud` and then `.env` at the repo root loaded over it:

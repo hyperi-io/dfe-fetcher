@@ -20,6 +20,8 @@ with `shape: dump` (a REST profile dump, a `sources.db` dump store, a
 
 ## Frames
 
+The four values of `kind`:
+
 | `kind` | When | Has |
 | --- | --- | --- |
 | `begin` | First frame of a dump, buffered before the first row is polled | Nothing beyond the common fields |
@@ -40,7 +42,7 @@ Every frame has the head. The kind-specific fields follow it.
 | `store` | yes | `<connection>.<unit>` |
 | `seq` | yes | 0-based position: the row's position for `row` and `oversize`, 0 for `begin`, the row count for `end` |
 | `total` | `begin`, optional | reserved for the store's count. No shipped connector sets it |
-| `record` | `row` | the record as the provider sent it, under one key so the provider's fields cannot collide with the envelope's |
+| `record` | `row` | the record as the provider sent it, under one key so the provider's fields can't collide with the envelope's |
 | `bytes`, `row_key` | `oversize` | the size of the record that was not sent, and its identity per the unit's `row_key` (absent when the unit names none or the row had none) |
 | `row_count`, `completed_at` | `end` | rows and oversize stubs emitted -- what a consumer must count -- and when the dump finished |
 
@@ -58,6 +60,8 @@ on a dump the filter sees the enveloped row (`record.alive == true` in the
 example config), and a dropped row is never a hole.
 
 ## Scope and topics
+
+What one `snapshot_id` covers, by source:
 
 | Source | One snapshot covers | Opened |
 | --- | --- | --- |
@@ -98,6 +102,8 @@ status by `snapshot_id`, and take the rows of a complete snapshot in `seq`
 order (stubs counted for completeness and excluded from the rows).
 
 ## Metrics
+
+The dump series on `/metrics`:
 
 | Metric | Labels | Meaning |
 | --- | --- | --- |

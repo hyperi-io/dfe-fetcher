@@ -49,6 +49,8 @@ A field Okta sends as JSON text (`debugContext.debugData.logOnlySecurityData`, `
 
 ## Required Permissions
 
+The grant `system_log` needs, by token type:
+
 | Service | Endpoint | Permission or Scope | Notes |
 | --- | --- | --- | --- |
 | `system_log` | `GET {tenant_url}/api/v1/logs` | SSWS token from a service account with read access to System Log | Token inherits the creating admin's privileges. Read-only Admin or System Log query custom role is sufficient |

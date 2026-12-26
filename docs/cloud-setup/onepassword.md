@@ -38,11 +38,11 @@ A 429 or 5xx is retried with backoff (honouring `Retry-After`). A 401 or 403 is 
 The token is scoped per integration to a set of event types. dfe-fetcher
 needs a single token that can read all three streams it polls.
 
-| Service | Object/Endpoint | Permission or Scope | Notes |
-| --- | --- | --- | --- |
-| Events Reporting | `/api/v2/signinattempts` | Sign-in attempts event type | Failed and successful sign-ins, with location/device detail |
-| Events Reporting | `/api/v2/itemusages` | Item usages event type | Item view/copy/edit events in shared vaults |
-| Events Reporting | `/api/v2/auditevents` | Audit events event type | Vault/group/user/account administration changes |
+| Endpoint | Event type | Holds |
+| --- | --- | --- |
+| `/api/v2/signinattempts` | Sign-in attempts | Failed and successful sign-ins, with location/device detail |
+| `/api/v2/itemusages` | Item usages | Item view/copy/edit events in shared vaults |
+| `/api/v2/auditevents` | Audit events | Vault/group/user/account administration changes |
 
 The token is **read-only** by design - the Events API exposes no write
 operations. When issuing the token, select (do not deselect) all three event

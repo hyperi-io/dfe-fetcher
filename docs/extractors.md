@@ -202,15 +202,17 @@ The Vector receiver speaks cleartext gRPC unless `extractors.vector.listen_tls` 
 
 `listen_tls` takes scalo's server TLS section: a certificate, a key and the `cnsa2` profile, with an exception for a sender that can't meet it. The listeners take no credential and each logs a warning at start, because anything that reaches one can write to its topic. `client_auth: required` with a client CA ends both.
 
-A Vector push names no instance, so the listener it arrives on decides its topic. scalo's native push can carry a key: an instance's name selects that instance's topic and any other key lands on the listener's topic. The shared `extractors.vector.grpc_bind_address`, the one port the chart publishes, takes at most one instance and lands on its `topic`, or on `vector` when none shares it. Every other instance names a separate `grpc_bind_address`. Two instances sharing a listener are refused at load.
+A Vector push names no instance, so the listener it arrives on decides its topic. scalo's native push can carry a key: an instance's name selects that instance's topic and any other key lands on the listener's topic. The shared `extractors.vector.grpc_bind_address`, the one port the chart publishes, takes at most one instance and lands on its `topic`, or on `vector` when none shares it. Every other instance names a separate `grpc_bind_address`. Two instances sharing a listener are rejected at load.
 
 ## Scaling and failure
 
 What each mode guarantees its sender:
 
-- Vector: With `extractors.vector.acknowledgements.enabled` (the default), a push is answered `OK` once the outputs took its events or the DLQ confirmed them, and `UNAVAILABLE` otherwise. Vector's sink retries. A push still unanswered near its 25 s hold budget is answered `UNAVAILABLE` too, so a slow output can duplicate but not lose. Disabled, a push is answered once queued and a crash loses it. Under memory pressure a push is refused `UNAVAILABLE` before any work.
-- HTTP: With `ingest.acknowledgements.enabled` (the default), `/ingest` answers `200` once the outputs took the record or the DLQ confirmed it, and `503` otherwise, with `Retry-After` on backpressure. Disabled, it answers `200` at once and holds the record until the outputs take it. At most `accumulate.in_flight` records wait that way, and past that `/ingest` answers `503` with `Retry-After`. A crash, or a shutdown while the outputs still refuse it, loses the record.
+- Vector: With `extractors.vector.acknowledgements.enabled` (the default), a push is answered `OK` once the outputs took its events or the DLQ confirmed them, and `UNAVAILABLE` otherwise. Vector's sink retries. A push still unanswered near its 25 s hold budget is answered `UNAVAILABLE` too, so a slow output can duplicate but not lose. Disabled, a push is answered once queued and a crash loses it. Under memory pressure a push is rejected `UNAVAILABLE` before any work.
+- HTTP: With `ingest.acknowledgements.enabled` (the default), `/ingest` answers `200` once the outputs took the record or the DLQ confirmed it, and `503` otherwise, with `Retry-After` on backpressure. Disabled, it answers `200` at once and holds the record until the outputs take it. At most `accumulate.in_flight` records wait that way, and past that `/ingest` answers `503` with `Retry-After`. A crash, or a shutdown while the outputs still reject it, loses the record.
 - stdout: A pipe can't be read twice, so a line the outputs can't take is held and sent again (every 200 ms to 5 s under backpressure and every 1 s to 30 s after a failure). The container blocks on its writes meanwhile. A reload that changes the container stops it at once. Its replacement starts when the held line is taken, on the new topic where the reload renamed it. A line is dropped and counted when it is over `oversize.max_record_bytes`, when there is no output or when it is still held at shutdown.
+
+## Shutdown, reload and timeouts
 
 At shutdown the extractors deliver what they hold for up to 20 s before the outputs close. A Vector or ingest listener that can't bind fails the process at startup. So does a container runtime that can't run for managed Vector. The pod restarts rather than stay Ready with a dead intake.
 
@@ -422,6 +424,8 @@ A profile that needs a signer, a lister, a row builder or a paging quirk adds a 
 A log file the fetcher can read is a `sources.file` tail unit, not a container. Filebeat has no HTTP output ([its outputs](https://www.elastic.co/docs/reference/beats/filebeat/configuring-output)), so Beats data goes to dfe-receiver's Lumberjack listener instead.
 
 ## Key metrics
+
+The intakes' series on `/metrics`:
 
 | Metric | Healthy when |
 |---|---|

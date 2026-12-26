@@ -145,7 +145,7 @@ A named CA drops that default, so an exception names what the server needs beyon
 
 | Server | Exception |
 |---|---|
-| ECDSA P-384 chain | none |
+| ECDSA P-384 chain | - |
 | ClickHouse 24.8 or 25.3 | `groups: [secp256r1]` |
 | RSA chain | `signatures: public_pki` |
 | P-256 chain signed with SHA-256, or a P-256 leaf under a P-384 CA | `signatures: public_pki` |
@@ -198,7 +198,7 @@ The file is polled for a change every 5 s, or every `config_reload_secs` where t
 
 Each source reads its filter, the routes, the topic suffix, the org, `unwrap_nested_json`, its batch bounds, the oversize policy and the memory brake once per tick. The scheduler re-reads the interval, the jitter and the `cursor` window settings. A reload that adds, removes or changes a source starts, stops or rebuilds that source as a restart would, its `env:` and `vault:` specs resolved first.
 
-A reload that changes `ingest` closes the listener and starts it again. One that adds, removes or changes a container extractor starts, stops or replaces that container. One that changes `extractors.vector` or the topic suffix rebuilds the Vector extractor. A listener that can't bind stops the process at startup. So does a container runtime that can't run for managed Vector. A reload to such settings goes back to the last working ones instead, unless it changed the listener's token, `allow_unauthenticated` or TLS ([Extractors](../extractors.md#scaling-and-failure)).
+A reload that changes `ingest` closes the listener and starts it again. One that adds, removes or changes a container extractor starts, stops or replaces that container. One that changes `extractors.vector` or the topic suffix rebuilds the Vector extractor. A listener that can't bind stops the process at startup. So does a container runtime that can't run for managed Vector. A reload to such settings goes back to the last working ones instead, unless it changed the listener's token, `allow_unauthenticated` or TLS ([Extractors](../extractors.md#shutdown-reload-and-timeouts)).
 
 These are read once and need a restart: the outputs, the DLQ, the memory guard, the cursor store, `metrics`, `rest_client`, `scheduler.max_concurrent_fetches`, `config_reload_secs` and the instance id. On Kubernetes the chart rolls the pod for any config edit outside the deployment contract's `hot_paths` (`crates/fetcher/src/deployment.rs`), so there most edits restart the pod whatever the process could have reloaded.
 

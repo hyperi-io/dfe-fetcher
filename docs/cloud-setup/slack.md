@@ -37,10 +37,12 @@ doesn't advance the fetch window. A missing token is rejected at load, naming
 
 ## Required Permissions
 
+The scopes the app requests:
+
 | Service | Object/Endpoint | Permission or Scope | Notes |
 | --- | --- | --- | --- |
 | Audit Logs | `audit/v1/logs` | `auditlogs:read` (User Token Scope) | The single scope that enables Audit Logs API access, org-wide |
-| Org install helper | n/a | `users:read` (Bot Token Scope) | Not used for reads, but org-level install is often blocked without it |
+| Org install helper | - | `users:read` (Bot Token Scope) | Not used for reads, but org-level install is often blocked without it |
 
 The token produced is a **user token** (`xoxp-...`), not a bot token. It must
 come from installing the app on the **Enterprise organization**, not on an

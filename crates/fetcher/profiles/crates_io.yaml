@@ -16,7 +16,7 @@
 # `_dfe_fetcher_crate`: `metadata` is the crate's document without its
 # versions list, and `versions` is one row a version, so a crate of any age
 # stays under the record size limit. A crate the registry does not know
-# answers 404 and is skipped; the others still land. The scheduler's window
+# answers 404 and is skipped, and the others still land. The scheduler's window
 # plays no part.
 profile: crates_io
 maturity: stable

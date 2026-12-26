@@ -109,33 +109,39 @@ flowchart LR
 2. The **Source framework** ticks each connection on its interval. A reader pulls one window of events, a whole store as a dump, or messages off a queue.
 3. The **Extractors** run alongside it. A container's stdout, a post to the ingest endpoint and a Vector push each arrive as records with no tick behind them.
 4. Each record is stamped with its source, org and timestamps and batched. The **Emitter** sends every batch.
-5. A record lands on Kafka, or goes straight to a DFE service over gRPC. One the transport refuses for good goes to the dead letters.
+5. A record lands on Kafka, or goes straight to a DFE service over gRPC. One the transport rejects for good goes to the dead letters.
 6. Once the transport has taken a batch, the source framework commits its cursor. A tick that fails commits nothing and fetches again.
 
 ## Components
+
+Each part has its own page:
 
 | Part | Role | Page |
 |---|---|---|
 | Source framework | Schedules each connection, runs its reader and holds its cursor | [internals.md](internals.md) |
 | Extractors | Runs external tools and listens for their records | [extractors.md](extractors.md) |
-| Emitter | Sends every batch, retries backpressure and dead-letters refused records | [delivery.md](delivery.md) |
+| Emitter | Sends every batch, retries backpressure and dead-letters rejected records | [delivery.md](delivery.md) |
 
 A reader is one of three types: `RestShape` for a REST profile, `DbShape` for a database and `FileShape` for files. A REST provider is a YAML profile, so adding one needs no Rust. The profile grammar is in [reference/profile-grammar.md](reference/profile-grammar.md).
 
 ## External dependencies
+
+What the fetcher needs outside its process, and what can stand in for it:
 
 | Dependency | Needed for | Swappable |
 |---|---|---|
 | Kafka | The default transport and the default dead-letter topic `dfe_fetcher_dlq` | Any broker the `kafka.brokers` list reaches. `output.type: grpc` drops it from the data path |
 | A DFE service over gRPC | `output.type: grpc` or `both`, and route destinations | dfe-loader, a transform or the archiver, by endpoint |
 | Persistent volume | The cursor store, 1 GiB at `/var/lib/dfe-fetcher` | Any storage class. Without it every restart starts cold |
-| Secrets manager | Provider credentials, as `vault:<mount>/<path>:<key>` specs | OpenBao or Vault, an env var, a file or a literal. `aws:` specs are refused |
+| Secrets manager | Provider credentials, as `vault:<mount>/<path>:<key>` specs | OpenBao or Vault, an env var, a file or a literal. `aws:` specs are rejected |
 | Docker or podman | Container extractors | Either runtime |
 | ODBC drivers | `sources.db` with the `odbc` engine | The image has the PostgreSQL, MariaDB and SQLite drivers ([reference/db-drivers.md](reference/db-drivers.md)) |
 
 The providers themselves are external too: each needs network egress from the pod and a credential the operator supplies. [cloud-setup/README.md](cloud-setup/README.md) covers each one.
 
 ## Deployment variants
+
+The fetcher each variant starts with:
 
 | Variant | What runs |
 |---|---|
@@ -236,7 +242,7 @@ flowchart LR
 
 KEDA never scales a fetcher. It polls its upstreams rather than draining a queue, so a second replica would fetch the same windows twice. Several accounts of one provider can share a fetcher through a `connections` list or several `sources.rest` instances.
 
-The release image has every database engine, the file tailer and jemalloc. A source build without the `db-*` or `file-tail` features refuses a config naming the missing engine at load, and says which feature to build.
+The release image has every database engine, the file tailer and jemalloc. A source build without the `db-*` or `file-tail` features rejects a config naming the missing engine at load, and says which feature to build.
 
 ## Design considerations
 
@@ -244,7 +250,7 @@ The release image has every database engine, the file tailer and jemalloc. A sou
 
 **Reliability.** A cursor or queue ack is written once the transport has taken the batch, never before. A failed tick fetches again, so delivery is at least once and a replay can duplicate. A container's stdout is best effort, because a pipe can't be read twice.
 
-**Operations.** The config file reloads on SIGHUP, a file change or a timer, and a reload that fails validation is refused. On Kubernetes the chart rolls the pod for most config edits. [reference/configuration.md](reference/configuration.md) has the cascade and what reloads. Metrics and health answer on 9090 (`/metrics`, `/livez`, `/readyz`).
+**Operations.** The config file reloads on SIGHUP, a file change or a timer, and a reload that fails validation is rejected. On Kubernetes the chart rolls the pod for most config edits. The cascade and what reloads are in [reference/configuration.md](reference/configuration.md). Metrics and health answer on 9090 (`/metrics`, `/livez`, `/readyz`).
 
 **Performance.** A provider's API sets the pace, so the fetcher spends most of its time waiting on remote calls. It doesn't follow the zero-allocation hot-path rules of the loader and receiver. When memory pressure crosses `self_regulation.pause_above`, a running tick stops polling for at most `max_hold_secs` and lets the provider hold the backlog.
 

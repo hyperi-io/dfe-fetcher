@@ -59,10 +59,12 @@ An organisation on any other site needs a different one - see the site table bel
 
 ## Required Permissions
 
+The permission each unit's call needs, held by the application key's owner:
+
 | Unit | Endpoint | Permission | In by default |
 | --- | --- | --- | --- |
-| `audit_events` | `GET /api/v2/audit/events` | **Audit Trail Read** (`audit_logs_read`), under Compliance | Datadog Admin Role |
-| `security_signals` | `GET /api/v2/security_monitoring/signals` | **Security Signals Read** (`security_monitoring_signals_read`), under Cloud Security Platform | Datadog Read Only Role |
+| `audit_events` | `GET /api/v2/audit/events` | Audit Trail Read (`audit_logs_read`), under Compliance | Datadog Admin Role |
+| `security_signals` | `GET /api/v2/security_monitoring/signals` | Security Signals Read (`security_monitoring_signals_read`), under Cloud Security Platform | Datadog Read Only Role |
 
 Both are read permissions. dfe-fetcher never writes, modifies or deletes
 anything in Datadog.

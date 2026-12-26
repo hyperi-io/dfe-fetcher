@@ -37,11 +37,11 @@ load-on-demand mode, so the binary needs `libodbc.so.2` at start, and the
 driver manager loads each engine's driver by name from `odbcinst.ini` at
 connect time.
 
-The image does not ship the Microsoft ODBC Driver 18 for SQL Server, which
+The image doesn't ship the Microsoft ODBC Driver 18 for SQL Server, which
 comes under a Microsoft EULA, so the operator adds it in a driver layer like
 the one below. Until the operator accepts that licence (<https://aka.ms/odbc18eula>) with
 `odbc.mssql.accept_eula: true` (env `DFE_FETCHER__ODBC__MSSQL__ACCEPT_EULA=true`),
-a `mssql` instance is refused at load. Microsoft's install steps are at
+a `mssql` instance is rejected at load. Microsoft's install steps are at
 <https://learn.microsoft.com/en-us/sql/connect/odbc/linux-mac/installing-the-microsoft-odbc-driver-for-sql-server>.
 
 Oracle, Snowflake, Databricks and BigQuery drivers are click-through
@@ -59,12 +59,14 @@ USER 1000
 
 ## The matrix
 
+The driver each engine runs on, and whether the released image has it:
+
 | Engine | `engine` / `dialect` | Driver | Licence | In the image |
 | --- | --- | --- | --- | --- |
 | PostgreSQL, and the PostgreSQL wire (Redshift, CockroachDB, Cloud SQL, RDS) | `odbc` / `postgres` | psqlodbc (`odbc-postgresql`, `PostgreSQL Unicode`) | LGPL-2.1 | Shipped |
-| MariaDB, MySQL, and their managed forms | `odbc` / `mysql` | MariaDB Connector/ODBC (`odbc-mariadb`, `MariaDB Unicode`). Works against MySQL servers | LGPL-2.1 (MySQL Connector/ODBC is GPL and cannot ship) | Shipped |
+| MariaDB, MySQL, and their managed forms | `odbc` / `mysql` | MariaDB Connector/ODBC (`odbc-mariadb`, `MariaDB Unicode`). Works against MySQL servers | LGPL-2.1 (MySQL Connector/ODBC is GPL and can't ship) | Shipped |
 | ClickHouse, ClickHouse Cloud | `clickhouse` | The official HTTP client crate plus `dfe-clickhouse` (pure Rust) | MIT OR Apache-2.0 (`clickhouse`), Apache-2.0 (`dfe-clickhouse`) | Nothing to install |
-| SQL Server, Azure SQL, Synapse | `odbc` / `mssql` | Microsoft ODBC Driver 18 (`msodbcsql18`) from packages.microsoft.com | Microsoft EULA, click-through, redistributable under its terms | Operator driver layer, and refused at load until `odbc.mssql.accept_eula: true` |
+| SQL Server, Azure SQL, Synapse | `odbc` / `mssql` | Microsoft ODBC Driver 18 (`msodbcsql18`) from packages.microsoft.com | Microsoft EULA, click-through, redistributable under its terms | Operator driver layer, and rejected at load until `odbc.mssql.accept_eula: true` |
 | Oracle, Autonomous, RDS Oracle | `odbc` / `oracle` | Oracle Instant Client ODBC | OTN licence, click-through | Operator driver layer |
 | SQLite | `odbc` / `sqlite` | sqliteodbc (`libsqliteodbc`, `SQLite3`) | Permissive (the driver's BSD-style licence) | Shipped |
 | Snowflake | `odbc` / `snowflake` | Snowflake ODBC driver | Snowflake client licence, click-through | Operator driver layer |
@@ -77,6 +79,8 @@ USER 1000
 DynamoDB, the Cosmos DB SQL API, Elasticsearch and OpenSearch are not `sources.db` engines. Read them with a REST profile under `sources.rest` ([profile-grammar.md](profile-grammar.md)).
 
 ### Connecting and tailing
+
+The form each `connection_string` takes, and what a tail resumes on:
 
 | Engine | Connection form | Tail key | Checkpoint |
 | --- | --- | --- | --- |
@@ -91,7 +95,7 @@ DynamoDB, the Cosmos DB SQL API, Elasticsearch and OpenSearch are not `sources.d
 | BigQuery | `Driver={Simba Google BigQuery ODBC Connector};Catalog=<project>;OAuthMechanism=0;Email=<service account>;KeyFilePath=<key.json>` | NOT NULL columns. Names keep their case, `` `name` `` delimits | Key tuple of the last acknowledged row |
 | Redshift with Amazon's driver | As PostgreSQL, with Amazon's driver name when used | As PostgreSQL | Key tuple of the last acknowledged row |
 | MongoDB, Atlas, and the MongoDB wire (DocumentDB, Cosmos DB for MongoDB) | `mongodb://user:password@host:27017/?authSource=admin`, or `mongodb+srv://...` for Atlas | Change stream (the default): none, the server orders events, but the deployment must be a replica set. Keyset: `_id` | Change stream: the resume token of the last acknowledged event. Keyset: the `_id` of the last acknowledged document |
-| SAP HANA, HANA Cloud, HANA Express | `hdbsqls://user:password@host:443?use_mozillas_root_certificates` for HANA Cloud, `hdbsql://user:password@host:39017` plain. Percent-encode `@ : / ? # %` in the user name and password | `NOT NULL` columns of the query's result, and a nullable one is refused at the first tail. `SYS.AUDIT_LOG` has no `NOT NULL` column and no unique id, so `config.example.yaml` coalesces its keys and ends them in a hash. A plain name folds to UPPER case, `"Name"` keeps its case | Key tuple of the last acknowledged row |
+| SAP HANA, HANA Cloud, HANA Express | `hdbsqls://user:password@host:443?use_mozillas_root_certificates` for HANA Cloud, `hdbsql://user:password@host:39017` plain. Percent-encode `@ : / ? # %` in the user name and password | `NOT NULL` columns of the query's result, and a nullable one is rejected at the first tail. `SYS.AUDIT_LOG` has no `NOT NULL` column and no unique id, so `config.example.yaml` coalesces its keys and ends them in a hash. A plain name folds to UPPER case, `"Name"` keeps its case | Key tuple of the last acknowledged row |
 
 The driver name in a connection string is whatever `odbcinst -q -d` lists on
 the host. The names above are the packages' defaults.
@@ -101,17 +105,17 @@ the host. The names above are the packages' defaults.
 `connection_string` is ONE string, resolved once when the store first
 connects. So an auth form fails here unless the whole credential fits in that
 string, or in files inside the container. A form that needs a
-short-lived token minted per connection does not work, because nothing
+short-lived token minted per connection doesn't work, because nothing
 re-resolves the string between connects. Those are listed as unsupported below
 rather than left to fail at connect time.
 
 Two limits apply to every row. The string is a credential spec, so it may be
 `vault:`, `bao:`, `openbao:`, `env:` or `file:` and the plaintext never sits in
-config. An `aws:` prefix needs a secrets feature the fetcher does not build and
-is refused at load naming the prefix rather than reaching the driver as literal
+config. An `aws:` prefix needs a secrets feature the fetcher doesn't build and
+is rejected at load naming the prefix rather than reaching the driver as literal
 text. And a
 credential the driver reads from disk (a key file, a wallet, a certificate) has
-to be mounted into the image. The spec mechanism does not fetch it.
+to be mounted into the image. The spec mechanism doesn't fetch it.
 
 ### PostgreSQL
 
@@ -132,8 +136,8 @@ to be mounted into the image. The spec mechanism does not fetch it.
 ### SQL Server, Azure SQL, Synapse
 
 - In the connection string: User and password. Entra service principal (`Authentication=ActiveDirectoryServicePrincipal`, client id in `UID`, secret in `PWD`). Managed identity (`Authentication=ActiveDirectoryMsi`, with `UID` for a user-assigned identity). Kerberos (`Trusted_Connection=yes`)
-- Needs a file mounted: Nothing for the Entra forms. Kerberos needs an external ticket cache the driver does not create
-- Not possible here: An Entra ACCESS TOKEN. Microsoft documents no DSN or connection-string keyword for it: it is set through a connection attribute, and its buffer must outlive the connection handle, so a config-driven caller cannot supply it. Client certificates are documented for loopback connections alone, on SQL Server on Linux, not as a general login
+- Needs a file mounted: Nothing for the Entra forms. Kerberos needs an external ticket cache the driver doesn't create
+- Not possible here: An Entra ACCESS TOKEN. Microsoft documents no DSN or connection-string keyword for it: it is set through a connection attribute, and its buffer must outlive the connection handle, so a config-driven caller can't supply it. Client certificates are documented for loopback connections alone, on SQL Server on Linux, not as a general login
 
 ### Oracle
 
@@ -177,7 +181,7 @@ to be mounted into the image. The spec mechanism does not fetch it.
 
 - In the connection string: SCRAM (`authMechanism=SCRAM-SHA-256` or `SCRAM-SHA-1`, with `authSource`), which is the on-prem form and the one this engine is for. Workload identity (`authMechanism=MONGODB-OIDC` with `authMechanismProperties=ENVIRONMENT:k8s`, `azure` or `gcp`, the latter two with `TOKEN_RESOURCE`), where the driver mints the token from that environment itself
 - Needs a file mounted: The projected service-account token for the `k8s` form, which Kubernetes mounts itself
-- Not possible here: `MONGODB-AWS` and `GSSAPI`: driver build features this binary does not enable, the first because it links the AWS SDK's credential stack. `MONGODB-OIDC` with no `ENVIRONMENT`, which needs a token callback the driver expects the application to supply. Each is refused naming the reason: at load for a literal connection string, at connect for a `vault:` or other spec. `MONGODB-X509` is set through the URI and needs no auth feature, but the driver's documentation demonstrates X.509 through a programmatic credential and no other way, so it is unproven here rather than supported
+- Not possible here: `MONGODB-AWS` and `GSSAPI`: driver build features this binary doesn't enable, the first because it links the AWS SDK's credential stack. `MONGODB-OIDC` with no `ENVIRONMENT`, which needs a token callback the driver expects the application to supply. Each is rejected naming the reason: at load for a literal connection string, at connect for a `vault:` or other spec. `MONGODB-X509` is set through the URI and needs no auth feature, but the driver's documentation demonstrates X.509 through a programmatic credential and no other way, so it is unproven here rather than supported
 
 ### Forms that need a token minted per connection
 
@@ -228,16 +232,17 @@ and the unit tests there pin each of these:
   it. The row JSON has the column under the folded name, which is where
   the tail reads its checkpoint value. Write a case-sensitive column
   delimited.
-- HANA types. A `TIMESTAMP`, `SECONDDATE`, `DATE` or `TIME` lands as ISO text
+- HANA timestamps. A `TIMESTAMP`, `SECONDDATE`, `DATE` or `TIME` lands as ISO text
   with no zone (`2026-11-20T01:02:03.1234567`), because HANA stores none. The
   checkpoint binds it back as `CAST(? AS TIMESTAMP)` with a space for the `T`.
-  The key columns' types come from the query's own result metadata, and each
+- HANA keys and large objects. The key columns' types come from the query's own result metadata, and each
   bound value is parsed by the prepared statement's parameter descriptor,
   because the driver rejects an `INT` parameter given a `BIGINT`. `DECIMAL`
   lands as a number when 15 digits hold it exactly and as text otherwise, so a
   `DECIMAL` key beyond that is better written as an integer or a string in the
   query. An NCLOB, CLOB or BLOB is read in full and held to `batch.max_text_bytes`
-  or `batch.max_binary_bytes`. The driver fetches by rows. The first round trip
+  or `batch.max_binary_bytes`.
+- HANA round trips. The driver fetches by rows. The first round trip
   fetches one row. Each later one is sized from the width of the recent rows to
   about `batch.max_bytes`, capped at `batch.max_rows` and at twice the round
   trip before. A second cap holds whatever the rows look like: `batch.max_bytes`
@@ -260,7 +265,9 @@ store. The next tick binds the committed values back: as the keyset
 predicate's parameters on a SQL engine, as `start_after` on a MongoDB change
 stream, as `_id > value` on a MongoDB keyset. A tick that fails commits
 nothing and re-fetches from the previous checkpoint, so a row is never lost
-and may be seen twice after an aborted tick. A change stream sees every
+and may be seen twice after an aborted tick.
+
+A change stream sees every
 insert, update, replace and delete as an event with the current document. A
 keyset tail, on any engine, sees rows with a key that sorts after the checkpoint,
 which is inserts and nothing else unless the key is a change timestamp.
@@ -271,7 +278,7 @@ store that is behind catches up over several ticks instead of holding one
 open, and `dfe_fetcher_tail_pages_full_total` counts the pages that came back full.
 
 A change stream that saw no event still commits. The tick ends with the
-stream's post-batch resume token, so an idle collection does not leave the
+stream's post-batch resume token, so an idle collection doesn't leave the
 committed token trailing the oplog's window. Once the oplog no longer reaches
 that token the server answers code 286, which the tail reports naming the
 unit, and its checkpoint has to be cleared to restart from the present. The stream binds
@@ -284,4 +291,6 @@ The integration tests under `crates/fetcher/tests/integration/` run the dump and
 
 SQL Server and Oracle have the same proof, gated on their operator-supplied driver being registered with the host's driver manager: absent the driver the test skips saying so, in CI as well, because the driver is a click-through licence no shared runner has. The dialect each needs is pinned by unit test regardless. CI and the release gate run the PostgreSQL and MariaDB ODBC proofs, where a missing driver fails the test instead of skipping it.
 
-SAP HANA runs by hand, as the module comment of `crates/fetcher/tests/e2e/hana.rs` sets out. Seven tests ran against SAP HANA Cloud over TLS with a password login: a probe and a refused wrong password, a tail resumed past rows that tie on the first key, a LOB over its batch cap, a nullable key refused and a coalesced one accepted, wide rows under a small byte budget, narrow rows followed by wide ones, and `SYS.AUDIT_LOG` paged one row at a time on a hashed key. A HANA Express container over plain `hdbsql://` ran earlier forms of the first four, before the nullable-key test and the hashed audit key existed. The Cloud audit log held one row when they ran, so the multi-row resume is proven on the test table and the audit view proves the query and its keys. Neither CI nor the release gate runs them. The tail statement, the type mapping and the URL decoding are unit tests.
+SAP HANA runs by hand, as the module comment of `crates/fetcher/tests/e2e/hana.rs` sets out. Seven tests ran against SAP HANA Cloud over TLS with a password login: a probe and a rejected wrong password, a tail resumed past rows that tie on the first key, a LOB over its batch cap, a nullable key rejected and a coalesced one accepted, wide rows under a small byte budget, narrow rows followed by wide ones, and `SYS.AUDIT_LOG` paged one row at a time on a hashed key.
+
+A HANA Express container over plain `hdbsql://` ran earlier forms of the first four, before the nullable-key test and the hashed audit key existed. The Cloud audit log held one row when they ran, so the multi-row resume is proven on the test table and the audit view proves the query and its keys. Neither CI nor the release gate runs them. The tail statement, the type mapping and the URL decoding are unit tests.

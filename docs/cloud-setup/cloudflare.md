@@ -22,7 +22,7 @@ from Cloudflare's `{"success":..., "result":[...], "result_info":{...}}`
 envelope. Authentication is a scoped API token in
 `Authorization: Bearer <token>`.
 
-The source is the shipped `cloudflare` profile (`crates/fetcher/profiles/cloudflare.yaml`), and the `sources.cloudflare` block below maps onto an instance of it at load. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 ends the tick, a 2xx carrying `success: false` fails the tick with the `errors` array as the reason, and a tick that fails does not advance the fetch window. A missing token or `account_id` is refused at load, naming `sources.cloudflare`.
+The source is the shipped `cloudflare` profile (`crates/fetcher/profiles/cloudflare.yaml`), and the `sources.cloudflare` block below maps onto an instance of it at load. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 ends the tick, a 2xx carrying `success: false` fails the tick with the `errors` array as the reason, and a tick that fails doesn't advance the fetch window. A missing token or `account_id` is rejected at load, naming `sources.cloudflare`.
 
 dfe-fetcher reads the v1 `audit_logs` endpoint, not Cloudflare's newer Audit Logs v2 endpoint (`/accounts/{account_id}/logs/audit`). Its changelog entry is in the references below.
 
@@ -36,6 +36,8 @@ dfe-fetcher reads the v1 `audit_logs` endpoint, not Cloudflare's newer Audit Log
 - Your 32-character hex **Account ID** (see below).
 
 ## Required Permissions
+
+The permission the API token needs:
 
 | Service | Endpoint | Permission or Scope | Notes |
 | --- | --- | --- | --- |
@@ -146,7 +148,7 @@ sources:
   - `400` / `404`: malformed or wrong `account_id` (must be the 32-char hex
     account ID, not a zone ID).
   - Body `success:false` on a 2xx: the tick fails with the `errors` array as
-    the reason and the window does not advance.
+    the reason and the window doesn't advance.
   - Empty result every tick: no audit events in the configured lookback
     window.
 
