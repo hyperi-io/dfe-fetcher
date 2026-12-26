@@ -582,16 +582,7 @@ async fn run_fetcher_service(
 
     // Create cursor store for incremental fetching
     let cursor_store: Option<Arc<dyn cursor::CursorStore>> =
-        match cursor::file::FileCursorStore::new(&cursor_dir) {
-            Ok(store) => {
-                info!(directory = %cursor_dir, "Cursor store initialised");
-                Some(Arc::new(store))
-            }
-            Err(e) => {
-                warn!(error = %e, "Cursor store unavailable, fetches will use default lookback window");
-                None
-            }
-        };
+        Some(Arc::new(cursor::file::FileCursorStore::new(&cursor_dir)));
 
     // Create scheduler (reads interval/jitter/window_hours from shared_config per tick)
     let scheduler = Scheduler::new(
@@ -627,9 +618,9 @@ async fn run_fetcher_service(
     )?;
 
     // The ingest listener (for container extractors posting over HTTP), the
-    // container extractors and Vector, kept on the live config. One that cannot
-    // start leaves its intake dead while the pod reads Ready, so the process
-    // drains, stops and exits non-zero to be restarted.
+    // container extractors and Vector, kept on the live config. A listener that
+    // cannot bind leaves its intake dead while the pod reads Ready, so the
+    // process drains, stops and exits non-zero to be restarted.
     let mut intakes = Intakes::new(
         Arc::clone(&pipeline_state),
         Arc::clone(&metrics),

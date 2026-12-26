@@ -631,6 +631,8 @@ impl ContainerExtractor {
         let name = &self.config.name;
         let every = Duration::from_secs(self.config.interval_secs.unwrap_or(300));
         let mut interval = tokio::time::interval(every);
+        // Else a run that outlasts several intervals is followed by as many at once.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;
         loop {
             tokio::select! {

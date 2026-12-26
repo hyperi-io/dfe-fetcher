@@ -227,9 +227,7 @@ async fn the_signature_version_a_connection_names_is_the_one_it_signs() {
 
 /// The v2 API answers `metadata.next_offset` as a two-element array (the
 /// timestamp and the offset id) and takes it back comma-joined as the
-/// `next_offset` parameter, signed like everything else. The legacy source
-/// read it as a string, found none, and stopped after the first page: an
-/// account with more than `limit` events per window lost the rest.
+/// `next_offset` parameter, signed like everything else.
 #[tokio::test]
 async fn paging_follows_the_array_next_offset_comma_joined() {
     let provider = crate::saas_provider::start().await;

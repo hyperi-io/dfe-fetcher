@@ -344,13 +344,17 @@ impl Scheduler {
                     max_span,
                     delay: driver.window_delay(),
                 };
+                let plan = |unit: &UnitSpec, bounds: Bounds| {
+                    let retention = driver.window_retention(unit);
+                    bounds.plan(
+                        cursor.as_ref(),
+                        &unit.name,
+                        retention,
+                        failed.get(&unit.name),
+                    )
+                };
                 let windows: BTreeMap<Arc<str>, UnitWindow> = units()
-                    .map(|unit| {
-                        let retention = driver.window_retention(unit);
-                        let last = failed.get(&unit.name);
-                        let window = bounds.plan(cursor.as_ref(), &unit.name, retention, last);
-                        (Arc::clone(&unit.name), window)
-                    })
+                    .map(|unit| (Arc::clone(&unit.name), plan(unit, bounds)))
                     .collect();
 
                 debug!(
@@ -363,8 +367,20 @@ impl Scheduler {
                 );
 
                 let fetch_start = tokio::time::Instant::now();
-                let window_of = |unit: &UnitSpec| Some(windows.get(&unit.name)?.window.clone());
+                let windows = parking_lot::Mutex::new(windows);
+                let window_of = |unit: &UnitSpec| {
+                    let mut windows = windows.lock();
+                    let planned = windows.get_mut(&unit.name)?;
+                    if driver.window_retention(unit).is_some() {
+                        // The provider measures its limit from the request, and
+                        // the units before this one can take hours.
+                        let now = Utc::now();
+                        *planned = plan(unit, Bounds { now, ..bounds });
+                    }
+                    Some(planned.window.clone())
+                };
                 let outcome = permit.run(Box::pin(driver.run_units(window_of))).await;
+                let windows = windows.into_inner();
                 last_tick = fetch_start.elapsed();
                 let report = &outcome.report;
                 match &outcome.error {
@@ -1452,8 +1468,7 @@ mod tests {
         let recorder = Recorder::new();
         let _recording = recorder.install();
         let dir = tempfile::TempDir::new().unwrap();
-        let store =
-            crate::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap();
+        let store = crate::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap());
         let metrics = Metrics::new();
 
         let window = lookback_window(
@@ -1496,8 +1511,7 @@ mod tests {
         let recorder = Recorder::new();
         let _recording = recorder.install();
         let dir = tempfile::TempDir::new().unwrap();
-        let store =
-            crate::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap();
+        let store = crate::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap());
         let metrics = Metrics::new();
 
         let err = build_fetch_window(
@@ -1804,7 +1818,7 @@ mod tests {
         let recorder = Recorder::new();
         let _recording = recorder.install();
         let dir = tempfile::TempDir::new().unwrap();
-        let store = FileCursorStore::new(dir.path().to_str().unwrap()).unwrap();
+        let store = FileCursorStore::new(dir.path().to_str().unwrap());
         let last_end = Utc::now() - chrono::Duration::minutes(10);
         seed_cursor(&store, "inst.kept", last_end).await;
         let metrics = Metrics::new();
@@ -1849,7 +1863,7 @@ mod tests {
         use crate::cursor::{CursorStore, CursorValue};
 
         let dir = tempfile::TempDir::new().unwrap();
-        let store = FileCursorStore::new(dir.path().to_str().unwrap()).unwrap();
+        let store = FileCursorStore::new(dir.path().to_str().unwrap());
 
         let last_end = Utc::now() - chrono::Duration::minutes(10);
         let cursor = CursorValue {
@@ -1909,7 +1923,7 @@ mod tests {
         use crate::cursor::file::FileCursorStore;
 
         let dir = tempfile::TempDir::new().unwrap();
-        let store = FileCursorStore::new(dir.path().to_str().unwrap()).unwrap();
+        let store = FileCursorStore::new(dir.path().to_str().unwrap());
         let last_end = Utc::now() - chrono::Duration::minutes(30);
         seed_cursor(&store, "test.key", last_end).await;
 
@@ -1942,7 +1956,7 @@ mod tests {
         use crate::cursor::file::FileCursorStore;
 
         let dir = tempfile::TempDir::new().unwrap();
-        let store = FileCursorStore::new(dir.path().to_str().unwrap()).unwrap();
+        let store = FileCursorStore::new(dir.path().to_str().unwrap());
         let last_end = Utc::now() - chrono::Duration::hours(6);
         seed_cursor(&store, "test.key", last_end).await;
 
@@ -1974,7 +1988,7 @@ mod tests {
         use crate::cursor::file::FileCursorStore;
 
         let dir = tempfile::TempDir::new().unwrap();
-        let store = FileCursorStore::new(dir.path().to_str().unwrap()).unwrap();
+        let store = FileCursorStore::new(dir.path().to_str().unwrap());
         let last_end = Utc::now() - chrono::Duration::minutes(30);
         seed_cursor(&store, "test.key", last_end).await;
 
@@ -2006,7 +2020,7 @@ mod tests {
         use crate::cursor::file::FileCursorStore;
 
         let dir = tempfile::TempDir::new().unwrap();
-        let store = FileCursorStore::new(dir.path().to_str().unwrap()).unwrap();
+        let store = FileCursorStore::new(dir.path().to_str().unwrap());
         let last_end = Utc::now() + chrono::Duration::hours(1);
         seed_cursor(&store, "test.key", last_end).await;
 
@@ -2701,9 +2715,9 @@ mod tests {
         let shared = SharedConfig::new(cfg);
 
         let dir = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(
-            crate::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-        );
+        let store = Arc::new(crate::cursor::file::FileCursorStore::new(
+            dir.path().to_str().unwrap(),
+        ));
         if let Some(last_end) = last_end {
             seed_cursor(&store, "test.recording", last_end).await;
         }
@@ -2752,9 +2766,9 @@ mod tests {
         cfg.cursor.default_window_hours = 1;
         let shared = SharedConfig::new(cfg.clone());
         let dir = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(
-            crate::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-        );
+        let store = Arc::new(crate::cursor::file::FileCursorStore::new(
+            dir.path().to_str().unwrap(),
+        ));
         let behind = Utc::now() - chrono::Duration::hours(12);
         seed_cursor(&store, "test.recording", behind).await;
         let scheduler = Scheduler::new(
@@ -2875,9 +2889,9 @@ mod tests {
         let shared = SharedConfig::new(cfg.clone());
         let metrics = Arc::new(Metrics::new());
         let dir = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(
-            crate::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-        );
+        let store = Arc::new(crate::cursor::file::FileCursorStore::new(
+            dir.path().to_str().unwrap(),
+        ));
         let cursors: Arc<dyn CursorStore> = Arc::clone(&store) as _;
         let listed = Arc::new(Mutex::new(Vec::new()));
         let seen_by_sibling = Arc::new(Mutex::new(Vec::new()));
@@ -3258,9 +3272,9 @@ mod tests {
         cfg.cursor.default_window_hours = 1;
         let shared = SharedConfig::new(cfg);
         let dir = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(
-            crate::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-        );
+        let store = Arc::new(crate::cursor::file::FileCursorStore::new(
+            dir.path().to_str().unwrap(),
+        ));
         let last_end = Utc::now() - chrono::Duration::hours(30);
         seed_cursor(&store, "test.dense", last_end).await;
         let scheduler = Scheduler::new(
@@ -3383,7 +3397,7 @@ mod tests {
         let recorder = Recorder::new();
         let _recording = recorder.install();
         let dir = tempfile::TempDir::new().unwrap();
-        let store = FileCursorStore::new(dir.path().to_str().unwrap()).unwrap();
+        let store = FileCursorStore::new(dir.path().to_str().unwrap());
         let metrics = Metrics::new();
         let window = FetchWindow {
             start: Utc::now() - chrono::Duration::hours(1),
@@ -3422,7 +3436,7 @@ mod tests {
         use crate::cursor::file::FileCursorStore;
 
         let dir = tempfile::TempDir::new().unwrap();
-        let store = FileCursorStore::new(dir.path().to_str().unwrap()).unwrap();
+        let store = FileCursorStore::new(dir.path().to_str().unwrap());
         let metrics = Metrics::new();
 
         let span = chrono::Duration::hours(1);
@@ -3468,7 +3482,7 @@ mod tests {
         )
         .unwrap();
 
-        let store = FileCursorStore::new(dir.path().to_str().unwrap()).unwrap();
+        let store = FileCursorStore::new(dir.path().to_str().unwrap());
         let metrics = Metrics::new();
 
         let window = lookback_window(
@@ -3595,7 +3609,7 @@ mod tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let store: Arc<dyn CursorStore> =
-            Arc::new(FileCursorStore::new(dir.path().to_str().unwrap()).unwrap());
+            Arc::new(FileCursorStore::new(dir.path().to_str().unwrap()));
         let mut cfg = test_config_no_jitter();
         cfg.scheduler.default_interval_secs = 1;
         cfg.cursor.on_missing_cursor = MissingCursor::Refuse;
@@ -3663,7 +3677,7 @@ mod tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let store: Arc<dyn CursorStore> =
-            Arc::new(FileCursorStore::new(dir.path().to_str().unwrap()).unwrap());
+            Arc::new(FileCursorStore::new(dir.path().to_str().unwrap()));
 
         let mut cfg = crate::config::Config::default();
         cfg.scheduler.default_interval_secs = 1;

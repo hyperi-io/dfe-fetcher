@@ -639,6 +639,7 @@ impl RestShape {
             count: 0,
             body: None,
             ignored: false,
+            capped: listing.capped,
             url: None,
         })
     }
@@ -700,6 +701,7 @@ impl RestShape {
             count: 0,
             body: tree,
             ignored: false,
+            capped: false,
             url: None,
         })
     }
@@ -983,6 +985,8 @@ struct Page<'a> {
     body: Option<Value>,
     /// The provider answered a status the request ignores: no rows, no next page.
     ignored: bool,
+    /// The listing left items past the unit's cap for the next tick.
+    capped: bool,
     /// The URL the page was fetched from, which a relative next URL is
     /// resolved against.
     url: Option<reqwest::Url>,
@@ -998,6 +1002,7 @@ impl Page<'_> {
             count: 0,
             body: None,
             ignored: true,
+            capped: false,
             url: None,
         }
     }
@@ -1298,7 +1303,8 @@ impl<'a> Tick<'a> {
     }
 
     /// A page row of a lookup unit is an id: buffer it, and flush a full
-    /// batch. Yields the mark a `resume` listing cut at its cap leaves.
+    /// batch. Yields the mark a listing cut at its cap leaves, which keeps the
+    /// unit's window where it was.
     ///
     /// A manifest past its item cap for the key takes no more and asks for
     /// no more pages. On a lister whose items carry a checkpoint mark the
@@ -1323,7 +1329,7 @@ impl<'a> Tick<'a> {
             if lookup.item_mark.is_some() && self.endpoint.lister.is_some() {
                 self.current = None;
                 self.pending = None;
-                return Ok(None);
+                return Ok(Some(Row::mark_only(Mark::Capped)));
             }
             if lookup.resume {
                 let source = &self.shape.bound.connection_id;
@@ -1668,6 +1674,9 @@ impl<'a> Tick<'a> {
                         };
                         if self.report_skipped_items() {
                             continue;
+                        }
+                        if page.capped {
+                            return Some(Ok(Row::mark_only(Mark::Capped)));
                         }
                         match self.advance(Stage::pages(self.endpoint), &page, None) {
                             Ok(next) => self.pending = next,

@@ -240,9 +240,9 @@ async fn a_clickhouse_tail_resumes_from_the_committed_keyset_through_typed_place
         .expect("pipeline state"),
     );
     let dir = tempfile::TempDir::new().unwrap();
-    let store: Arc<dyn CursorStore> = Arc::new(
-        dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-    );
+    let store: Arc<dyn CursorStore> = Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().to_str().unwrap(),
+    ));
     let build = || {
         let lease: Arc<dyn Lease> = Arc::new(Counting(AtomicI64::new(0)));
         let shape = DbShape::from_instance(&instance, "ch", &lease).expect("shape");

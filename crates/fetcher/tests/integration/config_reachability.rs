@@ -269,6 +269,37 @@ fn env_overrides_the_file_and_the_file_overrides_the_default() {
     assert_eq!(loaded.expect("config loads").kafka.client_id, "from-env");
 }
 
+/// One variable can list a source's services, as the setup guides show.
+#[test]
+fn an_env_value_lists_a_sources_services() {
+    let _guard = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let path = minimal_config(&dir);
+    for (block, service) in [
+        ("onepassword", "signin_attempts"),
+        ("slack", "audit_logs"),
+        ("bitwarden", "events"),
+        ("crowdstrike", "alerts"),
+        ("duo", "authentication_logs"),
+        ("google_workspace", "login"),
+    ] {
+        let var = format!("DFE_FETCHER_SOURCES__{}__SERVICES", block.to_uppercase());
+        // SAFETY: test-only; set and removed inside this one locked test.
+        unsafe { std::env::set_var(&var, format!("[{{name={service}}}]")) };
+        let loaded = Config::load_from_file(&path);
+        unsafe { std::env::remove_var(&var) };
+        let config = serde_json::to_value(loaded.expect("config loads")).expect("serialises");
+        let services = at(&config, &format!("sources.{block}.services"));
+        assert_eq!(
+            services.and_then(|s| s.pointer("/0/name")),
+            Some(&serde_json::json!(service)),
+            "{var}"
+        );
+    }
+}
+
 /// An env var set to the empty string counts as unset.
 ///
 /// A deployment can declare an env var with no value behind it, so without
@@ -294,9 +325,9 @@ fn an_empty_env_value_is_not_a_setting() {
     );
 }
 
-/// An env value that reads as a number reaches a string field as written: a
-/// numeric secret or account id used to refuse startup with the value in the
-/// error. A value that fits no field is refused naming the key, not the value.
+/// An env value that reads as a number reaches a string field as written, as a
+/// numeric secret or account id must. A value that fits no field is refused
+/// naming the key, not the value.
 #[test]
 fn a_numeric_env_value_reaches_a_string_field_and_an_error_names_no_value() {
     let _guard = ENV_LOCK
@@ -489,9 +520,8 @@ fn no_sasl_block_means_no_sasl() {
 
 /// TLS with SASL off is the mTLS / server-cert shape and must select `ssl`.
 ///
-/// The protocol used to be chosen on `sasl.is_some()`, so a `sasl:` block with
-/// `enabled: false` next to `tls.enabled: true` left the connection on
-/// plaintext while the tls section was handed to a client that ignores it.
+/// A `sasl:` block with `enabled: false` beside `tls.enabled: true` must still
+/// select `ssl`.
 #[test]
 fn tls_without_sasl_selects_the_ssl_protocol() {
     let mut kafka = KafkaConfig::default();

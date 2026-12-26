@@ -111,6 +111,8 @@ pub struct Listing {
     pub refused: u64,
     /// The first of them.
     pub first_refused: Option<String>,
+    /// Whether the item cap left objects for the next tick.
+    pub capped: bool,
 }
 
 /// Whether `key` has a `.` or `..` segment, which a URL resolves away: its
@@ -198,6 +200,7 @@ impl Lister {
         let mut out: Vec<Listed> = Vec::new();
         let mut continuation: Option<String> = None;
         let (mut refused, mut first_refused) = (0, None);
+        let mut capped = false;
         for page in 0..max_pages {
             let Some(body) = pages.page(continuation.take()).await? else {
                 break;
@@ -215,7 +218,9 @@ impl Lister {
                 }
             }
             out.sort_by(|a, b| (a.last_modified, &a.key).cmp(&(b.last_modified, &b.key)));
+            let listed = out.len();
             out = cut_at_a_position_boundary(out, max_items);
+            capped |= out.len() < listed;
             match next {
                 Some(_) if page + 1 == max_pages => {
                     return Err(Error::PageCeiling {
@@ -233,6 +238,7 @@ impl Lister {
             items: out.iter().map(Listed::item).collect(),
             refused,
             first_refused,
+            capped,
         })
     }
 }
@@ -511,6 +517,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(listing.items, [] as [bytes::Bytes; 0]);
+        assert!(!listing.capped);
     }
 
     /// The item cut is applied to the whole listing, so an object on a later
@@ -533,6 +540,7 @@ mod tests {
             .unwrap();
         let first: Value = serde_json::from_slice(&listing.items[0]).unwrap();
         assert_eq!(listing.items.len(), 1);
+        assert!(listing.capped, "the rest wait for the next tick");
         assert_eq!(first["key"], "logs/2026/05/20/old.json.gz");
     }
 

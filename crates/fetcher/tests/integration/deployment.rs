@@ -86,7 +86,7 @@ fn test_startup_instance_id_derivation() {
 // Output transport (unit-testable parts)
 // =============================================================================
 
-/// Verify build_scalo_kafka_config maps legacy config fields correctly.
+/// Verify build_scalo_kafka_config maps the `kafka` section's fields correctly.
 #[test]
 fn test_output_legacy_kafka_config_mapping() {
     use dfe_fetcher::config::{KafkaConfig, KafkaTlsConfig, ProducerConfig, SaslConfig};
@@ -245,7 +245,7 @@ fn test_deployment_contract_structure() {
 // Pipeline topic suffix resolution
 // =============================================================================
 
-/// Verify topic suffix is read from OutputConfig (new) or legacy KafkaConfig.
+/// Verify topic suffix is read from OutputConfig, else KafkaConfig.
 #[test]
 fn test_topic_suffix_resolution() {
     use dfe_fetcher::config::{Config, OutputConfig, SharedConfig};
@@ -267,7 +267,7 @@ fn test_topic_suffix_resolution() {
         .unwrap_or(&cfg.kafka.topic_suffix);
     assert_eq!(suffix, "_raw");
 
-    // Legacy: falls back to kafka.topic_suffix
+    // Falls back to kafka.topic_suffix
     let config = Config::default();
     let shared = SharedConfig::new(config);
     let cfg = shared.get();
@@ -292,26 +292,11 @@ async fn test_cursor_store_file_creation() {
     let tmp = tempfile::TempDir::new().unwrap();
 
     let store = FileCursorStore::new(tmp.path().to_str().unwrap());
-    assert!(store.is_ok(), "file cursor store should initialise");
-
-    let store = store.unwrap();
     let result = store.get("test.key").await;
     assert!(result.is_ok(), "get on empty store should succeed");
     assert!(
         result.unwrap().is_none(),
         "should return None for missing key"
-    );
-}
-
-/// Verify file cursor store handles non-writable paths gracefully.
-#[tokio::test]
-async fn test_cursor_store_readonly_fallback() {
-    use dfe_fetcher::cursor::file::FileCursorStore;
-
-    let store = FileCursorStore::new("/proc/nonexistent/cursors");
-    assert!(
-        store.is_ok(),
-        "should fall back to read-only mode, not error"
     );
 }
 

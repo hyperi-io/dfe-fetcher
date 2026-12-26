@@ -353,7 +353,7 @@ async fn run(
     .expect("shape");
 
     let dir = tempfile::TempDir::new().expect("tempdir");
-    let store = Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf8")).expect("store"));
+    let store = Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf8")));
     let key = format!("test.{}", case.source);
     let stored = CursorValue {
         cursor_key: key.clone(),

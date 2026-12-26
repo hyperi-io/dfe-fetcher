@@ -162,7 +162,7 @@ async fn test_cursor_file_store_incremental_window() {
     use dfe_fetcher::cursor::{CursorStore, CursorValue};
 
     let dir = tempfile::TempDir::new().unwrap();
-    let store = FileCursorStore::new(dir.path().to_str().unwrap()).unwrap();
+    let store = FileCursorStore::new(dir.path().to_str().unwrap());
 
     // No cursor: should return None
     let key = "test-instance.aws.cloudtrail";

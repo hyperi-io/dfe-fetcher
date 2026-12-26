@@ -64,6 +64,10 @@ pub struct FetchWindow {
     pub end: DateTime<Utc>,
 }
 
+/// How far inside a provider's retention a unit that has fallen behind it
+/// starts, so the request still arrives in time.
+pub const RETENTION_MARGIN: std::time::Duration = std::time::Duration::from_mins(1);
+
 /// Release-maturity stage of a source, used for runtime warnings and docs.
 ///
 /// New sources start at `Alpha` until explicitly promoted; the orchestrator
@@ -382,8 +386,9 @@ pub trait RowSource: Send + Sync {
     }
 
     /// How far back the provider still serves the records of `unit`, when it
-    /// refuses a request for older ones. No window of the unit starts before
-    /// now minus this. A unit that asks for no window has no such limit.
+    /// refuses a request for older ones. A unit further behind starts
+    /// [`RETENTION_MARGIN`] inside it. A unit that asks for no window has no
+    /// such limit.
     fn window_retention(&self, unit: &UnitSpec) -> Option<std::time::Duration> {
         let _ = unit;
         None

@@ -41,9 +41,8 @@ window:
   format: "strftime:%Y-%m-%dT%H:%M:%S"
   step: 24h
   lookback: 1h
-  # OMAP answers a start more than 7 days old with 400 `AF20030`. The hour
-  # under covers the time between planning a tick and sending its requests.
-  retention: 167h
+  # OMAP answers a start more than 7 days old with 400 `AF20030`.
+  retention: 168h
 retry:
   never_retry: [401, 403]
   retry_non_idempotent: true

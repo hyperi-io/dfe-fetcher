@@ -228,8 +228,7 @@ async fn an_autoparsed_tail_lands_a_format_hit_in_kafka_as_its_fields() {
     let shape = FileShape::from_instance(&instance, "fw", &lease).unwrap();
     let store = dfe_fetcher::cursor::file::FileCursorStore::new(
         dir.path().join("cursors").to_str().unwrap(),
-    )
-    .unwrap();
+    );
     let driver = Driver::new(DriverParts {
         shape: Box::new(shape),
         connection_id: "fw".into(),

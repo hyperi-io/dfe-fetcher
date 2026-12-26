@@ -132,7 +132,9 @@ fn append(path: &Path, lines: &[&str]) {
 }
 
 fn cursor_store(dir: &Path) -> Arc<dyn CursorStore> {
-    Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(dir.to_str().unwrap()).unwrap())
+    Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.to_str().unwrap(),
+    ))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

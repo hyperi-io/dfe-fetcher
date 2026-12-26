@@ -210,8 +210,7 @@ async fn test_e2e_enriched_record_in_kafka() {
 async fn test_e2e_cursor_drives_fetch_window() {
     let tmp = tempfile::TempDir::new().expect("create temp dir");
 
-    let store =
-        FileCursorStore::new(tmp.path().to_str().unwrap()).expect("cursor store should initialise");
+    let store = FileCursorStore::new(tmp.path().to_str().unwrap());
 
     let key = "e2e-instance.aws.cloudtrail";
 

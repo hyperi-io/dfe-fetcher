@@ -39,7 +39,7 @@ use scalo::governor::{
 };
 use scalo::memory::MemoryGuard;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use chrono::Utc;
 use dfe_fetcher_core::batch::{AccumulateConfig, Batcher, Lease, Tenancy, Trigger};
@@ -69,8 +69,11 @@ const NARROWED_WARN_EVERY_MS: u64 = 10_000;
 /// When a window halved under a page ceiling was last warned of.
 static NARROWED_WARNED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Least time between two warnings of rows dropped over `max_record_bytes`.
-const OVERSIZE_WARN_EVERY_MS: u64 = 10_000;
+/// Most bytes of a dropped row's name in the log.
+const ROW_NAME_MAX: usize = 256;
+
+/// Least time between two errors logged for rows dropped over `max_record_bytes`.
+const OVERSIZE_LOG_EVERY_MS: u64 = 10_000;
 
 /// `window` split at a whole second into its earlier and later halves, or
 /// `None` when a half would be under one second.
@@ -266,8 +269,8 @@ pub struct Driver {
     lease: Arc<dyn Lease>,
     checkpoints: Option<Arc<dyn CursorStore>>,
     metrics: Arc<Metrics>,
-    /// When rows dropped over `max_record_bytes` were last warned of.
-    oversize_warned_at: std::sync::atomic::AtomicU64,
+    /// When rows dropped over `max_record_bytes` were last logged.
+    oversize_logged_at: std::sync::atomic::AtomicU64,
     shutdown: CancellationToken,
 }
 
@@ -300,7 +303,7 @@ impl Driver {
             memory_guard: parts.memory_guard,
             checkpoints: parts.checkpoints,
             metrics: parts.metrics,
-            oversize_warned_at: std::sync::atomic::AtomicU64::new(0),
+            oversize_logged_at: std::sync::atomic::AtomicU64::new(0),
             shutdown: parts.shutdown,
         }
     }
@@ -613,7 +616,7 @@ impl Driver {
     /// With no queue the row is gone for good: it can never be sent, and
     /// holding the checkpoint for it would stall the unit for ever. That loss
     /// is counted in `pipeline_dead_letters_dropped_total{reason="too_large"}`
-    /// and warned of, debounced, never logged below warn.
+    /// and logged as an error that names the row, debounced.
     ///
     /// # Errors
     ///
@@ -624,6 +627,7 @@ impl Driver {
         unit: &UnitSpec,
         topic: &str,
         raw: &Bytes,
+        mark: Option<&Mark>,
         oversize: &OversizePolicy,
         run: &mut UnitRun,
     ) -> Result<()> {
@@ -642,10 +646,11 @@ impl Driver {
             DeadLettered::NoQueue => {
                 self.metrics
                     .add_dead_letters_dropped(DroppedDeadLetter::TooLarge.as_str(), 1);
-                if scalo::logger::log_debounced(&self.oversize_warned_at, OVERSIZE_WARN_EVERY_MS) {
-                    warn!(
+                if scalo::logger::log_debounced(&self.oversize_logged_at, OVERSIZE_LOG_EVERY_MS) {
+                    error!(
                         source = self.name,
                         unit = %unit.name,
+                        row = %row_identity(unit, raw, mark),
                         bytes = raw.len(),
                         max_record_bytes = oversize.max_record_bytes,
                         "Row over max_record_bytes dropped: no dead-letter queue is configured. \
@@ -784,14 +789,28 @@ impl Driver {
                     let key = unit.row_key.as_deref().and_then(|p| row_key_at(&raw, p));
                     let stub = s.oversize(key.as_deref(), raw.len());
                     metrics::counter!(metric_names::SNAPSHOT_ROWS_OVERSIZE_TOTAL, "store" => store.clone()).increment(1);
-                    self.dead_letter_oversize(unit, &topic, &raw, &settings.oversize, &mut run)
-                        .await?;
+                    self.dead_letter_oversize(
+                        unit,
+                        &topic,
+                        &raw,
+                        mark.as_ref(),
+                        &settings.oversize,
+                        &mut run,
+                    )
+                    .await?;
                     (stub, true)
                 }
                 Some(s) => (s.row(&raw), false),
                 None if oversize => {
-                    self.dead_letter_oversize(unit, &topic, &raw, &settings.oversize, &mut run)
-                        .await?;
+                    self.dead_letter_oversize(
+                        unit,
+                        &topic,
+                        &raw,
+                        mark.as_ref(),
+                        &settings.oversize,
+                        &mut run,
+                    )
+                    .await?;
                     self.consume(unit, &mut run, mark).await?;
                     continue;
                 }
@@ -866,6 +885,20 @@ impl Driver {
         }
         Ok(run.report)
     }
+}
+
+/// What names a row in the log without quoting it: the key its unit declares,
+/// else the item or the tail key it was read under, else nothing.
+fn row_identity(unit: &UnitSpec, raw: &Bytes, mark: Option<&Mark>) -> String {
+    let declared = unit.row_key.as_deref().and_then(|p| row_key_at(raw, p));
+    let mut name = declared.unwrap_or_else(|| match mark {
+        Some(Mark::Item { key, .. }) => key.to_string(),
+        Some(Mark::Keyset(values)) => serde_json::json!(values.as_slice()).to_string(),
+        Some(Mark::Line { end_offset, .. }) => format!("line ending at byte {end_offset}"),
+        Some(Mark::Ack(_) | Mark::Capped) | None => String::new(),
+    });
+    name.truncate(name.floor_char_boundary(ROW_NAME_MAX));
+    name
 }
 
 /// The string or number at a JSON pointer in a raw row, for the oversize stub.
@@ -1710,13 +1743,14 @@ mod tests {
 
     /// A row over `max_record_bytes` with no dead-letter queue can never be
     /// sent, so the unit goes on past it, but never silently: every row is
-    /// counted and the loss is warned of, debounced to one line.
+    /// counted and the loss is logged as an error that names the row and quotes
+    /// none of it, debounced to one line.
     #[tokio::test]
-    async fn an_oversize_row_with_no_dlq_is_counted_and_warned_of() {
+    async fn an_oversize_row_with_no_dlq_is_counted_and_logged_by_name() {
         let recorder = Recorder::new();
         let _recording = recorder.install();
-        let warnings = crate::logged::Events::at(tracing::Level::WARN, "dfe_fetcher::driver");
-        let _guard = tracing::subscriber::set_default(warnings.clone());
+        let errors = crate::logged::Events::at(tracing::Level::ERROR, "dfe_fetcher::driver");
+        let _guard = tracing::subscriber::set_default(errors.clone());
         let (rx, endpoint) = listener().await;
         let (mut config, _) = Config::parse_yaml("{}\n", "fetcher.yaml").unwrap();
         config.dlq.enabled = false;
@@ -1728,7 +1762,13 @@ mod tests {
             config,
             vec![
                 Row::new(r#"{"id":"a"}"#),
-                Row::new(big("big1")),
+                Row {
+                    mark: Some(Mark::Item {
+                        key: "logs/big1.json".into(),
+                        position: Utc::now(),
+                    }),
+                    ..Row::new(big("big1"))
+                },
                 Row::new(big("big2")),
             ],
         ))
@@ -1747,11 +1787,10 @@ mod tests {
             Some(2),
             "each dropped row is counted"
         );
-        assert_eq!(
-            warnings.count(),
-            1,
-            "one WARN for the burst, not a debug line"
-        );
+        assert_eq!(errors.count(), 1, "one line for the burst");
+        let logged = errors.last();
+        assert!(logged.contains("row=logs/big1.json"), "{logged}");
+        assert!(!logged.contains("xxxx"), "{logged}");
     }
 
     /// A failed unit's error can quote the provider at any length, so the line

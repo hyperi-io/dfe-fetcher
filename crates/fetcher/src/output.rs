@@ -252,7 +252,7 @@ fn send_outcome(
 /// Manages the fetcher's outputs: the default transports every record takes,
 /// plus the NAMED destination set a route can send a record to instead.
 ///
-/// Created from [`OutputConfig`] (with legacy [`KafkaConfig`](LegacyKafkaConfig)
+/// Created from [`OutputConfig`] (with the top-level `kafka` section as
 /// fallback). The default sends to all configured transports simultaneously;
 /// the named set is scalo's [`RoutedSender`], the same mechanism the receiver's
 /// destinations use.
@@ -287,8 +287,8 @@ impl OutputManager {
     /// Create a new output manager from configuration.
     ///
     /// If `output.kafka` is set, uses that. Otherwise falls back to the
-    /// legacy top-level `kafka` section by building a scalo `KafkaConfig`
-    /// from the legacy fields.
+    /// top-level `kafka` section by building a scalo `KafkaConfig` from its
+    /// fields.
     ///
     /// # Errors
     ///
@@ -651,7 +651,7 @@ async fn build_destinations(
 }
 
 /// Resolve the effective scalo Kafka config: `output.kafka` when set, else
-/// built from the legacy top-level `kafka` section. Produce-only: the empty
+/// built from the top-level `kafka` section. Produce-only: the empty
 /// consumer group never subscribes, though scalo still builds an idle consumer
 /// under a group id derived from the config. ONE resolution shared by the
 /// output transport and the DLQ's Kafka backend -- if they ever diverge,
@@ -669,8 +669,8 @@ pub fn resolve_kafka_config(
     kafka_config
 }
 
-/// Build a scalo [`KafkaConfig`](ScaloKafkaConfig) from the legacy
-/// fetcher-specific [`KafkaConfig`](LegacyKafkaConfig) section.
+/// Build a scalo [`KafkaConfig`](ScaloKafkaConfig) from the top-level
+/// `kafka` section.
 #[allow(clippy::module_name_repetitions)]
 pub fn build_scalo_kafka_config(legacy: &LegacyKafkaConfig) -> ScaloKafkaConfig {
     let mut config = ScaloKafkaConfig {

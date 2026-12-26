@@ -345,6 +345,25 @@ pub struct DeadLetter {
     pub reason: String,
 }
 
+impl DeadLetter {
+    /// Which record this is, for the log line of one that is dropped: the
+    /// connection and unit it came from and when it was fetched, off the
+    /// fetcher's own stamps and never the record's other fields. Both are empty
+    /// for a record the fetcher could not stamp.
+    #[must_use]
+    pub fn origin(&self) -> (String, String) {
+        let record: serde_json::Value =
+            serde_json::from_slice(&self.payload).unwrap_or(serde_json::Value::Null);
+        let source = record["_source_fetcher"].as_str().unwrap_or_default();
+        let fetched_at = record["_timestamp_fetcher"]
+            .as_i64()
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map(|at| at.to_rfc3339())
+            .unwrap_or_default();
+        (source.to_owned(), fetched_at)
+    }
+}
+
 /// An intake's acknowledgement in the shape scalo's guarantee reads. Enabled,
 /// it answers only once its records are delivered or held by the DLQ: a
 /// scheduled source advances its cursor then (`Pull`), the ingest listener
@@ -778,8 +797,12 @@ impl PipelineState {
                 dropped += 1;
                 self.metrics.add_dead_letters_dropped(refusal.as_str(), 1);
                 if scalo::logger::log_debounced(&DLQ_REFUSED_WARNED_AT, DLQ_LOG_EVERY_MS) {
-                    warn!(
+                    let (source_fetcher, fetched_at) = letter.origin();
+                    error!(
                         topic = %letter.topic,
+                        source_fetcher,
+                        fetched_at,
+                        bytes = letter.payload.len(),
                         reason = %letter.reason,
                         refusal = %refusal,
                         "A dead letter no DLQ backend can hold was dropped. Counted in \
@@ -1846,6 +1869,30 @@ mod tests {
             .unwrap()
             .matches(&needle)
             .count()
+    }
+
+    #[test]
+    fn a_dropped_records_origin_is_read_off_its_stamps() {
+        let state = make_pipeline_state();
+        let before = chrono::Utc::now().timestamp_millis();
+        let payload = stamped(state.enrich_record(
+            Bytes::from(r#"{"event":"x"}"#),
+            "ingest",
+            "ingest.source",
+        ));
+        let letter = |payload| DeadLetter {
+            topic: "ingest_land".into(),
+            payload,
+            reason: "refused".into(),
+        };
+
+        let (source, fetched_at) = letter(payload).origin();
+
+        assert_eq!(source, "ingest.source");
+        let fetched_at = chrono::DateTime::parse_from_rfc3339(&fetched_at).expect("RFC 3339");
+        assert!(fetched_at.timestamp_millis() >= before, "{fetched_at}");
+        let unstamped = letter(Bytes::from_static(b"plain text")).origin();
+        assert_eq!(unstamped, (String::new(), String::new()));
     }
 
     #[test]

@@ -22,7 +22,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use chrono::{DateTime, SubsecRound, Utc};
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
@@ -645,7 +644,7 @@ async fn more_than_200_log_files_on_one_created_date_are_read_over_two_ticks() {
     let built = crate::builtin_run::built_instance(&config, "salesforce").expect("instance");
     let dir = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn CursorStore> =
-        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")).expect("store"));
+        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")));
     let next = FetchWindow {
         start: at("2026-05-22T00:00:00Z"),
         end: at("2026-05-22T01:00:00Z"),
@@ -721,7 +720,7 @@ async fn an_older_log_date_published_later_is_still_read() {
     let built = crate::builtin_run::built_instance(&config, "salesforce").expect("instance");
     let dir = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn CursorStore> =
-        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")).expect("store"));
+        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")));
     let next = FetchWindow {
         start: at("2026-05-21T14:30:00Z"),
         end: at("2026-05-21T15:00:00Z"),
@@ -761,9 +760,7 @@ fn soql_time(q: &str, clause: &str) -> Option<DateTime<Utc>> {
 async fn a_file_visible_after_a_newer_one_is_still_read() {
     let server = MockServer::start().await;
     let app = connected_app(&server, &server.uri()).await;
-    // The newer file turns five minutes old ten seconds into the test.
-    let newer = (Utc::now() - chrono::Duration::seconds(290)).trunc_subsecs(0);
-    let older = newer - chrono::Duration::seconds(1);
+    let newer = Utc::now().trunc_subsecs(0) - chrono::Duration::minutes(1);
     let file = |id: &str, created: DateTime<Utc>| {
         let created = created.format("%Y-%m-%dT%H:%M:%S.000+0000").to_string();
         json!({"Id": id, "EventType": "Login", "LogDate": "2026-05-21T00:00:00.000+0000", "CreatedDate": created, "Sequence": 1, "LogFileLength": 1.0, "Interval": "Hourly"})
@@ -798,15 +795,17 @@ async fn a_file_visible_after_a_newer_one_is_still_read() {
     let built = crate::builtin_run::built_instance(&config, "salesforce").expect("instance");
     let dir = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn CursorStore> =
-        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")).expect("store"));
+        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")));
 
     for (tick, landed) in [(1, 0), (2, 2)] {
         if tick == 2 {
-            visible
-                .lock()
-                .expect("lock")
-                .insert(0, (older, file("0ATold", older)));
-            tokio::time::sleep(Duration::from_secs(12)).await;
+            // Both files as a listing six minutes later has them.
+            let newer = newer - chrono::Duration::minutes(6);
+            let older = newer - chrono::Duration::seconds(1);
+            *visible.lock().expect("lock") = vec![
+                (older, file("0ATold", older)),
+                (newer, file("0ATnew", newer)),
+            ];
         }
         let (outcome, rows) = Box::pin(crate::builtin_run::run_checkpointed(
             config.clone(),
@@ -855,7 +854,7 @@ async fn a_failing_log_file_is_retried_and_then_fails_the_tick() {
     let built = crate::builtin_run::built_instance(&config, "salesforce").expect("instance");
     let dir = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn CursorStore> =
-        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")).expect("store"));
+        Arc::new(FileCursorStore::new(dir.path().to_str().expect("utf-8")));
     for tick in 1..=2 {
         let (outcome, rows) = Box::pin(crate::builtin_run::run_checkpointed(
             config.clone(),

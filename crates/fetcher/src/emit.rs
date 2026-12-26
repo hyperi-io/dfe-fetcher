@@ -55,7 +55,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use scalo::backoff::Backoff;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use dfe_fetcher_core::batch::{Batch, Outbound, Tenancy};
 
@@ -74,13 +74,13 @@ const PERMIT_KEPT_FOR: Duration = Duration::from_secs(5);
 const SHUTDOWN_RESEND_FOR: Duration = Duration::from_secs(6);
 /// How long a batch is held before it is warned of, and the least time between two such warnings.
 const HELD_WARN_EVERY_MS: u64 = 30_000;
-/// Least time between two warnings of refused records dropped.
-const DROPPED_WARN_EVERY_MS: u64 = 10_000;
+/// Least time between two errors logged for refused records dropped.
+const DROPPED_LOG_EVERY_MS: u64 = 10_000;
 /// The dead-letter reason of a row enrichment refused.
 const UNSTAMPABLE: &str =
     "the record opens as a JSON object the fetcher could not stamp with its org";
-/// When refused records dropped were last warned of.
-static DROPPED_WARNED_AT: AtomicU64 = AtomicU64::new(0);
+/// When refused records dropped were last logged.
+static DROPPED_LOGGED_AT: AtomicU64 = AtomicU64::new(0);
 /// When a held batch was last warned of.
 static HELD_WARNED_AT: AtomicU64 = AtomicU64::new(0);
 
@@ -419,8 +419,7 @@ impl Emitter {
             return Ok(());
         }
         let count = refused.len() as u64;
-        let first_topic = Arc::clone(&refused[0].topic);
-        let first_reason = refused[0].reason.clone();
+        let first = refused[0].clone();
         match self.state.dead_letter(refused).await {
             Ok(DeadLettered::Held { dropped }) => {
                 report.dead_lettered += count - dropped;
@@ -430,19 +429,25 @@ impl Emitter {
             Ok(DeadLettered::NoQueue) => {
                 report.dropped += count;
                 self.metrics.add_dead_letters_dropped(why.as_str(), count);
-                if scalo::logger::log_debounced(&DROPPED_WARNED_AT, DROPPED_WARN_EVERY_MS) {
-                    warn!(
+                if scalo::logger::log_debounced(&DROPPED_LOGGED_AT, DROPPED_LOG_EVERY_MS) {
+                    let (source_fetcher, fetched_at) = first.origin();
+                    error!(
                         records = count,
-                        topic = %first_topic,
-                        reason = %first_reason,
-                        "Refused records were dropped: no dead-letter queue is configured. \
+                        topic = %first.topic,
+                        source_fetcher,
+                        fetched_at,
+                        bytes = first.payload.len(),
+                        reason = %first.reason,
+                        "Refused records were dropped, the first of them named here: no \
+                         dead-letter queue is configured. \
                          Counted in pipeline_dead_letters_dropped_total"
                     );
                 }
                 Ok(())
             }
             Err(e) => Err(Error::Transport(format!(
-                "{count} record(s) to {first_topic} refused and could not be dead-lettered: {e}"
+                "{count} record(s) to {} refused and could not be dead-lettered: {e}",
+                first.topic
             ))),
         }
     }

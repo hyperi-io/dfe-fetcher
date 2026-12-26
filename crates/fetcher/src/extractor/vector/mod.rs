@@ -197,14 +197,13 @@ impl ManagedContainer {
         Ok(child)
     }
 
-    /// Keep the container running from its first `child` until told to stop:
-    /// one that exits is run again on the container extractor's schedule.
-    async fn supervise(self, child: Child) {
+    /// Keep the container running until told to stop: one that exits or can't
+    /// start is run again on the container extractor's backoff.
+    async fn supervise(self) {
         let mut restarts = Restarts::new(default_restart_backoff_max(), default_stable_after());
-        let mut run = Ok(child);
         loop {
             let started = std::time::Instant::now();
-            let succeeded = match run {
+            let succeeded = match self.spawn().await {
                 Ok(child) => self.until_exit(child).await,
                 Err(e) => {
                     error!(name = %self.name, error = %e, "Failed to start the Vector container");
@@ -228,7 +227,6 @@ impl ManagedContainer {
                 () = self.stopping.cancelled() => return,
                 () = tokio::time::sleep(backoff) => {}
             }
-            run = self.spawn().await;
         }
     }
 
@@ -279,7 +277,7 @@ fn vector_line_level(line: &str) -> Option<Level> {
 ///
 /// `_source` carries this value and dfe-loader picks the record's table from
 /// it, so the suffix must come off with the same string the topic was built
-/// from -- `Config::topic_suffix`, not the legacy `kafka.topic_suffix` alone.
+/// from -- `Config::topic_suffix`, not `kafka.topic_suffix` alone.
 fn source_from_topic<'a>(topic: &'a str, suffix: &str) -> &'a str {
     if suffix.is_empty() {
         return topic;
@@ -482,9 +480,9 @@ impl VectorManager {
     ///
     /// Returns [`Error::Config`] when more than one instance shares the
     /// shared listener or a container instance has no image, and
-    /// [`Error::Source`] when an inline config cannot be written, a listener
-    /// cannot bind, a container cannot be spawned, or its name is held by a
-    /// container that is not the fetcher's. No container is left running.
+    /// [`Error::Source`] when an inline config cannot be written or a listener
+    /// cannot bind. A container that cannot start is logged, counted and tried
+    /// again on its backoff.
     pub async fn start(&self) -> Result<Vec<SocketAddr>> {
         if !self.config.enabled {
             return Ok(Vec::new());
@@ -524,13 +522,7 @@ impl VectorManager {
                         .as_deref()
                         .map(|config| inline_config_file(dir.path(), index, config))
                 });
-                if let Err(e) = self
-                    .start_vector_container(instance, image, inline.as_deref())
-                    .await
-                {
-                    self.stop().await?;
-                    return Err(e);
-                }
+                self.start_vector_container(instance, image, inline.as_deref());
             }
         }
         *self.config_dir.lock() = config_dir;
@@ -672,12 +664,12 @@ impl VectorManager {
 
     /// Start a managed Vector container instance, reading its inline config
     /// from `inline` and its `vector_config_path`, each mounted read-only.
-    async fn start_vector_container(
+    fn start_vector_container(
         &self,
         instance: &VectorInstance,
         image: &str,
         inline: Option<&Path>,
-    ) -> Result<()> {
+    ) {
         info!(
             name = %instance.name,
             image = %image,
@@ -727,11 +719,9 @@ impl VectorManager {
             metrics: Arc::clone(&self.metrics),
             stopping: self.stopping.clone(),
         };
-        let child = managed.spawn().await?;
         self.supervisors
             .lock()
-            .push(tokio::spawn(managed.supervise(child)));
-        Ok(())
+            .push(tokio::spawn(managed.supervise()));
     }
 
     /// Stop all managed Vector instances, then remove their inline configs.
@@ -1278,26 +1268,34 @@ esac
         );
     }
 
-    /// A runtime that cannot be run fails the start, as a listener that
-    /// cannot bind does.
+    /// A runtime that cannot be run fails its own instance and not the start,
+    /// so the listeners and every other source run on, and it is tried again.
     #[tokio::test]
-    async fn a_container_that_cannot_be_spawned_fails_the_start() {
+    async fn a_container_that_cannot_be_spawned_is_tried_again() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (manager, _shutdown) = supervised(dir.path(), vec![managed("syslog")]);
-        let manager = manager.with_runtime(dir.path().join("absent").display().to_string());
+        let (manager, shutdown) = supervised(dir.path(), vec![managed("syslog")]);
+        let script = manager.runtime.clone();
+        let late = dir.path().join("late").display().to_string();
+        let manager = manager.with_runtime(late.clone());
 
-        let err = manager.start().await.expect_err("the start fails");
+        let listeners = manager.start().await.expect("the start goes ahead");
+        // The shared listener and the instance's own.
+        assert_eq!(listeners.len(), 2, "the listeners serve");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        std::fs::rename(script, late).expect("install the runtime");
 
-        assert!(matches!(err, Error::Source(_)), "{err:?}");
-        assert!(
-            err.to_string().contains("dfe-fetcher-vector-syslog"),
-            "{err}"
+        assert_eq!(
+            calls(dir.path(), 1).await,
+            ["run dfe-fetcher-vector-syslog"]
         );
+        shutdown.cancel();
+        manager.stop().await.expect("stop");
+        manager.join().await;
     }
 
     /// A container left under an instance's name is removed only when it has
-    /// the fetcher's label. Any other one fails the start, which names it,
-    /// leaves it alone and stops the instance already started.
+    /// the fetcher's label. Any other one is left alone and its instance is not
+    /// run, while the instance beside it is.
     #[tokio::test]
     async fn a_leftover_container_is_removed_only_with_our_label() {
         for (label, ours) in [
@@ -1312,31 +1310,22 @@ esac
             let (manager, shutdown) =
                 supervised(dir.path(), vec![managed("first"), managed("syslog")]);
 
-            let started = manager.start().await;
+            manager.start().await.expect("start");
 
-            assert_eq!(leftover.exists(), !ours, "label {label:?}");
-            let mut seen = calls(dir.path(), 2).await;
-            seen.sort();
-            if ours {
-                started.expect("start");
-                assert_eq!(
-                    seen,
-                    [
-                        "run dfe-fetcher-vector-first",
-                        "run dfe-fetcher-vector-syslog"
-                    ]
-                );
-            } else {
-                let err = started.expect_err("someone else's container").to_string();
-                assert!(err.contains("dfe-fetcher-vector-syslog"), "{err}");
-                assert_eq!(
-                    seen,
-                    [
-                        "run dfe-fetcher-vector-first",
-                        "stop dfe-fetcher-vector-first"
-                    ]
-                );
+            let runs = [
+                "run dfe-fetcher-vector-first",
+                "run dfe-fetcher-vector-syslog",
+            ];
+            let wanted = if ours { &runs[..] } else { &runs[..1] };
+            let mut seen = calls(dir.path(), wanted.len()).await;
+            if !ours {
+                // Past the backoff's first wait, so a retry had its turn.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                seen = calls(dir.path(), wanted.len()).await;
             }
+            seen.sort();
+            assert_eq!(seen, wanted, "label {label:?}");
+            assert_eq!(leftover.exists(), !ours, "label {label:?}");
             shutdown.cancel();
             manager.stop().await.expect("stop");
             manager.join().await;

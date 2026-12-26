@@ -361,7 +361,7 @@ impl Default for Config {
 }
 
 impl Config {
-    /// The output topic suffix in force, `output.topic_suffix` over the legacy
+    /// The output topic suffix in force, `output.topic_suffix` over
     /// `kafka.topic_suffix`.
     ///
     /// Every path that builds a topic or derives `_source` from one must use
@@ -552,7 +552,7 @@ impl Config {
         // of work and the idle gate holds it (main.rs `work_state`).
         if self.has_work() {
             if self.output.includes_kafka() {
-                // Check output.kafka first, then legacy kafka section
+                // Check output.kafka first, then the top-level kafka section
                 let has_output_brokers = self
                     .output
                     .kafka
@@ -5319,7 +5319,7 @@ pub struct OutputConfig {
     pub grpc: Option<scalo::transport::GrpcConfig>,
 
     /// Suffix appended to source topic names (e.g., "_land").
-    /// If set, takes precedence over legacy `kafka.topic_suffix`.
+    /// If set, takes precedence over `kafka.topic_suffix`.
     #[serde(default)]
     pub topic_suffix: Option<String>,
 

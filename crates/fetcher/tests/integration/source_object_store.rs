@@ -123,8 +123,7 @@ async fn health(config: Config) -> Result<bool, String> {
 /// A checkpoint store in a fresh temporary directory.
 fn cursor_store() -> (tempfile::TempDir, Arc<dyn dfe_fetcher_core::CursorStore>) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let store = dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap())
-        .expect("cursor store");
+    let store = dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap());
     (dir, Arc::new(store))
 }
 

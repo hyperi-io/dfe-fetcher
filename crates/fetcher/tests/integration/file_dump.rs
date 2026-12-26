@@ -166,7 +166,9 @@ fn gz(data: &[u8]) -> Vec<u8> {
 }
 
 fn cursor_store(dir: &Path) -> Arc<dyn CursorStore> {
-    Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(dir.to_str().unwrap()).unwrap())
+    Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.to_str().unwrap(),
+    ))
 }
 
 /// The snapshot ids in the order their `begin` frames landed.

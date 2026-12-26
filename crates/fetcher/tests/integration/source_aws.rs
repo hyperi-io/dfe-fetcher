@@ -403,9 +403,8 @@ async fn test_aws_default_lookback_is_one_hour() {
 }
 
 /// LookupEvents answers `NextToken` when more than a page of events match.
-/// The legacy source never sent it back (one request, the first 50 landed,
-/// the rest of the window was lost); the profile feeds the token back in
-/// the body beside the unchanged window until the API stops answering one.
+/// The profile feeds the token back in the body beside the unchanged window
+/// until the API stops answering one.
 #[tokio::test]
 async fn test_aws_fetch_cloudtrail_pagination() {
     let server = MockServer::start().await;
@@ -608,8 +607,7 @@ async fn test_aws_cloudtrail_window_wider_than_the_default_ceiling_drains() {
 }
 
 /// A 5xx from the provider is retried, then fails the tick, so the
-/// scheduler does not advance past the window (the legacy swallowed it
-/// after one request and reported a clean tick).
+/// scheduler does not advance past the window.
 #[tokio::test]
 async fn test_aws_fetch_error_500() {
     let server = MockServer::start().await;
@@ -737,8 +735,7 @@ async fn test_aws_two_connections_sign_with_their_own_keys() {
 }
 
 /// A service the block lists but the profile has no unit for is refused
-/// when the block is mapped (the legacy warned every tick and fetched
-/// nothing).
+/// when the block is mapped.
 #[tokio::test]
 async fn test_aws_unknown_service_is_refused() {
     let server = MockServer::start().await;
@@ -762,9 +759,7 @@ async fn test_aws_unknown_service_is_refused() {
 /// The documented REST-JSON chain: `GET /detector` for the detector ids,
 /// `POST /detector/{id}/findings` for each detector's finding ids, and
 /// `POST /detector/{id}/findings/get` for the findings, every call signed
-/// for `guardduty`. (The legacy sent three JSON-1.1 targets to the service
-/// root, which GuardDuty answers with a 403 "Unable to determine
-/// service/operation name".)
+/// for `guardduty`.
 #[tokio::test]
 async fn test_aws_fetch_guardduty_chain() {
     let server = MockServer::start().await;
@@ -818,8 +813,7 @@ async fn test_aws_fetch_guardduty_chain() {
     );
 }
 
-/// ListFindings pages by `nextToken` (the legacy never followed it, so a
-/// detector with more than 50 findings lost the rest); every page's ids
+/// ListFindings pages by `nextToken`, and every page's ids
 /// are looked up under the detector that listed them, 50 a call.
 #[tokio::test]
 async fn test_aws_fetch_guardduty_pagination() {
@@ -1011,7 +1005,7 @@ async fn test_aws_securityhub_workflow_status_narrows_the_request() {
     );
 }
 
-/// GetFindings pages by `NextToken` (the legacy never followed it): the
+/// GetFindings pages by `NextToken`: the
 /// token is fed back beside the unchanged filter.
 #[tokio::test]
 async fn test_aws_fetch_securityhub_pagination() {
@@ -1731,9 +1725,7 @@ async fn test_aws_fetch_cloudwatch_metrics_list_pagination() {
 
 /// More than 500 metrics go to GetMetricData in batches of 500, each batch
 /// numbering its queries from `q0`, and every datapoint keeps the name of
-/// the metric it belongs to. (The legacy mapped the second batch's ids back
-/// onto the wrong slot and landed rows with an empty namespace, name and
-/// unit.)
+/// the metric it belongs to.
 #[tokio::test]
 async fn test_aws_fetch_cloudwatch_metrics_batches_of_500_keep_their_names() {
     let server = MockServer::start().await;
@@ -1867,7 +1859,7 @@ async fn test_aws_fetch_cloudwatch_metrics_otlp() {
 }
 
 /// An OTLP record whose metric unit is `{Count}` carries the `0x7D` byte the
-/// enricher used to splice `_source*` / `_timestamp*` in front of; declared
+/// enricher splices `_source*` / `_timestamp*` in front of. Declared
 /// binary by the profile, it lands exactly as the builder encoded it (a
 /// prost re-encode of the decoded record is the landed bytes) with no
 /// identity keys inside, and the JSON output of the same knob set is still
@@ -1937,8 +1929,7 @@ async fn test_aws_fetch_cloudwatch_metrics_otlp_count_unit_lands_byte_identical(
     }
 }
 
-/// The knob is required: no namespaces is refused when the block is mapped
-/// (the legacy warned every tick and fetched nothing).
+/// The knob is required: no namespaces is refused when the block is mapped.
 #[tokio::test]
 async fn test_aws_fetch_cloudwatch_metrics_requires_namespaces() {
     let server = MockServer::start().await;
@@ -2013,7 +2004,7 @@ async fn test_aws_fetch_inspector() {
 
 /// Signed for `health` in `us-east-1` whatever region the block names,
 /// `lastUpdatedTimes` over the window as the epoch-second numbers the API
-/// documents (the legacy sent RFC 3339 strings), `maxResults` 100,
+/// documents, `maxResults` 100,
 /// `nextToken` followed.
 #[tokio::test]
 async fn test_aws_fetch_health() {

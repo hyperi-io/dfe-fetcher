@@ -2833,6 +2833,14 @@ async fn a_lister_unit_lists_after_its_checkpoint_and_reads_each_object_in_time_
         1,
         "an object at or before the checkpoint is not read again"
     );
+
+    // A cap that leaves objects behind says so, and the unit's window stays.
+    let capped = shape(&fx, &p.replace("max_items: 1000", "max_items: 1"), i);
+    for (shape, cut) in [(&capped, 1), (&s, 0)] {
+        let rows = fetch_rows(shape, "objects", None).await.unwrap();
+        let caps = rows.iter().filter(|r| r.mark == Some(Mark::Capped));
+        assert_eq!(caps.count(), cut);
+    }
 }
 
 /// A queue unit (the Pub/Sub pull): each pulled message's last row carries

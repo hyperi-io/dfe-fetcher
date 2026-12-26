@@ -528,8 +528,7 @@ pub struct SigV4Spec {
 ///
 /// The same digest hashes the body and the signed headers where the canonical
 /// string carries those, because every supported scheme uses one hash
-/// throughout. `sha1` is for Duo's legacy v2 scheme, which a signature block
-/// that names no scheme falls back to.
+/// throughout. `sha1` is for Duo's legacy v2 scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SignatureDigest {
@@ -1229,7 +1228,8 @@ pub struct WindowSpec {
     pub overlap: Option<DurationText>,
     /// How far back the provider still serves records. Set it only where the
     /// provider refuses a request for older ones: a unit further behind starts
-    /// here, and the span it skipped is logged and counted when it next reads.
+    /// a minute inside it, and the span it skipped is logged and counted when
+    /// it next reads.
     pub retention: Option<DurationText>,
 }
 
@@ -1264,10 +1264,12 @@ impl WindowSpec {
     pub(crate) fn issue(&self) -> Option<Issue> {
         let of = |d: Option<DurationText>| d.map_or(Duration::ZERO, |d| d.0);
         let retention = self.retention?.0;
-        (retention <= of(self.delay) + of(self.overlap)).then(|| {
+        let unread = of(self.delay) + of(self.overlap) + dfe_fetcher_core::RETENTION_MARGIN;
+        (retention <= unread).then(|| {
             Issue::new(
                 "window.retention",
-                "must be longer than `delay` and `overlap` together, or no window is left to fetch",
+                "must be over a minute longer than `delay` and `overlap` together, or no window \
+                 is left to fetch",
             )
         })
     }
@@ -5848,10 +5850,15 @@ units: { assets: { query: { fields: "id,alive" } }, nope: {} }
     fn a_retention_that_leaves_no_window_is_refused() {
         let with = |window: &str| parse(&GITHUB.replace("lookback: 1h }", window)).validate();
         assert_eq!(with("lookback: 1h, retention: 7d }"), Vec::new());
-        assert_eq!(with("lookback: 1h, retention: 3m, delay: 2m }"), Vec::new());
-        let issues = with("lookback: 1h, retention: 3m, delay: 2m, overlap: 1m }");
-        assert_eq!(issues.len(), 1, "{issues:?}");
-        assert_eq!(issues[0].field, "window.retention");
+        assert_eq!(with("lookback: 1h, retention: 4m, delay: 2m }"), Vec::new());
+        for none_left in [
+            "lookback: 1h, retention: 3m, delay: 2m }",
+            "lookback: 1h, retention: 4m, delay: 2m, overlap: 1m }",
+        ] {
+            let issues = with(none_left);
+            assert_eq!(issues.len(), 1, "{issues:?}");
+            assert_eq!(issues[0].field, "window.retention");
+        }
 
         let profile = parse(&GITHUB.replace("lookback: 1h }", "lookback: 1h, retention: 1d }"));
         let bound = |overlap: &str| {

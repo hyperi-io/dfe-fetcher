@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
-use dfe_fetcher_core::FetchWindow;
+use dfe_fetcher_core::{FetchWindow, RETENTION_MARGIN};
 
 use crate::cursor::CursorValue;
 
@@ -51,9 +51,10 @@ impl UnitWindow {
 impl Bounds {
     /// The window of `unit`, resuming from `cursor`. With no cursor it is the
     /// lookback. `retention` is how far back the provider still serves the unit,
-    /// when it documents a limit. `failed` is the unit's window on the last tick
-    /// when it failed: the retry is no wider, and with no cursor it starts where
-    /// that one did.
+    /// when it documents a limit: a position inside it is asked for as it is, and
+    /// one past it moves up to [`RETENTION_MARGIN`] inside. `failed` is the unit's
+    /// window on the last tick when it failed: the retry is no wider, and with no
+    /// cursor it starts where that one did.
     pub(super) fn plan(
         &self,
         cursor: Option<&CursorValue>,
@@ -72,7 +73,12 @@ impl Bounds {
         let served = retention
             .and_then(|r| Duration::from_std(r).ok())
             .and_then(|r| self.now.checked_sub_signed(r));
-        let start = served.map_or(position, |oldest| position.max(oldest));
+        let start = match served {
+            Some(oldest) if position < oldest => {
+                oldest + Duration::from_std(RETENTION_MARGIN).unwrap_or_else(|_| Duration::zero())
+            }
+            _ => position,
+        };
         UnitWindow {
             position,
             window: settled(&window_from(start, span, self.now), self.now, self.delay),
@@ -175,6 +181,8 @@ mod tests {
         /// Whether an answer holds a row.
         rows: bool,
         retention: Option<StdDuration>,
+        /// How long the provider takes to answer, in real time.
+        takes: StdDuration,
     }
 
     impl RowSource for Provider {
@@ -192,6 +200,7 @@ mod tests {
         }
         fn rows<'a>(&'a self, tick: TickCtx<'a>) -> RowStream<'a> {
             let window = tick.window.expect("every unit is windowed").clone();
+            std::thread::sleep(self.takes);
             let unit = &tick.unit.name;
             self.asked.lock().unwrap().push((Arc::clone(unit), window));
             let answer = if self.refused.lock().unwrap().contains(&**unit) {
@@ -214,6 +223,7 @@ mod tests {
         asked: Asked,
         output: Option<Arc<MemoryTransport>>,
         retention: Option<StdDuration>,
+        takes: StdDuration,
         _dir: tempfile::TempDir,
     }
 
@@ -221,7 +231,7 @@ mod tests {
         /// A source with every unit's position at `last_end`.
         async fn at(last_end: DateTime<Utc>) -> Self {
             let dir = tempfile::TempDir::new().unwrap();
-            let store = Arc::new(FileCursorStore::new(dir.path().to_str().unwrap()).unwrap());
+            let store = Arc::new(FileCursorStore::new(dir.path().to_str().unwrap()));
             seed_cursor(&store, "test.provider", last_end).await;
             Self {
                 store,
@@ -229,6 +239,7 @@ mod tests {
                 asked: Arc::default(),
                 output: None,
                 retention: None,
+                takes: StdDuration::ZERO,
                 _dir: dir,
             }
         }
@@ -265,6 +276,7 @@ mod tests {
                     asked: Arc::clone(&self.asked),
                     rows: self.output.is_some(),
                     retention: self.retention,
+                    takes: self.takes,
                 }),
                 connection_id: "provider".into(),
                 instance_id: "test".into(),
@@ -398,6 +410,26 @@ mod tests {
         assert_eq!(source.stored(from).await, (0, vec![("landed".into(), 1)]));
     }
 
+    /// A unit's limit is read when its turn comes, not when the tick is
+    /// planned: the units before it can take hours.
+    #[tokio::test(start_paused = true)]
+    async fn a_unit_behind_the_retention_is_planned_when_its_turn_comes() {
+        let from = Utc::now() - Duration::hours(10);
+        let mut source = Source::at(from).await;
+        source.retention = Some(StdDuration::from_hours(4));
+        source.takes = StdDuration::from_millis(1500);
+
+        source.run(&["a", "b"], 1).await;
+        let asked = source.asked.lock().unwrap().clone();
+        let [(_, first), (_, second)] = &asked[..2] else {
+            panic!("two units asked: {asked:?}");
+        };
+        assert!(
+            second.start - first.start >= Duration::seconds(1),
+            "{asked:?}"
+        );
+    }
+
     /// The span past the retention is reported once, on the tick the unit is
     /// next read, however many ticks refused it first.
     #[tokio::test(start_paused = true)]
@@ -480,8 +512,9 @@ mod tests {
         }
     }
 
-    /// A start the provider no longer serves moves up to its limit and the
-    /// position says how much is gone. One inside the limit is untouched.
+    /// A start the provider no longer serves moves up to a minute inside its
+    /// limit and the position says how much is gone. One inside the limit is
+    /// untouched, however close: the provider still serves it.
     #[test]
     fn a_start_past_the_retention_moves_up_to_it() {
         let now = Utc::now();
@@ -491,11 +524,18 @@ mod tests {
             delay: std::time::Duration::ZERO,
         };
         let retention = Some(std::time::Duration::from_hours(168));
-        for (age_days, expired_days) in [(10, 3), (7, 0), (1, 0)] {
-            let position = now - Duration::days(age_days);
+        let limit = Duration::days(7);
+        for (age, expired) in [
+            (Duration::days(10), Duration::days(3) + Duration::minutes(1)),
+            (limit + Duration::seconds(1), Duration::seconds(61)),
+            (limit, Duration::zero()),
+            (limit - Duration::seconds(30), Duration::zero()),
+            (Duration::days(1), Duration::zero()),
+        ] {
+            let position = now - age;
             let planned = bounds.plan(Some(&cursor(position, &[])), "u", retention, None);
             assert_eq!(planned.position, position);
-            assert_eq!(planned.expired(), Duration::days(expired_days));
+            assert_eq!(planned.expired(), expired);
             assert_eq!(
                 planned.window.end - planned.window.start,
                 Duration::hours(1)

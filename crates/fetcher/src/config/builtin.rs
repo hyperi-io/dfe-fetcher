@@ -1848,10 +1848,9 @@ impl AwsSourceConfig {
     }
 }
 
-/// One typed block in the registry: how the tables that used to be written
-/// by hand -- the filter table, the enabled table, the instance expansion,
-/// the connection ids `validate` checks and the capability catalog -- read
-/// that block.
+/// One typed block in the registry: how the filter table, the enabled table,
+/// the instance expansion, the connection ids `validate` checks and the
+/// capability catalog read that block.
 pub struct Block {
     /// The block's `sources.` key, which is also its shipped profile's name.
     pub name: &'static str,

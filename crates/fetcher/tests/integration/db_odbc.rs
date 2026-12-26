@@ -349,9 +349,9 @@ async fn tail_restart_proof(yaml: &str, first_checkpoint: CheckpointValue) {
     let instance: DbInstance =
         scalo::yaml::from_str(yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
     let dir = tempfile::TempDir::new().unwrap();
-    let store: Arc<dyn CursorStore> = Arc::new(
-        dfe_fetcher::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
-    );
+    let store: Arc<dyn CursorStore> = Arc::new(dfe_fetcher::cursor::file::FileCursorStore::new(
+        dir.path().to_str().unwrap(),
+    ));
     let build = || {
         let shape = DbShape::from_instance(&instance, "inv", &Counting::new().as_lease()).unwrap();
         driver(&h, shape, Some(Arc::clone(&store)))
