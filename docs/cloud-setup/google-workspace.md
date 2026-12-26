@@ -170,7 +170,8 @@ sources:
 impersonated admin belongs to - correct for single-tenant deployments. Set an
 explicit C-prefixed ID for reseller scenarios alone.
 
-As environment variables:
+As environment variables, over a config file that lists the services. No
+variable names one and a source with none listed fetches nothing:
 
 ```bash
 DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__ENABLED="true"

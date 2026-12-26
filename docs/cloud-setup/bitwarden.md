@@ -104,7 +104,8 @@ sources:
     # filter: 'type < 1500'   # optional, hot-reloaded
 ```
 
-As environment variables:
+As environment variables, over a config file that lists the services. No
+variable names one and a source with none listed fetches nothing:
 
 ```bash
 DFE_FETCHER_SOURCES__BITWARDEN__ENABLED="true"

@@ -91,11 +91,13 @@ API calls.
    Tokens**, copy the **User OAuth Token** (starts with `xoxp-`). This is the
    value for `token` below.
 
-   Verify the token from a shell:
+   Verify the token from a shell. It is typed at the prompt and reaches curl
+   through `--config -`. Neither the history nor the process list has it:
 
    ```bash
-   curl -s "https://api.slack.com/audit/v1/logs?limit=1" \
-     -H "Authorization: Bearer xoxp-..."
+   read -rs SLACK_TOKEN
+   printf 'header = "Authorization: Bearer %s"\n' "$SLACK_TOKEN" |
+     curl -sS --config - "https://api.slack.com/audit/v1/logs?limit=1"
    ```
 
 ## dfe-fetcher Configuration
@@ -117,7 +119,8 @@ sources:
     # filter: 'action != "user_login"'   # optional, hot-reloaded
 ```
 
-As environment variables:
+As environment variables, over a config file that lists the service. No
+variable names one and a source with none listed fetches nothing:
 
 ```bash
 DFE_FETCHER_SOURCES__SLACK__ENABLED="true"

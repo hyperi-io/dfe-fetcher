@@ -512,8 +512,8 @@ async fn run_fetcher_service(
         handle
     };
 
-    // Feed the runtime's `/scaling/pressure` once a second with the buffered
-    // bytes, the memory guard and the outbound circuit.
+    // Feed the runtime's `/scaling/pressure` once a second with the process's
+    // memory and the outbound circuit.
     if let Some(scaling) = runtime.scaling.clone() {
         let state = Arc::clone(&pipeline_state);
         let engine_metrics = Arc::clone(&metrics);
@@ -678,7 +678,7 @@ fn scaling_components() -> Vec<ScalingComponent> {
     vec![ScalingComponent::new("buffer_depth", 1.0, 1.0)]
 }
 
-/// The share of the memory guard's limit the buffered bytes hold, 0 when it has no limit.
+/// The share of the memory guard's limit the process uses, 0 when it has no limit.
 fn buffer_depth(used: u64, limit: u64) -> f64 {
     if limit == 0 {
         return 0.0;

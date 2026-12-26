@@ -275,15 +275,7 @@ sources:
 
 Notes: `inspector` calls the Inspector v2 REST API (`inspector2`), and
 `health` is region-locked to `us-east-1` regardless of the configured
-`region`.
-
-`config` lists the account's Config rules with `DescribeConfigRules` and reads each one's evaluations with `GetComplianceDetailsByConfigRule`. A row is one evaluation: the resource, its `ComplianceType` and the times, with the rule under `ConfigRuleInfo`. That is the row Elastic's `aws.config` pipeline reads. The API has no time filter, so every tick lands the current result of every rule and resource, up to 100,000 results a rule. Past that the rest of the rule's results are left out of every tick: a warning names the rule and `dfe_fetcher_pages_truncated_total` counts it.
-
-A rule another AWS service made (`CreatedBy` is set, as Security Hub's are) is skipped, because AWS answers `AccessDeniedException` for its evaluations. A rule AWS rejects for any other reason, such as one deleted since the listing, is passed over with a warning and counted in `dfe_fetcher_lookups_refused_total`. The unit fails when AWS rejects every rule.
-
-`config` runs after the account's other services at 1 request a second, because AWS publishes no rate for `GetComplianceDetailsByConfigRule`. One tick takes at least a second for each rule, and an account can have 1,000. Read an account with many rules through its own `sources.rest` instance of the `aws` profile with a longer `interval_secs`, so the other services aren't held up.
-
-Raw resource configuration (`SelectResourceConfig`) isn't fetched. It can be a separate source later.
+`region`. [AWS Config Evaluations](#aws-config-evaluations) covers `config`.
 
 Elastic's CloudWatch metrics and AWS Health pipelines read fields Metricbeat builds (`aws.dimensions`, `aws.awshealth.end_time`). A `cloudwatch_metrics` or `health` row is AWS's own record, so those pipelines fill no field on it.
 
@@ -321,6 +313,41 @@ The vault secret must be JSON with these keys (PascalCase `AccessKeyId` /
   "secret_access_key": "wJalrXUtnFEMI..."
 }
 ```
+
+## AWS Config Evaluations
+
+`config` lists the account's Config rules with `DescribeConfigRules` and reads each one's evaluations with `GetComplianceDetailsByConfigRule`. A row is one evaluation: the resource, its `ComplianceType` and the times, with the rule under `ConfigRuleInfo`. That is the row Elastic's `aws.config` pipeline reads. The API has no time filter, so every tick lands the current result of every rule and resource, up to 100,000 results a rule. A rule with more fails the unit once the other rules are read: a warning names the rule and `dfe_fetcher_pages_truncated_total` counts it.
+
+A rule another AWS service made (`CreatedBy` is set, as Security Hub's are) is skipped, because AWS answers `AccessDeniedException` for its evaluations. A rule deleted since the listing (`NoSuchConfigRuleException`) is passed over with a warning and counted in `dfe_fetcher_lookups_refused_total`. Any other rejection fails the unit, because an expired credential and a denied action both leave the rules after it unread. So does a tick where every rule was deleted.
+
+`config` runs after the account's other services at 1 request a second, because AWS publishes no rate for `GetComplianceDetailsByConfigRule`. One tick takes at least a second for each rule and for each further 100 results. An account can have 1,000 rules. The other services wait for it and their next window covers the time it took. They arrive late but complete.
+
+To poll the other services at their usual interval, take `config` out of `sources.aws.services` and give it an instance of its own. An instance runs every service of the profile. Switch the others off:
+
+```yaml
+sources:
+  rest:
+    aws_config:
+      enabled: true
+      profile: aws
+      topic: "aws"
+      interval_secs: 21600
+      auth:
+        mode: sigv4
+        access_key_id: "env:AWS_ACCESS_KEY_ID"
+        secret_access_key: "env:AWS_SECRET_ACCESS_KEY"
+      vars: { region: "ap-southeast-2" }
+      units:
+        cloudtrail: { enabled: false }
+        guardduty: { enabled: false }
+        securityhub: { enabled: false }
+        cloudwatch_logs: { enabled: false }
+        cloudwatch_metrics: { enabled: false }
+        inspector: { enabled: false }
+        health: { enabled: false }
+```
+
+Raw resource configuration (`SelectResourceConfig`) isn't fetched. It can be a separate source later.
 
 ## Verification
 

@@ -123,7 +123,8 @@ sources:
     # filter: 'severity >= 70'  # hot-reloaded CEL expression
 ```
 
-As environment variables:
+As environment variables, over a config file that lists the services. No
+variable names one and a source with none listed fetches nothing:
 
 ```bash
 DFE_FETCHER_SOURCES__CROWDSTRIKE__ENABLED="true"

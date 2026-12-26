@@ -235,7 +235,7 @@ sources:
     enabled: false
     # Slack audit logs. Enterprise Grid only - the audit API isn't
     # available on Pro/Business+.
-    # token: ""                # xoxa-... or xoxb-... org-admin token with
+    # token: ""                # xoxp-... org-admin user token with
                                # `auditlogs:read` scope.
     # credential_secret: "vault:kv/data/slack:audit_token"
     services:
@@ -397,14 +397,14 @@ sources:
       #   # credential lacks s3:ListBucketMultipartUploads (default 300).
       #   # settle_secs: 300
       #   buckets:
-      #     - bucket: my-cloudtrail-bucket
+      #     - bucket: my-log-bucket
       #       prefixes:
-      #         - prefix: "AWSLogs/123456789012/CloudTrail/ap-southeast-2/"
+      #         - prefix: "AWSLogs/123456789012/WAFLogs/ap-southeast-2/"
       #           format: json_gz
-      #           source_tag: "aws_cloudtrail"
-      #           # topic: "cloudtrail"   # override the source-level topic
+      #           source_tag: "aws_waf"
+      #           # topic: "waf"          # override the source-level topic
       #         - prefix: "AWSLogs/123456789012/vpcflowlogs/"
-      #           format: json_gz
+      #           format: text_gz
       #           source_tag: "aws_vpc_flow"
 
   # ---------------------------------------------------------------------------
@@ -837,6 +837,8 @@ extractors:
 # A listener that can't bind stops the process at startup. A reload to one goes
 # back to the settings that last worked, unless it changed `auth_token` or
 # `allow_unauthenticated`: then the listener stays stopped and is tried again.
+# While a new `auth_token` can't be read, a listener with a token keeps that one
+# and a listener with none stops.
 # Off by default for two reasons. The listener counts as work, so turning it on
 # holds this fetcher out of idle whether or not anything ever posts to it. And
 # `/ingest/{source}/{topic}` takes its destination from the URL, so an enabled
@@ -990,7 +992,8 @@ version_check:
 # directory REQUIRES RESTART (cursor store created at startup).
 # default_window_hours is HOT-RELOADED. It caps how wide ONE tick's window can
 # be, so a source hours behind drains a span per tick instead of asking for the
-# whole backlog, and it is the lookback when no cursor exists.
+# whole backlog, and it is the lookback when no cursor exists. The time from one
+# tick to the next is the cap where that is longer.
 # Unset, the store falls back to the directory holding the config file.
 # A tick with no cursor stored, or no cursor store, is a cold start: it counts
 # in dfe_fetcher_cursor_cold_start_total{source}, and the first one per source
@@ -1016,8 +1019,9 @@ version_check:
 # =============================================================================
 # Served at /scaling/pressure on the metrics listener for an external
 # autoscaler to read. The chart declares none: the fetcher polls its providers
-# and does not scale out. The pressure is the buffered bytes as a percentage of
-# the memory guard's limit, and reads 0 while any default output is down. `enabled` and `memory_gate_threshold` are its only keys.
+# and does not scale out. The pressure is the process's memory as a percentage of
+# the memory guard's limit, and reads 0 while any default output is down. Leave
+# `runtime_feed` off: the fetcher feeds the pressure itself.
 scaling:
   enabled: true
   memory_gate_threshold: 0.8  # pressure jumps to 100 at this memory ratio

@@ -9,7 +9,7 @@
 # Object Store Setup for dfe-fetcher
 
 What a cloud administrator needs to configure so dfe-fetcher can read log
-objects (gzipped JSON-lines and similar) that cloud services drop into a
+objects (gzipped JSON lines, text and similar) that cloud services drop into a
 storage bucket.
 
 ## Overview
@@ -19,23 +19,31 @@ deliver them as objects into a bucket. The `object_store` source family
 polls bucket prefixes for new objects, decodes them (gzip aware), and
 emits one record per line. Typical feeds:
 
-- AWS CloudTrail -> S3
-- AWS VPC Flow Logs -> S3
-- AWS WAF logs -> S3
+- AWS WAF logs -> S3 (`json_gz`)
+- AWS GuardDuty findings export -> S3 (`json_gz`)
+- AWS VPC Flow Logs -> S3 (`text_gz`)
+
+CloudTrail's log files aren't one of them. Each is a single JSON document with its events in a `Records` array, which no format here splits. Read CloudTrail through the [`aws` source](aws.md).
 
 Each backend entry names its `provider`. The one provider is `s3`: SigV4-signed
 ListObjectsV2 + GetObject, tested live. It also works against S3-compatible
 stores (MinIO, Cloudflare R2, Backblaze B2) via `endpoint_override`. A `gcs` or
 `azure_blob` entry is an unknown provider and fails the config at load.
 
-The S3 backend runs on the shipped `object_store` profile (`crates/fetcher/profiles/object_store.yaml`), and the `sources.object_store` block below maps onto one instance of it at load, one unit per prefix. The highest `last_modified` (and key) a tick delivered is the prefix's checkpoint, committed once the prefix's whole tick is delivered, and the next listing starts there. So an object is read once while ticks succeed. A tick that fails partway, or a crash before the commit, commits nothing, and the next tick reads again the objects it had already delivered: delivery is at least once, so a consumer that counts records dedupes on `_dfe_fetcher_object.key`.
+dfe-fetcher only reads. It never writes, modifies, deletes, or lifecycles
+objects, buckets, or containers.
+
+## How a Prefix Is Read
+
+The S3 backend runs on the shipped `object_store` profile (`crates/fetcher/profiles/object_store.yaml`), and the `sources.object_store` block below maps onto one instance of it at load, one unit per prefix.
+
+The highest `last_modified` (and key) a tick delivered is the prefix's checkpoint, committed once the prefix's whole tick is delivered, and the next listing starts there. So an object is read once while ticks succeed.
+
+A tick that fails partway, or a crash before the commit, commits nothing, and the next tick reads again the objects it had already delivered: delivery is at least once. A consumer that counts records dedupes on the whole row, `_dfe_fetcher_object` included. The object's key alone won't do, because every record of the object has it. Two identical lines in one object then count once.
 
 A first tick, with no checkpoint, starts at the start of the scheduler's window: `cursor.default_window_hours` back (one hour by default, or one fetch interval if that is longer), so objects already older than that are never read. A rejected listing (401 or 403) fails that prefix's tick and the other prefixes still run. An object that keeps failing is retried per the profile's policy and then fails the prefix's tick, so the checkpoint never advances past it.
 
-Supported object formats: `json_gz`, `jsonl`, `json`, `xml`, `text_gz`, `text`. A field with JSON text in it lands as that text from the three JSON formats whatever `unwrap_nested_json` says, as CloudTrail and GuardDuty rows do from the API. Each tick walks the prefix's whole listing (1000 keys a page, at most 1000 pages, past which the unit fails and wants a narrower prefix) and reads at most 1000 objects, oldest first. The remainder waits for the next tick. One S3 backend per block: a second bucket account runs as a `sources.rest` instance of the `object_store` profile with its own key pair.
-
-dfe-fetcher only reads. It never writes, modifies, deletes, or lifecycles
-objects, buckets, or containers.
+Supported object formats: `json_gz`, `jsonl`, `json`, `xml`, `text_gz`, `text`. A field with JSON text in it lands as that text from the three JSON formats whatever `unwrap_nested_json` says. Each tick walks the prefix's whole listing (1000 keys a page, at most 1000 pages, past which the unit fails and wants a narrower prefix) and reads at most 1000 objects, oldest first. The remainder waits for the next tick. One S3 backend per block: a second bucket account runs as a `sources.rest` instance of the `object_store` profile with its own key pair.
 
 ## Prerequisites
 
@@ -88,10 +96,6 @@ prefix at it.
 
 1. Confirm (or enable) log delivery to the bucket. Common producers:
 
-   - CloudTrail to S3: create a trail with an S3 destination. See
-     <https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-create-a-trail-using-the-console-first-time.html>
-     Objects land under
-     `AWSLogs/<account-id>/CloudTrail/<region>/...` as gzipped JSON.
    - VPC Flow Logs to S3: publish flow logs to an S3 bucket. See
      <https://docs.aws.amazon.com/vpc/latest/userguide/flow-logs-s3.html>
    - AWS WAF logs to S3: enable logging on the web ACL with an S3
@@ -101,8 +105,10 @@ prefix at it.
 2. Note the exact key prefix each producer writes under. The prefix is
    what dfe-fetcher polls, and getting it wrong yields zero records.
 
-3. Note the object format. CloudTrail, VPC Flow Logs (parquet excluded),
-   and most native AWS feeds are gzipped JSON-lines -> use `json_gz`.
+3. Note the object format. WAF logs and GuardDuty exports are gzipped JSON
+   lines -> use `json_gz`. VPC Flow Logs are gzipped text, one flow a line with
+   a header line naming the fields -> use `text_gz`. Parquet flow logs aren't
+   read.
 
 4. Create the read-only IAM identity (see S3 manual setup below) and
    confirm it can list and read the prefix.
@@ -145,7 +151,7 @@ prefix at it.
    ```
 
    To restrict to a single prefix, narrow the `GetObject` resource to
-   `arn:aws:s3:::my-log-bucket/AWSLogs/123456789012/CloudTrail/*` and add
+   `arn:aws:s3:::my-log-bucket/AWSLogs/123456789012/vpcflowlogs/*` and add
    an `s3:prefix` condition to the `ListBucket` statement.
 
 3. Generate an access key:
@@ -177,12 +183,12 @@ sources:
         buckets:
           - bucket: "my-log-bucket"
             prefixes:
-              - prefix: "AWSLogs/123456789012/CloudTrail/ap-southeast-2/"
+              - prefix: "AWSLogs/123456789012/WAFLogs/ap-southeast-2/"
                 format: json_gz
-                source_tag: "aws_cloudtrail"
-                # topic: "cloudtrail"   # optional per-prefix topic override
+                source_tag: "aws_waf"
+                # topic: "waf"          # optional per-prefix topic override
               - prefix: "AWSLogs/123456789012/vpcflowlogs/"
-                format: json_gz
+                format: text_gz
                 source_tag: "aws_vpc_flow"
 ```
 
@@ -251,9 +257,9 @@ sources:
         buckets:
           - bucket: "my-log-bucket"
             prefixes:
-              - prefix: "AWSLogs/123456789012/CloudTrail/ap-southeast-2/"
+              - prefix: "AWSLogs/123456789012/WAFLogs/ap-southeast-2/"
                 format: json_gz
-                source_tag: "aws_cloudtrail"
+                source_tag: "aws_waf"
 ```
 
 The vault secret should contain JSON:
@@ -272,7 +278,7 @@ The keys `AccessKeyId` / `SecretAccessKey` (AWS casing) are also accepted.
 1. Confirm the IAM identity can list and read the prefix directly:
 
    ```bash
-   aws s3 ls s3://my-log-bucket/AWSLogs/123456789012/CloudTrail/ \
+   aws s3 ls s3://my-log-bucket/AWSLogs/123456789012/vpcflowlogs/ \
      --profile dfe-fetcher-s3-reader
    ```
 
@@ -322,8 +328,6 @@ your own cloud agreement.
   <https://docs.aws.amazon.com/AmazonS3/latest/userguide/example-bucket-policies.html>
 - AWS IAM example - read access to an S3 bucket:
   <https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_examples_s3_rw-bucket.html>
-- CloudTrail trail to S3:
-  <https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-create-a-trail-using-the-console-first-time.html>
 - VPC Flow Logs to S3:
   <https://docs.aws.amazon.com/vpc/latest/userguide/flow-logs-s3.html>
 - AWS WAF logging to S3:
