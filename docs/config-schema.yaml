@@ -8,8 +8,8 @@ description: |-
   The config file is re-read on SIGHUP, when the file changes, and every
   `config_reload_secs` when that is set. A reload that does not validate is
   refused and the running config kept, and an intake that cannot start on its
-  new settings goes back to its last working ones. Not every setting takes
-  effect without a restart.
+  new settings goes back to its last working ones, or stays stopped when its
+  credential or TLS changed. Not every setting takes effect without a restart.
 
   **Hot-reloaded:**
   - `scheduler.default_interval_secs`, `scheduler.jitter_percent`,

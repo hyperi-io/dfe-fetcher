@@ -212,7 +212,7 @@ What each mode guarantees its sender:
 
 At shutdown the extractors deliver what they hold for up to 20 s before the outputs close. A Vector or ingest listener that can't bind fails the process at startup. So does a container runtime that can't run for managed Vector. The pod restarts rather than stay Ready with a dead intake.
 
-A reload never stops the process. An intake that can't start on its new settings logs an error and goes back to its last working ones, and the sources and other intakes carry on. Where those fail too it stays stopped and is tried again every 30 s.
+A reload never stops the process. An intake that can't start on its new settings logs an error and goes back to its last working ones, and the sources and other intakes carry on. Where the reload changed its token, `allow_unauthenticated`, `listen_tls` or `allow_insecure_transport` it doesn't go back, because that would serve what the reload replaced. There, and where the last working ones fail too, it stays stopped and is tried again every 30 s.
 
 A scheduled container's `timeout_secs` bounds the whole run, stdout included. At the timeout the container is killed, again each second for up to 5 minutes while the runtime rejects the kill. After that the run fails with a warning that names the container it may leave. Stopping a container has the same limit, so a hung client can't keep a reload from starting the replacement.
 

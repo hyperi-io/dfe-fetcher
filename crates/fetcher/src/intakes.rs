@@ -108,13 +108,22 @@ impl Intakes {
     }
 
     /// [`Intakes::apply`] for a reload: an intake whose new settings cannot start
-    /// goes back to the ones it last ran on, and holds up no other. Returns
-    /// `false` when one is left stopped, which a later try may start.
+    /// goes back to the ones it last ran on, and holds up no other. One whose
+    /// credential or TLS changed is left stopped, so what the reload replaced is
+    /// never served again. Returns `false` when one is left stopped, which a
+    /// later try may start.
     async fn reload(&mut self, config: &Config) -> bool {
         let mut serving = true;
         if let Err(e) = self.apply_ingest(&config.ingest).await {
+            let access = |c: &IngestConfig| {
+                let token = c.auth_token.as_ref().map(|t| t.expose().to_owned());
+                (token, c.allow_unauthenticated)
+            };
             let back = match self.last_ingest.clone() {
-                Some(last) => self.apply_ingest(&last).await,
+                Some(last) if access(&last) == access(&config.ingest) => {
+                    self.apply_ingest(&last).await
+                }
+                Some(_) => Err(anyhow::anyhow!("the reload changed who may send")),
                 None => Err(anyhow::anyhow!("it has not run yet")),
             };
             serving &= gone_back("ingest listener", &e, back);
@@ -123,8 +132,14 @@ impl Intakes {
             error!(error = %e, "the reloaded container extractors cannot be read, so they are unchanged");
         }
         if let Err(e) = self.apply_vector(&config.extractors.vector).await {
+            let access = |c: &VectorExtractorConfig| {
+                fingerprint(&(&c.listen_tls, c.allow_insecure_transport)).ok()
+            };
             let back = match self.last_vector.clone() {
-                Some(last) => self.apply_vector(&last).await,
+                Some(last) if access(&last) == access(&config.extractors.vector) => {
+                    self.apply_vector(&last).await
+                }
+                Some(_) => Err(anyhow::anyhow!("the reload changed its TLS")),
                 None => Err(anyhow::anyhow!("it has not run yet")),
             };
             serving &= gone_back("Vector extractor", &e, back);
@@ -360,7 +375,7 @@ fn gone_back(intake: &str, refused: &anyhow::Error, back: anyhow::Result<()>) ->
                 error = %refused,
                 previous = %e,
                 retry_secs = RELOAD_RETRY.as_secs(),
-                "the reloaded {intake} cannot start, nor can its previous settings, so it is stopped"
+                "the reloaded {intake} cannot start and its previous settings are not used, so it is stopped"
             );
             return false;
         }
@@ -872,6 +887,65 @@ exit 0
 
             shutdown.cancel();
             watch.await.unwrap().unwrap();
+        }
+    }
+
+    /// A reload that changes who may send, or whether the traffic is encrypted,
+    /// and cannot start leaves the intake stopped until one can.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reload_that_changes_access_and_cannot_start_stays_stopped() {
+        type Change = fn(&mut Config);
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = holder.local_addr().unwrap().to_string();
+        let cases: [(&str, bool, Change); 4] = [
+            ("token", true, |c| {
+                c.ingest.auth_token = Some(SensitiveString::from("rotated"));
+            }),
+            ("closed to a caller with no token", true, |c| {
+                c.ingest.allow_unauthenticated = false;
+            }),
+            ("TLS", false, |c| {
+                c.extractors.vector.listen_tls = serde_json::from_value(serde_json::json!({
+                    "cert_file": "/none.crt", "key_file": "/none.key"
+                }))
+                .ok();
+            }),
+            ("cleartext", false, |c| {
+                c.extractors.vector.allow_insecure_transport = false;
+            }),
+        ];
+        for (case, ingest, change) in cases {
+            let address = free_address();
+            let mut config = Config::default();
+            config.ingest.enabled = ingest;
+            config.ingest.bind_address.clone_from(&address);
+            config.ingest.auth_token = Some(SensitiveString::from("first"));
+            config.ingest.allow_unauthenticated = true;
+            let vector = &mut config.extractors.vector;
+            vector.enabled = !ingest;
+            vector.grpc_bind_address.clone_from(&address);
+            vector.allow_insecure_transport = true;
+            let (mut intakes, shutdown) = intakes(&config);
+            intakes.apply(&config).await.unwrap();
+            assert!(listening(&address), "{case}");
+
+            let mut next = config.clone();
+            change(&mut next);
+            let moved = next.clone();
+            next.ingest.bind_address.clone_from(&held);
+            next.extractors.vector.grpc_bind_address.clone_from(&held);
+            for attempt in ["reload", "retry"] {
+                assert!(!intakes.reload(&next).await, "{case}: {attempt}");
+                assert!(!listening(&address), "{case}: {attempt}");
+            }
+
+            // TLS has no certificate to start on, so there the old config is
+            // what a later reload brings.
+            let good = if case == "TLS" { config } else { moved };
+            assert!(intakes.reload(&good).await, "{case}: a later one starts");
+            assert!(listening(&address), "{case}");
+            shutdown.cancel();
+            intakes.close().await.unwrap();
         }
     }
 }
