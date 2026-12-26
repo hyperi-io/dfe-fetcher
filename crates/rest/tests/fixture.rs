@@ -60,12 +60,12 @@ fn shape(fixture: &common::Fixture, profile_yaml: &str, instance_yaml: &str) -> 
     .unwrap_or_else(|e| panic!("bind failed: {e}"))
 }
 
-/// Every row of one unit's tick, marks included.
-async fn fetch_rows(
+/// The rows one unit's tick yields, marks included, and what ended it early.
+async fn read_rows(
     shape: &RestShape,
     unit: &str,
     window: Option<&FetchWindow>,
-) -> Result<Vec<Row>, Error> {
+) -> (Vec<Row>, Option<Error>) {
     let spec = shape
         .units()
         .iter()
@@ -81,9 +81,24 @@ async fn fetch_rows(
     let mut rows = shape.rows(tick);
     let mut out = Vec::new();
     while let Some(row) = rows.next().await {
-        out.push(row?);
+        match row {
+            Ok(row) => out.push(row),
+            Err(e) => return (out, Some(e)),
+        }
     }
-    Ok(out)
+    (out, None)
+}
+
+/// Every row of one unit's tick, marks included.
+async fn fetch_rows(
+    shape: &RestShape,
+    unit: &str,
+    window: Option<&FetchWindow>,
+) -> Result<Vec<Row>, Error> {
+    match read_rows(shape, unit, window).await {
+        (rows, None) => Ok(rows),
+        (_, Some(e)) => Err(e),
+    }
 }
 
 async fn fetch(
@@ -302,7 +317,7 @@ async fn the_page_ceiling_fails_a_windowed_unit_and_a_dump() {
         .await
         .expect_err("three pages under a ceiling of two");
     assert!(
-        matches!(err, Error::PageCeiling { ref unit, ceiling: "max_pages", limit: 2 } if unit == "events"),
+        matches!(err, Error::PageCeiling { ref unit, ceiling: "max_pages", limit: 2, windowed: true } if unit == "events"),
         "{err}"
     );
     assert_eq!(err.api_error_code(), "page_ceiling");
@@ -316,7 +331,7 @@ async fn the_page_ceiling_fails_a_windowed_unit_and_a_dump() {
         .await
         .expect_err("a dump with a page past the ceiling is not a complete snapshot");
     assert!(
-        matches!(err, Error::PageCeiling { ref unit, ceiling: "max_pages", limit: 2 } if unit == "store"),
+        matches!(err, Error::PageCeiling { ref unit, ceiling: "max_pages", limit: 2, windowed: false } if unit == "store"),
         "{err}"
     );
 }
@@ -348,7 +363,7 @@ async fn a_manifest_item_cap_fails_a_windowed_unit_and_a_dump_rather_than_skip_i
             .await
             .expect_err("four items listed under a cap of two");
         assert!(
-            matches!(err, Error::PageCeiling { unit: ref u, ceiling: "max_items", limit: 2 } if u == unit),
+            matches!(err, Error::PageCeiling { unit: ref u, ceiling: "max_items", limit: 2, .. } if u == unit),
             "{unit}: {err}"
         );
     }
@@ -2276,20 +2291,36 @@ impl tracing::Subscriber for Warnings {
 }
 
 /// A lookup cut at its page ceiling on a unit that reads no window warns once
-/// a batch, naming it. A unit that reads one can't pass over a refused lookup,
-/// because its next window starts past the rows.
+/// a batch, naming it, and fails the unit once every batch is read. A unit that
+/// reads one can't pass over a refused lookup, because its next window starts
+/// past the rows.
 #[tokio::test]
-async fn a_lookup_cut_at_its_page_ceiling_warns_by_name() {
+async fn a_lookup_cut_at_its_page_ceiling_fails_after_the_other_batches() {
     let warnings = Warnings::default();
     let _guard = tracing::subscriber::set_default(warnings.clone());
     let fx = common::start().await;
     let p = format!(
-        "{PLAIN}retry: {{ retry_non_idempotent: true }}\nvars: {{ stat: Maximum }}\nendpoints:\n  - unit: metrics\n    method: POST\n    path: /metrics/list\n    body: {{ Namespace: AWS/EC2 }}\n    rows: {{ decoder: json_at, at: /Metrics }}\n    construct:\n      lookup:\n        batch: 1\n        request:\n          path: /metrics/data\n          body: {{ MetricDataQueries: \"{{{{ ids }}}}\" }}\n        rows: {{ decoder: document, builder: cloudwatch_metrics }}\n        paginate: {{ strategy: cursor, from: \"body:/NextToken\", into: \"body:/NextToken\" }}\n        max_pages: 1\n        skip_refused: \"{{{{ ids[0].MetricName }}}}\"\n"
+        "{PLAIN}retry: {{ retry_non_idempotent: true }}\nvars: {{ stat: Maximum }}\nendpoints:\n  - unit: metrics\n    method: POST\n    path: /metrics/list\n    body: {{ Namespace: AWS/EC2 }}\n    rows: {{ decoder: json_at, at: /Metrics }}\n    construct:\n      lookup:\n        batch: 1\n        request:\n          path: /metrics/data\n          body: {{ MetricDataQueries: \"{{{{ ids }}}}\" }}\n        rows: {{ decoder: document, builder: cloudwatch_metrics }}\n        paginate: {{ strategy: cursor, from: \"body:/NextToken\", into: \"body:/NextToken\" }}\n        max_pages: 1\n        skip_refused: {{ status: 404, body_contains: gone, name: \"{{{{ ids[0].MetricName }}}}\" }}\n"
     );
     let i = "profile: x\ntopic: t\nauth: { mode: none }\n";
     let s = shape(&fx, &p, i);
-    let rows = fetch(&s, "metrics", None).await.unwrap();
+    let (rows, error) = read_rows(&s, "metrics", None).await;
+    let rows: Vec<Value> = rows
+        .iter()
+        .map(|row| serde_json::from_slice(&row.payload).unwrap())
+        .collect();
     assert_eq!(rows.len(), 2, "the first page of each metric: {rows:?}");
+    let ceiling = Error::PageCeiling {
+        unit: "metrics".to_owned(),
+        ceiling: "max_pages",
+        limit: 1,
+        windowed: false,
+    };
+    assert_eq!(
+        error.map(|e| e.to_string()),
+        Some(ceiling.to_string()),
+        "no narrower window holds fewer of them"
+    );
     assert_eq!(fx.requests_to("/metrics/data").len(), 2);
     let warned = warnings.0.lock().unwrap().clone();
     assert_eq!(warned.len(), 2, "{warned:?}");

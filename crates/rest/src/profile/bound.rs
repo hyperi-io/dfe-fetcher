@@ -299,9 +299,29 @@ pub struct BoundLookup {
     pub pager: Pager,
     /// Page ceiling per batch.
     pub max_pages: u32,
-    /// The name of a batch in the log, on a lookup that passes over one the
-    /// provider refuses.
-    pub skip_refused: Option<Template>,
+    /// The refusal the lookup passes over.
+    pub skip_refused: Option<SkipRefused>,
+}
+
+/// The one refusal a lookup passes over.
+#[derive(Debug)]
+pub struct SkipRefused {
+    status: u16,
+    body_contains: String,
+    /// The name of a batch in the log.
+    pub name: Template,
+}
+
+impl SkipRefused {
+    /// Whether `error` is that refusal. A throttle never is.
+    #[must_use]
+    pub fn matches(&self, error: &Error) -> bool {
+        matches!(
+            error,
+            Error::Api { status, text, throttled: false }
+                if *status == self.status && text.contains(&self.body_contains)
+        )
+    }
 }
 
 /// The health-check request with its templates compiled.
@@ -661,10 +681,18 @@ fn bind_endpoint(
                 max_pages: spec.max_pages.unwrap_or(super::DEFAULT_MAX_PAGES),
                 skip_refused: spec
                     .skip_refused
-                    .as_deref()
-                    .map(Template::compile)
-                    .transpose()
-                    .map_err(|e| Error::Config(format!("{}: {e}", lat("skip_refused"))))?,
+                    .as_ref()
+                    .map(|refusal| {
+                        let name = Template::compile(&refusal.name).map_err(|e| {
+                            Error::Config(format!("{}: {e}", lat("skip_refused.name")))
+                        })?;
+                        Ok::<_, Error>(SkipRefused {
+                            status: refusal.status,
+                            body_contains: refusal.body_contains.clone(),
+                            name,
+                        })
+                    })
+                    .transpose()?,
             })
         }
         (None, Some(spec)) => {

@@ -86,9 +86,9 @@ pub enum Error {
     },
 
     /// A unit that must read every page -- one that reads the window, a
-    /// dump, a listing -- hit its page or item ceiling with rows still
-    /// unread. The unit's run fails so nothing is committed past them, and a
-    /// windowed run is read again in narrower halves.
+    /// dump, a listing, a lookup -- hit its page or item ceiling with rows
+    /// still unread. The unit's run fails so nothing is committed past them,
+    /// and a windowed run is read again in narrower halves.
     #[error(
         "unit `{unit}` hit {ceiling} ({limit}) with rows still unread; raise {ceiling}, shorten the window or narrow the store"
     )]
@@ -99,6 +99,9 @@ pub enum Error {
         ceiling: &'static str,
         /// Its value.
         limit: u32,
+        /// Whether the unit reads the window, so a narrower one holds fewer
+        /// rows.
+        windowed: bool,
     },
 
     /// One item of a per-item unit failed, named so the driver can close the
@@ -325,6 +328,7 @@ mod tests {
             unit: "sign_ins".into(),
             ceiling: "max_pages",
             limit: 10,
+            windowed: true,
         };
         assert_eq!(ceiling.api_error_code(), "page_ceiling");
         assert!(ceiling.to_string().contains("max_pages (10)"), "{ceiling}");

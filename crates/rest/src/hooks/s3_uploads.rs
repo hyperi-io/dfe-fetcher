@@ -107,6 +107,7 @@ pub async fn horizon<P: ListingPages>(
                     unit: unit.to_owned(),
                     ceiling: "max_pages",
                     limit: max_pages,
+                    windowed: false,
                 });
             }
             Some(next) => marker = Some(next),

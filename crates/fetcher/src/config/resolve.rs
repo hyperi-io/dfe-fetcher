@@ -36,6 +36,16 @@ use scalo::secrets::{CredentialError, resolve};
 ///
 /// Returns [`CredentialError`] when an `env:` or `vault:` spec cannot be resolved.
 pub async fn resolve_config_specs(config: &mut Config) -> Result<(), CredentialError> {
+    resolve_source_specs(config).await?;
+    resolve_ingest_specs(&mut config.ingest).await
+}
+
+/// Resolve the specs of the scheduled sources, which need no other section's.
+///
+/// # Errors
+///
+/// [`CredentialError`] when a spec does not resolve.
+pub async fn resolve_source_specs(config: &mut Config) -> Result<(), CredentialError> {
     let aws = &mut config.sources.aws;
     if aws.enabled {
         aws.region = resolve(&aws.region).await?;
@@ -49,9 +59,6 @@ pub async fn resolve_config_specs(config: &mut Config) -> Result<(), CredentialE
             resolve_opt(&mut conn.assume_role_arn).await?;
         }
     }
-    // Unresolved, a `vault:`/`env:` spec here becomes the literal bearer token
-    // the server accepts -- an auth setting that reads as configured and is not.
-    resolve_ingest_specs(&mut config.ingest).await?;
     // The identity fields are not secrets, but they are specs: unresolved they
     // reach the provider as literal text and come back as a bad tenant or
     // project rather than as a configuration error.
@@ -163,6 +170,9 @@ async fn resolve_opt(field: &mut Option<String>) -> Result<(), CredentialError> 
 }
 
 /// Resolve the ingest listener's specs, when it is enabled.
+///
+/// Unresolved, a `vault:`/`env:` spec here becomes the literal bearer token the
+/// server accepts: an auth setting that reads as configured and is not.
 ///
 /// # Errors
 ///

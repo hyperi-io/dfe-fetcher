@@ -222,6 +222,7 @@ impl Lister {
                         unit: unit.to_owned(),
                         ceiling: "max_pages",
                         limit: max_pages,
+                        windowed: false,
                     });
                 }
                 Some(token) => continuation = Some(token),
@@ -492,7 +493,7 @@ mod tests {
                 .await
                 .expect_err("a listing cut at the ceiling is refused");
             assert!(
-                matches!(&err, Error::PageCeiling { unit, ceiling: "max_pages", limit } if unit == "json_gz" && *limit == max_pages),
+                matches!(&err, Error::PageCeiling { unit, ceiling: "max_pages", limit, .. } if unit == "json_gz" && *limit == max_pages),
                 "{err:?}"
             );
             assert_eq!(

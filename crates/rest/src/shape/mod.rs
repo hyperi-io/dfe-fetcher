@@ -943,12 +943,6 @@ fn drop_empty_query(url: &mut reqwest::Url) {
     }
 }
 
-/// Whether the provider refused the request itself, not its rate or its
-/// credential.
-fn is_refusal(e: &Error) -> bool {
-    !matches!(e, Error::Api { status: 401, .. }) && e.api_error_code() == "4xx"
-}
-
 /// The id a first-stage row carries: the row itself when it is a JSON
 /// scalar, else the value at `id_at`.
 fn row_id(payload: &[u8], id_at: Option<&str>) -> Result<Value> {
@@ -1058,9 +1052,9 @@ impl<'a> LookupBatch<'a> {
         let mut mark = None;
         let mut fields = Vec::with_capacity(lookup.item_fields.len());
         let name = match &lookup.skip_refused {
-            Some(name) => {
+            Some(refusal) => {
                 ctx.set("ids", Value::Array(ids.clone()));
-                Some(name.render(&ctx)?)
+                Some(refusal.name.render(&ctx)?)
             }
             None => None,
         };
@@ -1103,6 +1097,14 @@ impl<'a> LookupBatch<'a> {
             name,
             bytes,
         })
+    }
+
+    /// Whether `error` is the refusal the lookup passes over.
+    fn passes_over(&self, error: &Error) -> bool {
+        self.lookup
+            .skip_refused
+            .as_ref()
+            .is_some_and(|refusal| refusal.matches(error))
     }
 
     /// The batch's name for a log line, bounded.
@@ -1202,6 +1204,9 @@ struct Tick<'a> {
     /// The rows of the current key, held for the fold.
     folding: Vec<Bytes>,
     lookups: Lookups,
+    /// The first ceiling that left rows of a lookup unit unread, which fails
+    /// the tick once the rest is read.
+    cut: Option<Error>,
     finished: bool,
     records: metrics::Counter,
     bytes: metrics::Counter,
@@ -1258,8 +1263,8 @@ impl<'a> Tick<'a> {
 
     /// Ask for `page` of `batch`, which is then the batch in flight.
     ///
-    /// A provider's refusal of one batch is counted, logged and passed over
-    /// where the lookup says so (`skip_refused`).
+    /// The one refusal the lookup names (`skip_refused`) is counted, logged and
+    /// passed over.
     ///
     /// # Errors
     ///
@@ -1272,7 +1277,7 @@ impl<'a> Tick<'a> {
                 self.lookup_page = Some(page);
                 Ok(())
             }
-            Err(e) if batch.name.is_some() && is_refusal(&e) => {
+            Err(e) if batch.passes_over(&e) => {
                 let source = &self.shape.bound.connection_id;
                 let unit = &self.endpoint.unit.name;
                 metrics::counter!(metric_names::LOOKUPS_REFUSED_TOTAL, "source" => source.clone(), "unit" => unit.to_string()).increment(1);
@@ -1350,6 +1355,7 @@ impl<'a> Tick<'a> {
                     unit: unit.to_string(),
                     ceiling: "max_items",
                     limit: max,
+                    windowed: self.endpoint.windowed,
                 });
             }
             // A unit that reads no window and is no marked lister lists the
@@ -1491,10 +1497,13 @@ impl<'a> Tick<'a> {
     /// so the driver reads it again in narrower halves rather than skipping
     /// them, and the scheduler moves the unit on only once it has read the
     /// whole window. A dump fails too, so its snapshot never closes on part of the
-    /// store. A unit that reads no window is the provider's current state
-    /// and is cut short, with a warning when the page is of a lookup `batch`.
+    /// store. A lookup unit that reads no window has no later tick to read the
+    /// rows on, so the ceiling is kept in `cut` and fails the tick once the
+    /// other batches are read. A resumed listing goes on from its mark on the
+    /// next tick. Any other unit is the provider's current state. Both are cut
+    /// short with a warning.
     fn advance(
-        &self,
+        &mut self,
         stage: Stage<'a>,
         page: &Page<'a>,
         batch: Option<&LookupBatch<'a>>,
@@ -1523,22 +1532,29 @@ impl<'a> Tick<'a> {
                         unit: unit.to_string(),
                         ceiling: "max_pages",
                         limit: stage.max_pages,
+                        windowed: self.endpoint.windowed,
                     });
                 }
-                if let Some(batch) = batch {
+                if self.endpoint.lookup.as_ref().is_some_and(|l| !l.resume) {
                     tracing::warn!(
                         source,
                         unit = %unit,
-                        lookup = %batch.logged_name(),
+                        lookup = %batch.map(LookupBatch::logged_name).unwrap_or_default(),
                         max_pages = stage.max_pages,
-                        "page ceiling reached on a lookup; the rest of its rows are cut from this tick"
+                        "page ceiling reached with rows unfetched; the unit fails once the rest is read"
                     );
+                    self.cut.get_or_insert_with(|| Error::PageCeiling {
+                        unit: unit.to_string(),
+                        ceiling: "max_pages",
+                        limit: stage.max_pages,
+                        windowed: false,
+                    });
                 } else {
-                    tracing::debug!(
+                    tracing::warn!(
                         source,
                         unit = %unit,
                         max_pages = stage.max_pages,
-                        "page ceiling reached; the rest of the current state is cut from this tick"
+                        "page ceiling reached; the rest is left out of this tick"
                     );
                 }
                 Ok(None)
@@ -1709,6 +1725,9 @@ impl<'a> Tick<'a> {
                         {
                             return Some(self.fail(e));
                         }
+                        if let Some(e) = self.cut.take() {
+                            return Some(self.fail(e));
+                        }
                         self.finished = true;
                         return None;
                     }
@@ -1828,6 +1847,7 @@ impl RowSource for RestShape {
             skipped_named: Vec::new(),
             folding: Vec::new(),
             lookups: Lookups::Unasked,
+            cut: None,
             finished: false,
             records: metrics::counter!(metric_names::RECORDS_FETCHED_TOTAL, "source" => source.clone()),
             bytes: metrics::counter!(metric_names::BYTES_FETCHED_TOTAL, "source" => source),

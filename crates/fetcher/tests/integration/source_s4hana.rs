@@ -360,7 +360,7 @@ async fn an_extra_filter_is_joined_with_and_and_an_empty_sap_client_is_left_out(
 }
 
 #[tokio::test]
-async fn an_instance_without_a_key_field_does_not_bind() {
+async fn an_instance_without_a_key_field_fails_before_its_first_request() {
     let (base_url, seen) = start(None).await;
 
     let err = tick_with_vars(&base_url, "", BASIC).await.unwrap_err();

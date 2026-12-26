@@ -1678,15 +1678,27 @@ pub struct LookupSpec {
     pub rows: RowsSpec,
     /// Pagination of one batch's response; one page when unset.
     pub paginate: Option<PaginateSpec>,
-    /// Page ceiling per batch. Past it the batch's other rows are cut from the
-    /// tick with a warning, or the unit fails when it reads a window.
+    /// Page ceiling per batch. A batch with pages past it fails the unit: at
+    /// once when it reads a window or is a dump, else after the other batches
+    /// are read.
     pub max_pages: Option<u32>,
-    /// Pass over a batch the provider refuses (a 4xx other than a 401, a
-    /// timeout or a throttle) rather than failing the unit. The value is a
-    /// template over `ids` for the name the warning gives. Needs a `batch` of
-    /// 1 and a unit that reads no window. The unit still fails when every
-    /// batch is refused.
-    pub skip_refused: Option<String>,
+    /// The one refusal passed over rather than failing the unit, as of an item
+    /// deleted since the listing. Needs a `batch` of 1 and a unit that reads no
+    /// window and is no dump. The unit still fails when every batch is refused.
+    pub skip_refused: Option<SkipRefusedSpec>,
+}
+
+/// The provider's answer for an item that is gone, which its status alone does
+/// not tell from a credential the provider no longer takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SkipRefusedSpec {
+    /// The status the refusal carries.
+    pub status: u16,
+    /// The provider's error code, or other text only this refusal has.
+    pub body_contains: String,
+    /// A template over `ids` for the name the warning gives the item.
+    pub name: String,
 }
 
 impl Default for LookupSpec {
@@ -3218,8 +3230,14 @@ fn construct_issues(field: &str, construct: &ConstructSpec) -> Vec<Issue> {
                 issues.push(Issue::new(lat("batch"), "must be 1 with `skip_refused`"));
             }
         }
-        if let Some(name) = &lookup.skip_refused {
-            issues.extend(template_issue(&lat("skip_refused"), name));
+        if let Some(refusal) = &lookup.skip_refused {
+            issues.extend(template_issue(&lat("skip_refused.name"), &refusal.name));
+            if refusal.body_contains.trim().is_empty() {
+                issues.push(Issue::new(
+                    lat("skip_refused.body_contains"),
+                    "must name the refusal: with no text every refusal is passed over",
+                ));
+            }
         }
     }
     if let Some(manifest) = &construct.manifest {
@@ -5301,7 +5319,7 @@ endpoints:
         );
         // Both read the one id a batch of one holds.
         for one_id in [
-            "        skip_refused: \"{{ ids[0] }}\"\n",
+            "        skip_refused: { status: 404, body_contains: NotFound, name: \"{{ ids[0] }}\" }\n",
             "        rows: { decoder: json_at, at: /resources, builder: config_evaluation }\n",
         ] {
             for (batch, taken) in [("batch: 1", true), ("batch: 2", false)] {
@@ -5321,6 +5339,17 @@ endpoints:
                 );
             }
         }
+        let any_refusal = format!(
+            "{}        skip_refused: {{ status: 404, body_contains: \"\", name: x }}\n",
+            yaml.replace("batch: 1000", "batch: 1")
+        );
+        let issues = parse(&any_refusal).validate();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.field.ends_with("skip_refused.body_contains")),
+            "{issues:?}"
+        );
         let no_path = parse(&yaml.replace("path: /alerts/entities/alerts/v2, ", ""));
         assert!(
             no_path

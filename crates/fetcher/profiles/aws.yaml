@@ -223,4 +223,9 @@ endpoints:
         # 100,000 resources a rule.
         max_pages: 1000
         # A rule deleted since the listing must not hold the ones after it.
-        skip_refused: "{{ ids[0].ConfigRuleName }}"
+        # AWS answers 400 for an expired credential too, so the code tells them
+        # apart.
+        skip_refused:
+          status: 400
+          body_contains: NoSuchConfigRuleException
+          name: "{{ ids[0].ConfigRuleName }}"

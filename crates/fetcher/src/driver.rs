@@ -1012,7 +1012,10 @@ impl Driver {
                 Err(e) => {
                     let ceiling = matches!(
                         e,
-                        Error::Framework(dfe_fetcher_core::Error::PageCeiling { .. })
+                        Error::Framework(dfe_fetcher_core::Error::PageCeiling {
+                            windowed: true,
+                            ..
+                        })
                     );
                     let Some((earlier, later)) = span.as_ref().filter(|_| ceiling).and_then(halve)
                     else {

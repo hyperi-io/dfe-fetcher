@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 
-use crate::config::resolve::resolve_config_specs;
+use crate::config::resolve::resolve_source_specs;
 use crate::config::{Config, MissingCursor, SchedulerConfig, SharedConfig};
 use crate::cursor::{CursorStore, CursorValue};
 use crate::driver::Driver;
@@ -182,10 +182,10 @@ impl RunningSources {
 /// `default_window_hours` from `SharedConfig` on every tick so that
 /// config hot-reloads take effect without a pod restart.
 ///
-/// A tick's window is never wider than `default_window_hours`, and a tick
-/// that fails is retried over the width that failed, so a source catching up
-/// after an outage drains in bounded steps instead of asking for everything
-/// at once.
+/// A tick's window is never wider than `default_window_hours`, or than the
+/// time from one tick to the next where that is longer, and a tick that fails
+/// is retried over the width that failed, so a source catching up after an
+/// outage drains in bounded steps instead of asking for everything at once.
 #[derive(Clone)]
 pub struct Scheduler {
     shared_config: SharedConfig,
@@ -276,13 +276,15 @@ impl Scheduler {
             // respawns only a source whose settings changed, so a frozen window
             // survives one.
             let mut failed: BTreeMap<Arc<str>, UnitWindow> = BTreeMap::new();
+            let mut last_tick = Duration::ZERO;
 
             loop {
                 // Compute interval from CURRENT config (hot-reloaded)
                 let config = shared_config.get();
                 let base_secs = source_interval.unwrap_or(config.scheduler.default_interval_secs);
                 let jitter = calculate_jitter(base_secs, config.scheduler.jitter_percent);
-                let max_span = max_window_span(config.cursor.default_window_hours, base_secs);
+                let cadence = Duration::from_secs(base_secs).saturating_add(last_tick);
+                let max_span = max_window_span(config.cursor.default_window_hours, cadence);
 
                 // Wait for pipeline readiness (backpressure stall)
                 while !is_ready() {
@@ -360,9 +362,10 @@ impl Scheduler {
                     "Fetch started"
                 );
 
-                let fetch_start = std::time::Instant::now();
+                let fetch_start = tokio::time::Instant::now();
                 let window_of = |unit: &UnitSpec| Some(windows.get(&unit.name)?.window.clone());
                 let outcome = permit.run(Box::pin(driver.run_units(window_of))).await;
+                last_tick = fetch_start.elapsed();
                 let report = &outcome.report;
                 match &outcome.error {
                     None => {
@@ -730,7 +733,7 @@ impl<F: SourceFactory> SourceSet<F> {
     /// startup.
     async fn sync(&self) -> Result<(), CredentialError> {
         let mut config = self.scheduler.shared_config.get();
-        resolve_config_specs(&mut config).await?;
+        resolve_source_specs(&mut config).await?;
         match self.factory.plan(&config) {
             Ok(planned) => self.reconcile(planned).await,
             Err(e) => {
@@ -795,13 +798,13 @@ fn calculate_jitter(base_secs: u64, jitter_percent: u8) -> u64 {
     fastrand::u64(0..max_jitter)
 }
 
-/// The widest span one tick may fetch, floored at the fetch interval: a
-/// deployment whose interval is longer than its window would otherwise
-/// advance its cursor by less than one interval per tick and fall
-/// permanently behind.
-fn max_window_span(window_hours: u64, interval_secs: u64) -> chrono::Duration {
+/// The widest span one tick may fetch, floored at `cadence`, the time from one
+/// tick to the next: an interval longer than the window, or a tick one slow unit
+/// holds for hours, would otherwise advance the cursor by less than the time
+/// that passes and leave every unit permanently behind.
+fn max_window_span(window_hours: u64, cadence: Duration) -> chrono::Duration {
     let hours = i64::try_from(window_hours).unwrap_or(i64::MAX);
-    let secs = i64::try_from(interval_secs).unwrap_or(i64::MAX);
+    let secs = i64::try_from(cadence.as_secs()).unwrap_or(i64::MAX);
     chrono::Duration::try_hours(hours)
         .unwrap_or(chrono::Duration::MAX)
         .max(chrono::Duration::try_seconds(secs).unwrap_or(chrono::Duration::MAX))
@@ -1089,6 +1092,7 @@ mod tests {
         ticks: Arc<AtomicU64>,
         fail_ticks: u64,
         delay: Duration,
+        takes: Duration,
     }
 
     impl RowSource for Recording {
@@ -1117,7 +1121,10 @@ mod tests {
                 })
                 .boxed();
             }
-            futures::stream::empty().boxed()
+            let slow = tokio::time::sleep(self.takes);
+            futures::stream::once(slow)
+                .filter_map(|()| async { None })
+                .boxed()
         }
         fn probe(&self) -> BoxFuture<'_, dfe_fetcher_core::Result<()>> {
             Box::pin(async { Ok(()) })
@@ -1163,6 +1170,7 @@ mod tests {
                         unit: "dense".into(),
                         ceiling: "max_pages",
                         limit: 200,
+                        windowed: true,
                     })
                 })
                 .boxed();
@@ -1297,6 +1305,7 @@ mod tests {
                 ticks: Arc::new(AtomicU64::new(0)),
                 fail_ticks,
                 delay,
+                takes: Duration::ZERO,
             }),
         )
     }
@@ -2288,7 +2297,8 @@ mod tests {
     /// A reload has the effect a restart on the reloaded config would: an
     /// added source starts, a removed one stops and frees its driver, a
     /// changed one is rebuilt from its new settings, and an unchanged one
-    /// keeps its task. Every reload is planned from its specs resolved.
+    /// keeps its task. Every reload is planned from its specs resolved, and an
+    /// ingest token that does not resolve holds up no source.
     #[tokio::test]
     #[allow(unsafe_code)]
     async fn a_reload_starts_stops_and_rebuilds_sources_as_a_restart_would() {
@@ -2359,6 +2369,9 @@ mod tests {
             let mut reloaded = config_with(after);
             reloaded.sources.aws.enabled = true;
             reloaded.sources.aws.region = "env:DFE_FETCHER_TEST_RELOAD_REGION".into();
+            reloaded.ingest.enabled = true;
+            reloaded.ingest.auth_token =
+                Some("env:DFE_FETCHER_TEST_NO_SUCH_TOKEN".to_owned().into());
             shared.update(reloaded);
             run_for(10).await;
 
@@ -2728,6 +2741,58 @@ mod tests {
 
         let windows = seen.lock().unwrap().clone();
         (windows, store)
+    }
+
+    /// A tick that outlasts the window cap is followed by a window as wide as
+    /// the time it took, so the units beside a slow one never fall behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_window_covers_the_time_a_long_tick_took() {
+        let mut cfg = test_config_no_jitter();
+        cfg.scheduler.default_interval_secs = 1;
+        cfg.cursor.default_window_hours = 1;
+        let shared = SharedConfig::new(cfg.clone());
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(
+            crate::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap()).unwrap(),
+        );
+        let behind = Utc::now() - chrono::Duration::hours(12);
+        seed_cursor(&store, "test.recording", behind).await;
+        let scheduler = Scheduler::new(
+            &cfg.scheduler,
+            shared.clone(),
+            Some(Arc::clone(&store) as Arc<dyn CursorStore>),
+            "test".into(),
+        );
+        let metrics = Arc::new(Metrics::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let driver = driver_over(
+            &shared,
+            &metrics,
+            "recording",
+            Box::new(Recording {
+                units: vec![UnitSpec::new("unit", UnitShape::Incremental, "t")],
+                seen: Arc::clone(&seen),
+                ticks: Arc::new(AtomicU64::new(0)),
+                fail_ticks: 0,
+                delay: Duration::ZERO,
+                takes: Duration::from_hours(3),
+            }),
+        );
+        let shutdown = CancellationToken::new();
+        let ready: ReadyFn = Arc::new(|| true);
+        scheduler.spawn_source_task(driver, Some(1), metrics, shutdown.clone(), ready);
+        while seen.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        shutdown.cancel();
+
+        let spans: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|window| (window.end - window.start).num_hours())
+            .collect();
+        assert_eq!(spans, [1, 3], "the cap, then the time the first tick took");
     }
 
     /// A failed tick's error can quote the provider at any length, so the line
