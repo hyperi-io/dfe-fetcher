@@ -118,7 +118,7 @@ sources:
 ```
 
 As environment variables, over a config file that lists the service (a source with none
-listed fetches nothing). To list it here too:
+listed fetches nothing). This one replaces the file's list:
 `DFE_FETCHER_SOURCES__SLACK__SERVICES="[{name=audit_logs}]"`:
 
 ```bash

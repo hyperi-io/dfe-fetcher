@@ -40,7 +40,7 @@ Every frame has the head. The kind-specific fields follow it.
 | `store` | yes | `<connection>.<unit>` |
 | `seq` | yes | 0-based position: the row's position for `row` and `oversize`, 0 for `begin`, the row count for `end` |
 | `total` | `begin`, optional | reserved for the store's count. No shipped connector sets it |
-| `record` | `row` | the row under one key, so its fields can't collide with the envelope's. It has the unit's `add_fields`, any row builder's output and any nested JSON `unwrap_nested_json` parsed |
+| `record` | `row` | the row under one key, so its fields can't collide with the envelope's. It has any row builder's output, any nested JSON `unwrap_nested_json` parsed and the `add_fields` that read `key` or `item`. The other `add_fields` sit beside it |
 | `bytes`, `row_key` | `oversize` | the size of the record that was not sent, and its identity per the unit's `row_key` (absent when the unit names none or the row had none) |
 | `row_count`, `completed_at` | `end` | rows and oversize stubs emitted -- what a consumer must count -- and when the dump finished |
 

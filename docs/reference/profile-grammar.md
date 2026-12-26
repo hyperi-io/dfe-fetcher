@@ -20,7 +20,7 @@ parses and does nothing.
 The grammar as built is `crates/rest/src/profile/mod.rs`, and the generated
 JSON Schema of the whole config surface (this grammar included) is
 `docs/config-schema.yaml`. The shipped profiles under
-`crates/fetcher/profiles/` are the worked examples of every entry below.
+`crates/fetcher/profiles/` are worked examples of every entry.
 `config.example.yaml` shows an instance of one and an inline profile. A default is
 given where it changes what you would write. The rest are in the grammar's
 `Default` impls.
@@ -735,12 +735,12 @@ when it renders one, with its host held to the rule under
 
 ### Manifest units
 
-`key` and `position` give every row an item checkpoint mark. `resume` lists only the items after `checkpoint.position` and `checkpoint.key`, which the listing request reads. It needs `key` and `position`, no `keyset` and a unit that is no dump.
+`key` and `position` give every row an item checkpoint mark. `resume` lists only the items after `checkpoint.position` and `checkpoint.key`, which the listing request reads. It needs `key` and `position`, no `keyset` and a unit that is no dump. A lister's `key` and `position` take no `keyset` either, and its `max_items` needs them.
 
 What happens at `max_items` depends on the unit:
 
-- A lister with `key` and `position`, or a manifest with `resume`, ends its tick at the cap and lists the rest on the next one from its committed item checkpoint. The unit's window stays where it was, so losing the checkpoint reads items again and passes over none.
-- Any other unit that reads the window or is a dump fails like a page ceiling.
+- A lister with `key` and `position`, or a manifest with `resume`, ends its tick at the cap and lists the rest on the next one from its committed item checkpoint. The unit's window stays where it was, so a lost checkpoint repeats items and skips none.
+- Any other unit that reads the window or is a dump fails.
 - Any other unit that reads no window stops paging at the cap. It logs a warning with the count of items left on that page and the first 20 ids, and adds the count to `dfe_fetcher_manifest_items_skipped_total`. Later pages aren't counted.
 
 ## Probe
@@ -853,7 +853,7 @@ place of the instance's), `query` and `headers` (merged over the endpoint's),
 
 ## Validation
 
-Validation reports every problem at once, each with its field path:
+The load names the first of these by its field path and counts the rest:
 
 - a mode the profile doesn't accept, or a missing credential field for the mode
 - a `units.<name>` the profile has no unit for (the error names the units it declares), or one that instantiates an endpoint under a name the profile declares
@@ -870,4 +870,4 @@ Validation reports every problem at once, each with its field path:
 - an `expose` entry naming a credential
 - a malformed or unmatched credential placement ([More than one credential on a request](#more-than-one-credential-on-a-request))
 
-A value that fails when it is rendered stops the bind at the first one, such as an `allow_hosts` entry that renders no absolute URL.
+A value that fails when it is rendered stops the source at its start, such as an `allow_hosts` entry that renders no absolute URL.

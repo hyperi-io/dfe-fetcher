@@ -49,11 +49,11 @@ Each guide's health check is the profile's probe or its token exchange where the
 
 A source with a live test runs the check there: `cargo nextest run -p dfe-fetcher --test e2e --run-ignored only <source>_health_check`. A deployed fetcher never runs it, because its `/readyz` answers from startup and memory pressure alone. In a deployment the first tick is the check. It runs one fetch interval plus a short random delay after start and logs `unit tick complete` for each unit or `unit tick failed` with the provider's answer.
 
-A unit the provider rejects holds back nothing but itself. It keeps its position and logs `unit tick failed` every tick until the permission is granted, while the other units read on. `dfe_fetcher_cursor_age_seconds` is the age of the unit furthest behind, so it climbs until then. A source that has never read has no age, so alert on `unit tick failed` too. Turn off a unit you don't mean to grant.
+A unit the provider rejects holds back nothing but itself. It keeps its position and logs `unit tick failed` every tick until the permission is granted, while the other units read on. `dfe_fetcher_cursor_age_seconds` is the age of the unit furthest behind, so it climbs until then. A source that has never read has no age and starts over after a restart, so alert on `unit tick failed` too. Turn off a unit you don't mean to grant.
 
 ## Credentials in Kubernetes
 
-The released chart mounts one Secret, Kafka's: its `username`, `password` and `sasl.mechanism` keys become `DFE_FETCHER_KAFKA_SASL_USER`, `DFE_FETCHER_KAFKA_SASL_PASSWORD` and `DFE_FETCHER_KAFKA_SASL_MECHANISM`. Name an existing Secret with the chart value `secrets.kafka.existingSecret`.
+The released chart mounts one Secret, Kafka's: its `username`, `password` and `sasl.mechanism` keys become `DFE_FETCHER_KAFKA_SASL_USER`, `DFE_FETCHER_KAFKA_SASL_PASSWORD` and `DFE_FETCHER_KAFKA_SASL_MECHANISM`. `secrets.kafka.existingSecret` names an existing one.
 
 A provider's credentials are yours to supply, through the chart's `extraEnv` (a map of variable name to value or `valueFrom`) or `extraEnvFrom` (a list of `envFrom` sources) values. Two ways work, and each guide's Environment Variables section names the fields:
 

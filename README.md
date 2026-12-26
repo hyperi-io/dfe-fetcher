@@ -138,7 +138,7 @@ A default build has the REST sources and the file dump. The database engines and
 
 ## Configuration
 
-[config.example.yaml](config.example.yaml) is the annotated reference, [docs/config-schema.yaml](docs/config-schema.yaml) the generated list of every key the fetcher defines and [docs/reference/profile-grammar.md](docs/reference/profile-grammar.md) the profile grammar field by field. The runtime's `memory` section is in [docs/reference/configuration.md](docs/reference/configuration.md#memory) and `logger` and `version_check` are in the example.
+[config.example.yaml](config.example.yaml) is the annotated reference, [docs/config-schema.yaml](docs/config-schema.yaml) the generated list of every key the fetcher defines and [docs/reference/profile-grammar.md](docs/reference/profile-grammar.md) the profile grammar field by field. The runtime's `memory` section is in [docs/reference/configuration.md](docs/reference/configuration.md#memory) and its `version_check` section in the example.
 
 Settings load through a cascade: CLI flags, then `DFE_FETCHER_*` environment variables, then the config file, then defaults. The file is the one `--config` names, else the one `DFE_FETCHER_CONFIG` names. With neither, scalo searches for `settings.yaml` and `defaults.yaml` and reads `.env` from the working directory.
 

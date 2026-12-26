@@ -111,14 +111,14 @@ sources:
     # filter: 'category != "miss"'   # optional, hot-reloaded
 ```
 
-As environment variables, over a config file that lists the services (a source with none
-listed fetches nothing). To list them too:
-`DFE_FETCHER_SOURCES__ONEPASSWORD__SERVICES="[{name=signin_attempts}]"`:
+As variables, over a config file that lists services (a source with none
+listed fetches nothing). This one replaces the file's list:
+`DFE_FETCHER_SOURCES__ONEPASSWORD__SERVICES="[{name=signin_attempts},{name=item_usages},{name=audit_events}]"`:
 
 ```bash
 DFE_FETCHER_SOURCES__ONEPASSWORD__ENABLED="true"
 DFE_FETCHER_SOURCES__ONEPASSWORD__TOKEN="your-events-reporting-bearer-jwt"
-# Non-US tenants only:
+# Outside the US:
 DFE_FETCHER_SOURCES__ONEPASSWORD__API_URL_OVERRIDE="https://events.1password.eu"
 ```
 

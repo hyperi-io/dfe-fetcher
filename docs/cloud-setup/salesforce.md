@@ -36,13 +36,13 @@ Services (each emits source tag `salesforce.<service>`):
 - `login_history` - SOQL against `LoginHistory`, login events.
 - `event_log_file` - two-stage: SOQL lists `EventLogFile` rows in the window, then each row's `LogFile` body is downloaded and parsed from CSV to one record per line. Each record has `_dfe_fetcher_event_type` and `_dfe_fetcher_log_date` added.
 
-Files are listed by `CreatedDate` (200 a tick) and the next tick resumes after the last one read. A tick that leaves files waiting logs a warning and adds one to `dfe_fetcher_pages_truncated_total`. The unit's window stays where it was. If the unit's checkpoint file is lost before the backlog clears, files are read twice and none is skipped. A daily file that Salesforce delivers again covers the whole day with a new `CreatedDate`, so its records arrive twice.
+Files are listed by `CreatedDate` (200 a tick) and the next tick resumes after the last one read. A tick that leaves files waiting logs a warning and adds one to `dfe_fetcher_pages_truncated_total`. The unit's window stays where it was. A checkpoint lost before the backlog clears has files read twice, none skipped. A daily file that Salesforce delivers again covers the whole day with a new `CreatedDate`, so its records arrive twice.
 
-Every unit's window ends at least five minutes before now. A row or file that becomes visible within five minutes of its timestamp is read. A later one can be missed.
+Every unit's window ends at least five minutes before now. A row or file visible later than that after its timestamp can be missed.
 
 The source is the shipped `salesforce` profile (`crates/fetcher/profiles/salesforce.yaml`) and the `sources.salesforce` block below maps onto an instance of it at load. The SOQL units follow `nextRecordsUrl` until a page has none. An unknown service name or a missing credential is rejected at load, naming `sources.salesforce`.
 
-A 429 or 5xx on a data call is retried with backoff (honouring `Retry-After`). The token exchange isn't retried inside the tick. A 401 or 403 on a data call, or a log file that keeps failing, holds back that service alone. It keeps its position while the others read on. A failed exchange fails every service, because they share one token.
+A 429 or 5xx on a data call is retried with backoff (honouring `Retry-After`). A failed token exchange isn't retried. A 401 or 403 on a data call, or a log file that keeps failing, holds back that service alone. It keeps its position while the others read on. The services share one token and each tries the exchange once while none is held, so a rejected credential fails them all.
 
 ## Prerequisites
 
@@ -185,7 +185,7 @@ sources:
 
 Client credentials: replace `username` + `private_key` with `client_secret`.
 
-Recognised top-level fields: `enabled`, `login_url`, `api_version`, `client_id`, `username`, `private_key`, `private_key_secret`, `client_secret`, `credential_secret`, `instance_url_override`, `interval_secs`, `services`, `topic`, `filter`, `connections`. The `event_log_file` service config accepts `interval` (`Daily`/`Hourly`) and `event_types` (an allow-list, omitted to pull every available type).
+Top-level fields: `enabled`, `login_url`, `api_version`, `client_id`, `username`, `private_key`, `private_key_secret`, `client_secret`, `credential_secret`, `instance_url_override`, `interval_secs`, `services`, `topic`, `filter`, `connections`. The `event_log_file` service config accepts `interval` (`Daily`/`Hourly`) and `event_types` (an allow-list, omitted to pull every available type).
 
 Pattern: `DFE_FETCHER_SOURCES__SALESFORCE__<FIELD>` (double underscores), over a config file that lists the services. A source with none listed fetches nothing.
 
@@ -241,13 +241,13 @@ Sandboxes: set `login_url: "https://test.salesforce.com"`. My Domain: token exch
      (JWT) or `client_secret` (client credentials).
    - `invalid_grant` (JWT): user not pre-authorised, cert/key mismatch, or wrong
      `aud`/`login_url` (sandbox vs production).
-   - SOQL `403`/`INVALID_TYPE`: integration user lacks the relevant
-     read permission (e.g. View Event Log Files).
-   - `event_log_file` empty: Salesforce publishes log files late (up to ~24h for `Daily` and ~1h for `Hourly`). A published file is read on the first tick at least five minutes after its `CreatedDate`.
+   - SOQL `403`/`INVALID_TYPE`: integration user lacks a
+     read permission (View Event Log Files).
+   - `event_log_file` empty: Salesforce publishes log files late (up to ~24h for `Daily` and ~1h for `Hourly`). A published file is read once it's five minutes old, over several ticks for a backlog. A new source never reads files older than `cursor.default_window_hours`.
 
 ## Cost
 
-dfe-fetcher never writes. The SOQL surfaces (`setup_audit_trail`,
+The SOQL surfaces (`setup_audit_trail`,
 `login_history`) and a small built-in set of `event_log_file` event types
 are available on standard orgs. The full EventLogFile event-type set and
 longer retention may require a paid add-on (Event Monitoring or Salesforce

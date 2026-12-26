@@ -86,7 +86,7 @@ Each source takes a list of names to monitor plus a `topic`. No field is
 required, and an empty list fetches nothing.
 
 ```yaml
-instance_id: "supply-chain"           # required unless another source supplies one
+instance_id: "supply-chain"           # required with several sources and no aws, azure, m365 or gcp
 sources:
   pypi:
     enabled: true
@@ -133,7 +133,7 @@ Scalar fields follow the
 `DFE_FETCHER_SOURCES__<SOURCE>__<FIELD>` pattern (double underscores):
 
 ```bash
-DFE_FETCHER_INSTANCE_ID="supply-chain"    # required unless another source supplies one
+DFE_FETCHER_INSTANCE_ID="supply-chain"    # required with several sources and no aws, azure, m365 or gcp
 DFE_FETCHER_SOURCES__PYPI__ENABLED="true"
 DFE_FETCHER_SOURCES__PYPI__TOPIC="pypi"
 

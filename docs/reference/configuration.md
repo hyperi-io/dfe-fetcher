@@ -104,7 +104,7 @@ flowchart TB
 
 The file is the one `--config` names, else the one `DFE_FETCHER_CONFIG` names. With neither, scalo's cascade stands in for the file: `.env` from the working directory, then `settings.<env>.yaml`, `settings.yaml` and `defaults.yaml` from the working directory, `./config/`, `/config/` and the user's config directory. A nested name reaches its key with either separator after the prefix (`DFE_FETCHER_SOURCES__AWS__REGION` and `DFE_FETCHER__SOURCES__AWS__REGION`), and an empty value counts as unset. The flat names `apply_flat_env` reads (`DFE_FETCHER_KAFKA_BROKERS` and the like) are applied last. The runtime's sections (`logger`, `metrics`, `memory`, `version_check`) come from the named file, or from scalo's cascade without one.
 
-Validation binds every enabled profile, database and file instance. A bad field in one fails the load with its path rather than the first tick. A key in a listed service's `config` map that the service doesn't read fails the load too. So does a literal in a `credential_secret` or `private_key_secret`. Both hold on a disabled source.
+Validation binds every enabled profile, database and file instance. A bad field in one fails the load, which names the first by its path and counts the rest. A URL a profile's template renders is checked when the source starts. A key in a listed service's `config` map that the service doesn't read fails the load too. So does a literal in a `credential_secret` or `private_key_secret`. Both hold on a disabled source.
 
 Outside the profile grammar, a key inside one of the fetcher's sections of the named file that neither the fetcher nor the scalo runtime reads fails the load, named by its dotted path. A top-level key that no section is called only logs a warning. Keys inside a section only scalo reads aren't checked. A nested environment variable (one with `__` between levels) that nothing reads logs a warning with its name. With no file named, an unread key logs a warning at any level. The `accumulate`, `self_regulation`, `rest_client` and `odbc` sections and each `sources.rest`, `sources.db` and `sources.file` instance reject a key they don't know from any layer. That fails the load.
 
@@ -163,7 +163,7 @@ A named CA drops that default. Name an exception for what the server needs beyon
 | TLS 1.2 only, RSA chain | `versions: tls12`, `signatures: public_pki` |
 | TLS 1.2 only, P-256 chain | `versions: tls12`, `signatures: public_pki`, `groups: [secp256r1]` |
 
-`public_pki` doesn't cover a P-256 CA that signs with SHA-384. That chain still fails. Over TLS 1.2 a P-256 server also has to sign the handshake with SHA-256. An OpenSSL server fails on its default signature list and connects when set to `ECDSA+SHA256`.
+`public_pki` doesn't cover a P-256 CA that signs with SHA-384. That chain still fails. Over TLS 1.2 a P-256 server also has to sign the handshake with SHA-256. An OpenSSL server needs its signature list set to `ECDSA+SHA256`.
 
 ```yaml
 tls:
@@ -171,7 +171,7 @@ tls:
   exception: { name: old-clickhouse, reason: "our 25.3 cluster", groups: [secp256r1] }
 ```
 
-`SSL_CERT_FILE` or `SSL_CERT_DIR` in the environment replaces the OS roots and drops the default too. A store on a public CA then needs the public roots in that file or directory and an exception naming the default's additions. An `SSL_CERT_FILE` that is set but empty leaves no OS roots. A client with no `ca_paths` then fails to build and one with them trusts those alone. Unset the variable instead.
+`SSL_CERT_FILE` or `SSL_CERT_DIR` in the environment replaces the OS roots and drops the default too. A store on a public CA then needs the public roots in that file or directory and an exception naming the default's additions. An `SSL_CERT_FILE` that is set but empty leaves no OS roots. A client with no `ca_paths` then fails to build. Unset the variable instead.
 
 A `tls` section no client can be built from fails the load. So does one beside an `http://` URL, written as a literal or read from `env:`. A `vault:` or `file:` URL is checked at the first tick.
 

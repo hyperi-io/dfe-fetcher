@@ -30,9 +30,6 @@ ListObjectsV2 + GetObject, tested live. It also works against S3-compatible
 stores (MinIO, Cloudflare R2, Backblaze B2) via `endpoint_override`. A `gcs` or
 `azure_blob` entry is an unknown provider and fails the config at load.
 
-dfe-fetcher only reads. It never writes, modifies, deletes, or lifecycles
-objects, buckets, or containers.
-
 ## How a Prefix Is Read
 
 The S3 backend runs on the shipped `object_store` profile (`crates/fetcher/profiles/object_store.yaml`), and the `sources.object_store` block below maps onto one instance of it at load, one unit per prefix.
@@ -43,7 +40,7 @@ Delivery is at least once. A tick that fails partway or crashes before the commi
 
 A record the transport can never take is [dead-lettered or dropped](../delivery.md) and the checkpoint moves past it.
 
-A first tick, with no checkpoint, starts at the start of the scheduler's window: `cursor.default_window_hours` back (one hour by default, or one fetch interval if that is longer), so objects already older than that are never read. A rejected listing (401 or 403) fails that prefix's tick and the other prefixes still run. An object that keeps failing is retried per the profile's policy and then fails the prefix's tick, so the checkpoint never advances past it.
+A first tick, with no checkpoint, starts at the start of the scheduler's window: `cursor.default_window_hours` back (one hour by default, or one fetch interval if that is longer), so objects already older than that are never read. A prefix that finds nothing keeps that start. A rejected listing (401 or 403) fails that prefix's tick and the other prefixes still run. An object that keeps failing is retried per the profile's policy and then fails the prefix's tick, so the checkpoint never advances past it.
 
 Supported object formats: `json_gz`, `jsonl`, `json`, `xml`, `text_gz`, `text`. A field with JSON text in it lands as that text from the three JSON formats whatever `unwrap_nested_json` says.
 
@@ -79,10 +76,9 @@ mistake - `ListBucket` then silently fails.
 | `s3:ListBucket` | `arn:aws:s3:::aws-waf-logs-example` | List object keys + last-modified under each prefix |
 | `s3:ListBucketMultipartUploads` | `arn:aws:s3:::aws-waf-logs-example` | Hold the listing behind uploads still in progress (see Multipart Uploads) |
 | `s3:GetObject` | `arn:aws:s3:::aws-waf-logs-example/*` | Download each object body |
-| `kms:Decrypt` | the export's KMS key | GuardDuty exports only, which AWS encrypts with your key |
+| `kms:Decrypt` | the export's KMS key | Objects encrypted with your key, as every GuardDuty export is |
 
-All actions are read-only. No write, delete, or bucket-config actions are
-needed. For cross-account delivery buckets, the bucket policy on the
+All actions are read-only. For cross-account delivery buckets, the bucket policy on the
 target bucket must also allow the fetcher principal.
 
 ### Multipart Uploads
@@ -159,7 +155,8 @@ prefix at it.
 
    To restrict to a single prefix, narrow the `GetObject` resource to
    `arn:aws:s3:::aws-waf-logs-example/AWSLogs/123456789012/vpcflowlogs/*` and add
-   an `s3:prefix` condition to the `ListBucket` statement.
+   an `s3:prefix` condition to the `ListBucket` statement. For objects encrypted
+   with your KMS key, add a statement allowing `kms:Decrypt` on the key's ARN.
 
 3. Generate an access key:
 

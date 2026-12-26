@@ -126,7 +126,7 @@ sources:
 ```
 
 As environment variables, over a config file that lists the services (a source with none
-listed fetches nothing). To list them here too:
+listed fetches nothing). This one replaces the file's list:
 `DFE_FETCHER_SOURCES__DUO__SERVICES="[{name=authentication_logs}]"`:
 
 ```bash
