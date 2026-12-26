@@ -790,6 +790,14 @@ extractors:
     # Unset, such an instance is refused at load. A deployment sets it from the
     # stack's pinned Vector with DFE_FETCHER_EXTRACTORS__VECTOR__IMAGE.
     # image: timberio/vector:<tag>@sha256:<digest>
+    # scalo's server TLS section for every Vector listener. Unset, they are
+    # cleartext, which production refuses off loopback unless
+    # allow_insecure_transport is true (a mesh or TLS proxy already in front).
+    # client_auth: required makes each sender present a certificate.
+    # listen_tls:
+    #   cert_file: /etc/dfe-tls/tls.crt
+    #   key_file: /etc/dfe-tls/tls.key
+    # allow_insecure_transport: false
     # On (the default), a push is answered only once its events reach the
     # outputs or the DLQ confirms them, and a failure answers UNAVAILABLE so
     # Vector re-sends. Off, a push is answered once queued and a crash loses it.
@@ -826,7 +834,8 @@ extractors:
 # =============================================================================
 # Ingest server -- HOT-RELOADED: a change closes the listener and starts it again
 # =============================================================================
-# A listener that can't bind stops the process, on a reload as at startup.
+# A listener that can't bind stops the process at startup. A reload to one goes
+# back to the settings that last worked.
 # Off by default for two reasons. The listener counts as work, so turning it on
 # holds this fetcher out of idle whether or not anything ever posts to it. And
 # `/ingest/{source}/{topic}` takes its destination from the URL, so an enabled
@@ -1060,6 +1069,8 @@ scaling:
 #       enabled: true
 #       engine: clickhouse              # HTTP interface, server-side JSON; a tail binds typed placeholders whose types come from DESCRIBE
 #       connection_string: "vault:kv/data/<team>/clickhouse:http_url"   # http[s]://user:password@host:8123/database
+#       # Production refuses an http URL off loopback unless this is true.
+#       # allow_insecure_transport: false
 #       # For an https URL, scalo's client TLS section. A private CA is named here,
 #       # and ClickHouse 24.8 and 25.3 then need secp256r1 as well.
 #       # tls:

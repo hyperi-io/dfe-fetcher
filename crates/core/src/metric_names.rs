@@ -31,6 +31,9 @@ pub const PAGES_TRUNCATED_TOTAL: &str = "dfe_fetcher_pages_truncated_total";
 /// Manifest items past `max_items` that a unit reading no window did not
 /// fetch, by `source` and `unit`.
 pub const MANIFEST_ITEMS_SKIPPED_TOTAL: &str = "dfe_fetcher_manifest_items_skipped_total";
+/// Listed object keys not read because a `.` or `..` segment makes their URL
+/// another object's, by `source` and `unit`, counted at every listing.
+pub const OBJECT_KEYS_REFUSED_TOTAL: &str = "dfe_fetcher_object_keys_refused_total";
 /// Event windows split in two because a unit hit `max_pages` inside them, by
 /// `source` and `unit`.
 pub const WINDOWS_NARROWED_TOTAL: &str = "dfe_fetcher_windows_narrowed_total";
@@ -75,6 +78,7 @@ pub const ALL: &[&str] = &[
     PAGES_FETCHED_TOTAL,
     PAGES_TRUNCATED_TOTAL,
     MANIFEST_ITEMS_SKIPPED_TOTAL,
+    OBJECT_KEYS_REFUSED_TOTAL,
     WINDOWS_NARROWED_TOTAL,
     WINDOW_EXPIRED_SECONDS,
     TAIL_PAGES_FULL_TOTAL,

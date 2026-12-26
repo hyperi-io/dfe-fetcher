@@ -265,6 +265,10 @@ pub struct DbInstance {
     /// `secp256r1` to what `public-rest` adds. `server_name` is
     /// refused. The other engines take TLS from the connection string.
     pub tls: Option<ClientTlsConfig>,
+    /// `clickhouse` only: take an `http://` connection string off loopback in
+    /// production. Default `false`: production refuses it, because the login
+    /// and the rows would cross the network in the clear.
+    pub allow_insecure_transport: bool,
     /// Fetch interval; the scheduler default when unset.
     pub interval_secs: Option<u64>,
     /// Topic base; dump units land on `<topic>-<unit>`, tails on `<topic>`.
@@ -291,6 +295,7 @@ impl Default for DbInstance {
             dialect: None,
             connection_string: SensitiveString::default(),
             tls: None,
+            allow_insecure_transport: false,
             interval_secs: None,
             topic: String::new(),
             topic_per_dump_unit: true,
@@ -446,14 +451,25 @@ impl DbInstance {
         (!is_reference(spec)).then_some(spec)
     }
 
+    /// Whether a ClickHouse store may cross the network over plain http, in
+    /// production when `is_production`.
+    #[cfg(feature = "clickhouse")]
+    pub(crate) fn plaintext_permitted(&self, is_production: bool) -> bool {
+        self.allow_insecure_transport || !is_production
+    }
+
     /// Every problem with this instance, each as `field: problem`.
     #[must_use]
     pub fn validate(&self) -> Vec<String> {
-        self.validate_with(|name| std::env::var(name).ok())
+        self.validate_with(|name| std::env::var(name).ok(), scalo::env::is_production())
     }
 
     /// [`Self::validate`] with the environment an `env:` URL is read from.
-    fn validate_with(&self, var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    fn validate_with(
+        &self,
+        var: impl Fn(&str) -> Option<String>,
+        is_production: bool,
+    ) -> Vec<String> {
         let mut issues = Vec::new();
         if self.topic.trim().is_empty() {
             issues.push("topic: is required".to_owned());
@@ -505,15 +521,27 @@ impl DbInstance {
         {
             issues.push(format!("connection_string: {issue}"));
         }
+        // A `vault:` or `file:` URL is read at the first tick.
+        let env_url = self
+            .connection_string
+            .expose()
+            .strip_prefix("env:")
+            .and_then(var);
+        let url = self.literal_connection_string().or(env_url.as_deref());
         if let Some(tls) = &self.tls {
-            // A `vault:` or `file:` URL is read at the first tick.
-            let env_url = self
-                .connection_string
-                .expose()
-                .strip_prefix("env:")
-                .and_then(var);
-            let url = self.literal_connection_string().or(env_url.as_deref());
             issues.extend(tls_issue(self.engine, tls, url));
+        }
+        #[cfg(feature = "clickhouse")]
+        if self.engine == Engine::Clickhouse
+            && !self.plaintext_permitted(is_production)
+            && let Some(issue) = url.and_then(crate::clickhouse::plaintext_issue)
+        {
+            issues.push(format!("connection_string: {issue}"));
+        }
+        #[cfg(not(feature = "clickhouse"))]
+        let _ = is_production;
+        if self.allow_insecure_transport && self.engine != Engine::Clickhouse {
+            issues.push("allow_insecure_transport: is read by the clickhouse engine only".into());
         }
         if let (Some(dialect), Some(literal)) = (self.dialect(), self.literal_connection_string())
             && let Some(knob) = dialect.streaming_knob()
@@ -721,6 +749,44 @@ stores:
             .into_iter()
             .filter(|i| !(i.starts_with("engine:") && i.contains("not built into this binary")))
             .collect()
+    }
+
+    #[cfg(feature = "clickhouse")]
+    /// Production takes a ClickHouse store over plain http only on loopback, or
+    /// where the instance opts in, as a REST instance does.
+    #[test]
+    fn plaintext_clickhouse_is_refused_off_loopback_in_production_only() {
+        for (url, production, allow, refused) in [
+            ("http://ch.example:8123", true, false, true),
+            ("HTTP://u:p@ch.example:8123/db", true, false, true),
+            ("env:CH_URL", true, false, true),
+            ("http://ch.example:8123", true, true, false),
+            ("http://ch.example:8123", false, false, false),
+            ("https://ch.example:8443", true, false, false),
+            ("http://127.0.0.1:8123", true, false, false),
+            ("http://localhost:8123", true, false, false),
+            ("http://[::1]:8123", true, false, false),
+        ] {
+            let opt_in = if allow {
+                "allow_insecure_transport: true\n"
+            } else {
+                ""
+            };
+            let issues = instance(&format!(
+                "engine: clickhouse\nconnection_string: '{url}'\n{opt_in}topic: t\nstores: [{{ unit: a, query: 'SELECT 1' }}]\n"
+            ))
+            .validate_with(
+                |name| (name == "CH_URL").then(|| "http://ch.example:8123".to_owned()),
+                production,
+            );
+            let found = issues
+                .iter()
+                .any(|i| i.contains("allow_insecure_transport"));
+            assert_eq!(
+                found, refused,
+                "{url} production {production} allow {allow}: {issues:?}"
+            );
+        }
     }
 
     #[test]
@@ -1033,7 +1099,7 @@ stores:
                 "engine: {engine}\nconnection_string: \"{url}\"\n{tls}\ntopic: t\n"
             ));
             let issues: Vec<String> = inst
-                .validate_with(|_| None)
+                .validate_with(|_| None, false)
                 .into_iter()
                 .filter(|i| i.starts_with("tls"))
                 .collect();
@@ -1423,9 +1489,13 @@ stores:
                 scalo::yaml::Profile::Config,
             )
             .expect("instance parses");
-            let issues = instance.validate_with(|name| {
-                (name == "DFE_TEST_PLAIN_CLICKHOUSE").then(|| "http://ch.example:8123".to_owned())
-            });
+            let issues = instance.validate_with(
+                |name| {
+                    (name == "DFE_TEST_PLAIN_CLICKHOUSE")
+                        .then(|| "http://ch.example:8123".to_owned())
+                },
+                false,
+            );
             assert!(
                 issues.iter().any(|issue| issue.contains(want)),
                 "{url} {tls}: {issues:?}"

@@ -17,7 +17,7 @@
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 
-use dfe_fetcher_core::error::{Error, Result};
+use dfe_fetcher_core::error::{Error, Result, quoted};
 
 use super::s3_list::{ListingPages, child_text, read_page};
 
@@ -152,7 +152,10 @@ pub fn parse_list_multipart_uploads(xml: &[u8]) -> Result<UploadsPage> {
             Error::Decode("ListMultipartUploads names an upload with no Initiated".into())
         })?;
         let at = initiated.trim().parse::<DateTime<Utc>>().map_err(|e| {
-            Error::Decode(format!("ListMultipartUploads Initiated `{initiated}`: {e}"))
+            Error::Decode(format!(
+                "ListMultipartUploads Initiated `{}`: {e}",
+                quoted(initiated)
+            ))
         })?;
         let upload = (at, child_text(record, "Key").unwrap_or_default().to_owned());
         if oldest.as_ref().is_none_or(|o| upload < *o) {

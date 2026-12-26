@@ -29,7 +29,7 @@ use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use dfe_fetcher_core::error::{Error, Result};
+use dfe_fetcher_core::error::{Error, Result, quoted};
 
 use crate::profile::template::TemplateCtx;
 
@@ -123,7 +123,7 @@ pub(super) fn expand(response: &[u8], ctx: &TemplateCtx) -> Result<Vec<Bytes>> {
             .ok_or_else(|| {
                 Error::Decode(format!(
                     "cloudwatch_metrics: result `{}` matches no query of the batch",
-                    result.id
+                    quoted(&result.id)
                 ))
             })?;
         for (timestamp, value) in result.timestamps.iter().zip(&result.values) {

@@ -107,6 +107,16 @@ impl Listed {
 pub struct Listing {
     /// The items, oldest first, ready for the unit's manifest.
     pub items: Vec<Bytes>,
+    /// How many keys were left out for a `.` or `..` segment.
+    pub refused: u64,
+    /// The first of them.
+    pub first_refused: Option<String>,
+}
+
+/// Whether `key` has a `.` or `..` segment, which a URL resolves away: its
+/// request would read another object, outside the prefix or the bucket.
+fn climbs(key: &str) -> bool {
+    key.split('/').any(|segment| matches!(segment, "." | ".."))
 }
 
 /// Whether an object sits past the checkpoint: later than its position, or at
@@ -187,16 +197,23 @@ impl Lister {
         let Lister::S3 = self;
         let mut out: Vec<Listed> = Vec::new();
         let mut continuation: Option<String> = None;
+        let (mut refused, mut first_refused) = (0, None);
         for page in 0..max_pages {
             let Some(body) = pages.page(continuation.take()).await? else {
                 break;
             };
             let (objects, next) = parse_list_objects_v2(&body)?;
-            out.extend(
-                objects
-                    .into_iter()
-                    .filter(|o| past_cutoff(o, cutoff.as_ref()) && before_horizon(o, horizon)),
-            );
+            for object in objects {
+                if !past_cutoff(&object, cutoff.as_ref()) || !before_horizon(&object, horizon) {
+                    continue;
+                }
+                if climbs(&object.key) {
+                    refused += 1;
+                    first_refused.get_or_insert(object.key);
+                } else {
+                    out.push(object);
+                }
+            }
             out.sort_by(|a, b| (a.last_modified, &a.key).cmp(&(b.last_modified, &b.key)));
             out = cut_at_a_position_boundary(out, max_items);
             match next {
@@ -213,6 +230,8 @@ impl Lister {
         }
         Ok(Listing {
             items: out.iter().map(Listed::item).collect(),
+            refused,
+            first_refused,
         })
     }
 }

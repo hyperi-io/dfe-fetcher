@@ -86,6 +86,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use scalo::governor::UnifiedPressure;
+use scalo::tls::ClientAuth;
 use scalo::transport::ack::HOLD_RELEASE_MARGIN;
 use scalo::transport::{
     DeliveryStatus, GrpcConfig, GrpcToken, GrpcTransport, SourceAck, TransportBase, TransportError,
@@ -337,8 +338,8 @@ impl VectorReceiver {
         let piece = ack.piece();
 
         let suffix = self.sink.state().topic_suffix();
-        // A record's key names its instance (mapped to the instance's topic) or
-        // the topic itself. Vector-compat events carry none.
+        // A native push's key is the sender's to choose, so it picks among the
+        // configured instances and never a topic. Vector-compat events carry none.
         let records: Vec<_> = batch
             .records
             .into_iter()
@@ -346,11 +347,10 @@ impl VectorReceiver {
                 let topic = record
                     .key
                     .as_ref()
-                    .and_then(|k| self.topic_map.get(k.as_ref()).cloned())
-                    .or_else(|| record.key.as_ref().map(|k| k.to_string()))
-                    .unwrap_or_else(|| self.default_topic.clone());
-                let source = source_from_topic(&topic, &suffix);
-                self.sink.record(source, "vector", &topic, record.payload)
+                    .and_then(|k| self.topic_map.get(k.as_ref()))
+                    .unwrap_or(&self.default_topic);
+                let source = source_from_topic(topic, &suffix);
+                self.sink.record(source, "vector", topic, record.payload)
             })
             .collect();
 
@@ -537,6 +537,11 @@ impl VectorManager {
 
         let suffix = self.sink.state().topic_suffix();
         let topic_map = self.build_topic_map();
+        let checks_clients = self
+            .config
+            .listen_tls
+            .as_ref()
+            .is_some_and(|tls| tls.client_auth == ClientAuth::Required);
         let mut addresses = Vec::with_capacity(transports.len());
         for (listener, transport) in listeners.iter().zip(transports) {
             let default_topic = format!("{}{suffix}", listener.topic);
@@ -545,6 +550,15 @@ impl VectorManager {
                 topic = %default_topic,
                 "Vector gRPC listener serving"
             );
+            if !checks_clients {
+                warn!(
+                    address = %listener.bind_address,
+                    topic = %default_topic,
+                    "The Vector gRPC listener takes no credential, so anything that can reach the \
+                     port can write to its topic. extractors.vector.listen_tls with client_auth: \
+                     required makes each sender present a certificate"
+                );
+            }
             addresses.extend(transport.local_addr());
             let receiver = VectorReceiver {
                 sink: self.sink.clone(),
@@ -567,7 +581,12 @@ impl VectorManager {
     /// Bind one Vector listener, armed before it listens so no push is
     /// answered before its receive loop has delivered it.
     async fn listen(&self, bind_address: &str) -> Result<GrpcTransport> {
-        let grpc_config = GrpcConfig::server(bind_address).with_vector_compat();
+        let grpc_config = GrpcConfig {
+            listen_tls: self.config.listen_tls.clone(),
+            allow_insecure_transport: self.config.allow_insecure_transport,
+            ..GrpcConfig::server(bind_address)
+        }
+        .with_vector_compat();
         let mut builder = GrpcTransport::builder(&grpc_config)
             .acknowledgements(self.config.acknowledgements)
             .armed(true)
@@ -802,8 +821,8 @@ mod tests {
             enabled: true,
             grpc_bind_address: "127.0.0.1:0".into(),
             image: Some(TEST_IMAGE.into()),
-            instances: vec![],
             acknowledgements: scalo::transport::AcknowledgementsConfig::new(acknowledgements),
+            ..VectorExtractorConfig::default()
         }
     }
 
@@ -983,6 +1002,55 @@ mod tests {
         assert_eq!(
             topics(&output).await,
             ["vector_land", "syslog_land", "firewall_land"]
+        );
+        shutdown.cancel();
+    }
+
+    /// A native push lands on the topic of the instance its key names, and on
+    /// the listener's own topic for any other key, so a sender picks no topic.
+    #[tokio::test]
+    async fn a_native_push_lands_on_a_configured_topic_whatever_its_key() {
+        use scalo::transport::TransportSender;
+
+        let output = memory_output();
+        let (state, metrics) = pipeline_over(&output);
+        let shutdown = CancellationToken::new();
+        let warned =
+            crate::logged::Events::at(tracing::Level::WARN, "dfe_fetcher::extractor::vector");
+        let _guard = tracing::subscriber::set_default(warned.clone());
+        let mut config = receiver_config(true);
+        config.instances = vec![
+            instance("syslog-collector", "syslog", None),
+            instance("firewall", "firewall", Some("127.0.0.1:0")),
+        ];
+        let manager = VectorManager::new(config, state, metrics, shutdown.clone());
+        let addresses = manager.start().await.expect("start");
+
+        for (listener, key, topic) in [
+            (0, "firewall", "firewall_land"),
+            (0, "audit_land", "syslog_land"),
+            (0, "", "syslog_land"),
+            (1, "syslog_land", "firewall_land"),
+        ] {
+            let client = GrpcConfig::client(&format!("http://{}", addresses[listener]));
+            let client = GrpcTransport::builder(&client)
+                .start()
+                .await
+                .expect("client");
+            let sent = client
+                .send(key, bytes::Bytes::from_static(b"{\"id\":1}"))
+                .await;
+            assert!(sent.is_ok(), "{key}: {sent:?}");
+            assert_eq!(
+                topics(&output).await,
+                [topic],
+                "listener {listener}, key {key:?}"
+            );
+        }
+        assert_eq!(
+            warned.count(),
+            2,
+            "each listener says it takes no credential"
         );
         shutdown.cancel();
     }

@@ -98,7 +98,8 @@ pub enum TailDecoder {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct TailSpec {
-    /// Globs of the files to follow.
+    /// Globs of the files to follow. Symbolic links are followed wherever they
+    /// lead, as `/var/log/containers` needs.
     pub include: Vec<String>,
     /// Globs excluded from `include`.
     pub exclude: Vec<String>,

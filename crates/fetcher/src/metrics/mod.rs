@@ -110,6 +110,11 @@ const FRAMEWORK_METRICS: &[(&str, Kind, &str)] = &[
         "Manifest items past max_items that were not fetched, by source and unit",
     ),
     (
+        fw::OBJECT_KEYS_REFUSED_TOTAL,
+        Kind::Counter,
+        "Listed object keys not read because of a . or .. segment, by source and unit",
+    ),
+    (
         fw::WINDOWS_NARROWED_TOTAL,
         Kind::Counter,
         "Event windows split in two because a unit hit max_pages inside them, by source and unit",

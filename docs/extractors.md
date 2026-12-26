@@ -111,6 +111,8 @@ flowchart LR
 
 ## How it works
 
+The shipped image has no Docker or podman client, so a container extractor or a managed Vector container fails there. Running either takes a derived image with the client installed, and a daemon the fetcher's user (uid 1000) can reach: a mounted socket, or `DOCKER_HOST` or `CONTAINER_HOST` naming a remote one. Whoever reaches that daemon has root on its host. The release binary run on a host with Docker or podman needs neither. A Vector sidecar needs no client.
+
 A container extractor runs its tool in Docker or podman. A scheduled one runs every `interval_secs` and waits between runs. A continuous one starts at once and is restarted after it exits.
 
 ```mermaid
@@ -180,6 +182,8 @@ stateDiagram-v2
 
 *Figure 3. L4 Detail -- Container extractor stop.* Up: L4 Detail -- Container extractor lifecycle, above.
 
+Anyone who can run `docker inspect` can read a container's `env` values. `config-check` hides one only where its name looks like a secret. Write every sensitive value as a reference (`vault:`, `env:` or `file:`), never a literal, so the config file and the checks never hold it.
+
 The backoff doubles up to 64 s, or up to `max_restart_backoff_secs` when that is lower. It resets once a run stays up for `stable_after_secs`. A container that exits more than `max_restart_attempts` times with no stable run between stops for good (0, the default, restarts it forever). A managed Vector container that exits restarts on the same backoff with those settings at their defaults and counts in `dfe_fetcher_extractor_runs_total`. No health check runs during a run: an extractor is judged by its container's exit.
 
 Each container is named `dfe-fetcher-<name>` (or `dfe-fetcher-vector-<name>` for Vector) and labelled `managed-by=dfe-fetcher`. A container a dead fetcher left under that name is removed before the start. Two fetchers on one container host therefore need different extractor names or each removes the other's running container.
@@ -190,9 +194,13 @@ The stdout reader and the ingest server hand each line or body to the sink as it
 
 ## Interfaces
 
-The ingest server needs `ingest.auth_token`, and every `/ingest` call carries `Authorization: Bearer <token>`. With no token it won't start unless `ingest.allow_unauthenticated: true` is set. `/livez` and `/readyz` are exempt. `/ingest/{source}/{topic}` takes its topic from the URL, so an open listener lets anything that reaches the port write to any topic.
+The ingest server needs `ingest.auth_token`, and every `/ingest` call carries `Authorization: Bearer <token>`. With no token it won't start unless `ingest.allow_unauthenticated: true` is set. `/livez` and `/readyz` are exempt. `/ingest/{source}/{topic}` takes its topic from the URL, so an open listener lets anything that reaches the port write to any topic. A rejected token is counted in `auth_failures_total{reason}`. Rejected and accepted requests each log one line in 10 s with the sender's address.
 
-The Vector receiver speaks cleartext gRPC, so a proxy in front of it must speak h2c. A Vector push names no instance, so the listener it arrives on decides its topic. The shared `extractors.vector.grpc_bind_address`, the one port the chart publishes, takes at most one instance and lands on its `topic`, or on `vector` when none shares it. Every other instance names a separate `grpc_bind_address`. Two instances sharing a listener are refused at load.
+The Vector receiver speaks cleartext gRPC unless `extractors.vector.listen_tls` is set, so a proxy in front of it must speak h2c. In production (`APP_ENV=production`) a cleartext listener off loopback is rejected at load unless `extractors.vector.allow_insecure_transport` is `true`, for traffic a mesh or a TLS proxy already protects. Both keys cover every Vector listener.
+
+`listen_tls` takes scalo's server TLS section: a certificate, a key and the `cnsa2` profile, with an exception for a sender that can't meet it. The listeners take no credential and each logs a warning at start, because anything that reaches one can write to its topic. `client_auth: required` with a client CA ends both.
+
+A Vector push names no instance, so the listener it arrives on decides its topic. scalo's native push can carry a key: an instance's name selects that instance's topic and any other key lands on the listener's topic. The shared `extractors.vector.grpc_bind_address`, the one port the chart publishes, takes at most one instance and lands on its `topic`, or on `vector` when none shares it. Every other instance names a separate `grpc_bind_address`. Two instances sharing a listener are refused at load.
 
 ## Scaling and failure
 
@@ -202,7 +210,9 @@ What each mode guarantees its sender:
 - HTTP: With `ingest.acknowledgements.enabled` (the default), `/ingest` answers `200` once the outputs took the record or the DLQ confirmed it, and `503` otherwise, with `Retry-After` on backpressure. Disabled, it answers `200` at once and holds the record until the outputs take it. At most `accumulate.in_flight` records wait that way, and past that `/ingest` answers `503` with `Retry-After`. A crash, or a shutdown while the outputs still refuse it, loses the record.
 - stdout: A pipe can't be read twice, so a line the outputs can't take is held and sent again (every 200 ms to 5 s under backpressure and every 1 s to 30 s after a failure). The container blocks on its writes meanwhile. A reload that changes the container stops it at once. Its replacement starts when the held line is taken, on the new topic where the reload renamed it. A line is dropped and counted when it is over `oversize.max_record_bytes`, when there is no output or when it is still held at shutdown.
 
-At shutdown the extractors deliver what they hold for up to 20 s before the outputs close. A Vector or ingest listener that can't bind fails the process at startup and on a reload. So does a container runtime that can't run for managed Vector. The pod restarts rather than stay Ready with a dead intake.
+At shutdown the extractors deliver what they hold for up to 20 s before the outputs close. A Vector or ingest listener that can't bind fails the process at startup. So does a container runtime that can't run for managed Vector. The pod restarts rather than stay Ready with a dead intake.
+
+A reload never stops the process. An intake that can't start on its new settings logs an error and goes back to its last working ones, and the sources and other intakes carry on. Where those fail too it stays stopped and is tried again every 30 s.
 
 A scheduled container's `timeout_secs` bounds the whole run, stdout included. At the timeout the container is killed, again each second for up to 5 minutes while the runtime rejects the kill. After that the run fails with a warning that names the container it may leave. Stopping a container has the same limit, so a hung client can't keep a reload from starting the replacement.
 

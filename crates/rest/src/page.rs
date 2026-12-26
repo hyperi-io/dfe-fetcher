@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use reqwest::header::HeaderMap;
 use serde_json::Value;
 
-use dfe_fetcher_core::error::{Error, Result};
+use dfe_fetcher_core::error::{Error, Result, quoted};
 
 use crate::profile::template::{Predicate, TemplateCtx};
 use crate::profile::{PagerStrategy, PaginateSpec};
@@ -402,7 +402,8 @@ impl Pager {
                 }
                 if page.token.as_deref() == Some(token.as_str()) {
                     return Err(Error::Source(format!(
-                        "provider returned the cursor it was given (`{token}`); refusing to loop"
+                        "provider returned the cursor it was given (`{}`); refusing to loop",
+                        quoted(&token)
                     )));
                 }
                 Ok(Some(PageState {
@@ -503,19 +504,23 @@ impl Pager {
                         .join(&url)
                         .map_err(|e| {
                             Error::Source(format!(
-                                "request_path returned `{url}`, which does not resolve against `{from}`: {e}"
+                                "request_path returned `{}`, which does not resolve against `{}`: {e}",
+                                quoted(&url),
+                                quoted(from.as_str())
                             ))
                         })?
                         .to_string(),
                     (false, None, None) => {
                         return Err(Error::Config(format!(
-                            "request_path returned the relative URL `{url}` and no `base` is set"
+                            "request_path returned the relative URL `{}` and no `base` is set",
+                            quoted(&url)
                         )));
                     }
                 };
                 if page.next_url.as_deref() == Some(url.as_str()) {
                     return Err(Error::Source(format!(
-                        "provider returned the next URL it was given (`{url}`); refusing to loop"
+                        "provider returned the next URL it was given (`{}`); refusing to loop",
+                        quoted(&url)
                     )));
                 }
                 Ok(Some(PageState {
@@ -1023,5 +1028,47 @@ mod tests {
             err.to_string().contains("same"),
             "a provider loop must not spin until max_pages: {err}"
         );
+    }
+
+    /// A provider's own text is quoted short, so a hostile one cannot write a
+    /// page of it to the log every tick.
+    #[test]
+    fn a_refused_cursor_or_url_is_quoted_short() {
+        let long = "y".repeat(1 << 20);
+        let path = |base: Option<&str>| PaginateSpec {
+            from: Some("body:/next".into()),
+            base: base.map(str::to_owned),
+            ..spec(PagerStrategy::RequestPath)
+        };
+        let cursor = PaginateSpec {
+            from: Some("body:/next".into()),
+            into: Some("query:cursor".into()),
+            ..spec(PagerStrategy::Cursor)
+        };
+        for (case, spec, next) in [
+            ("a repeated cursor", cursor, long.clone()),
+            (
+                "a repeated URL",
+                path(None),
+                format!("https://a.example/{long}"),
+            ),
+            ("a relative URL", path(None), long),
+        ] {
+            let pager = Pager::build(&spec).unwrap();
+            let meta = PageMeta::new(headers(&[]), None);
+            let body = json!({ "next": next });
+            let error = match pager.advance(&pager.first(), &meta, Some(&body)) {
+                Ok(page) => pager
+                    .advance(&page.unwrap(), &meta, Some(&body))
+                    .unwrap_err(),
+                Err(e) => e,
+            };
+            let text = error.to_string();
+            assert!(
+                text.contains("yyyy") && text.len() < 400,
+                "{case}: {}",
+                text.len()
+            );
+        }
     }
 }

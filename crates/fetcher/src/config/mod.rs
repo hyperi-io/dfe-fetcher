@@ -65,8 +65,9 @@ pub type SharedConfig = scalo::config::shared::SharedConfig<Config>;
 ///
 /// The config file is re-read on SIGHUP, when the file changes, and every
 /// `config_reload_secs` when that is set. A reload that does not validate is
-/// refused and the running config kept. Not every setting takes effect without
-/// a restart.
+/// refused and the running config kept, and an intake that cannot start on its
+/// new settings goes back to its last working ones. Not every setting takes
+/// effect without a restart.
 ///
 /// **Hot-reloaded:**
 /// - `scheduler.default_interval_secs`, `scheduler.jitter_percent`,
@@ -723,15 +724,26 @@ impl Config {
                     }
                 }
             }
-            for listener in self.extractors.vector.listeners()? {
-                if listener
-                    .bind_address
-                    .parse::<std::net::SocketAddr>()
-                    .is_err()
-                {
+            let vector = &self.extractors.vector;
+            let plaintext_allowed = vector.listen_tls.is_some()
+                || vector.allow_insecure_transport
+                || !scalo::env::is_production();
+            for listener in vector.listeners()? {
+                let Ok(address) = listener.bind_address.parse::<std::net::SocketAddr>() else {
                     return Err(Error::Config(format!(
                         "invalid vector gRPC bind address: '{}'",
                         listener.bind_address
+                    )));
+                };
+                // scalo refuses the same listener at bind, after a reload has
+                // already stopped the running one.
+                if !plaintext_allowed && !address.ip().to_canonical().is_loopback() {
+                    return Err(Error::Config(format!(
+                        "extractors.vector: the listener on {address} would take records \
+                         unencrypted, which production refuses off loopback. Set \
+                         extractors.vector.listen_tls, or \
+                         extractors.vector.allow_insecure_transport: true where something else \
+                         protects the traffic"
                     )));
                 }
             }
@@ -4823,6 +4835,17 @@ pub struct VectorExtractorConfig {
     /// `grpc_bind_address` of its own, or on `vector` when there is none.
     pub grpc_bind_address: String,
 
+    /// TLS for every listener of this section, as every scalo listener reads
+    /// it. `client_auth: required` is the one way a listener checks who is
+    /// pushing. Unset, the listeners serve plaintext, which production refuses
+    /// off loopback without `allow_insecure_transport`.
+    pub listen_tls: Option<scalo::tls::ServerTlsConfig>,
+
+    /// Let the listeners serve plaintext off loopback in production. Default
+    /// `false`. Set `true` only where something else protects the traffic,
+    /// such as a mesh that encrypts it.
+    pub allow_insecure_transport: bool,
+
     /// The image a container-mode instance runs when it names none, pinned by
     /// digest (`timberio/vector:<tag>@sha256:<digest>`). Unset, a container
     /// instance without its own `image` is refused at load. A deployment sets
@@ -4847,6 +4870,8 @@ impl Default for VectorExtractorConfig {
         Self {
             enabled: false,
             grpc_bind_address: "0.0.0.0:6000".to_string(),
+            listen_tls: None,
+            allow_insecure_transport: false,
             image: None,
             instances: vec![],
             acknowledgements: AcknowledgementsConfig::default(),
@@ -6649,6 +6674,64 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// The config refuses exactly the Vector listeners scalo refuses to bind,
+    /// so `config-check` and a reload find out before anything is stopped.
+    #[tokio::test]
+    async fn a_plaintext_vector_listener_is_refused_at_load_where_scalo_refuses_it() {
+        use scalo::transport::GrpcTransport;
+
+        for app_env in ["development", "production"] {
+            // SAFETY: nextest gives each test a process.
+            unsafe { std::env::set_var("APP_ENV", app_env) };
+            for address in ["127.0.0.1:0", "[::1]:0", "0.0.0.0:0"] {
+                for allow in [false, true] {
+                    let mut cfg = valid_config();
+                    cfg.extractors.vector = serde_json::from_value(serde_json::json!({
+                        "enabled": true,
+                        "grpc_bind_address": address,
+                        "allow_insecure_transport": allow,
+                    }))
+                    .unwrap();
+                    let grpc = scalo::transport::GrpcConfig {
+                        allow_insecure_transport: allow,
+                        ..scalo::transport::GrpcConfig::server(address)
+                    };
+                    // A host without IPv6 fails the bind for a reason of its own.
+                    let refused = GrpcTransport::builder(&grpc)
+                        .start()
+                        .await
+                        .is_err_and(|e| e.to_string().contains("listen_tls"));
+                    let loaded = cfg.validate();
+                    assert_eq!(
+                        loaded.is_err(),
+                        refused,
+                        "{app_env} {address} allow {allow}: {loaded:?}"
+                    );
+                }
+            }
+        }
+        let own = |tls: serde_json::Value| {
+            let mut cfg = valid_config();
+            cfg.extractors.vector = serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "grpc_bind_address": "127.0.0.1:0",
+                "listen_tls": tls,
+                "instances": [
+                    {"name": "a", "topic": "a", "mode": "sidecar", "grpc_bind_address": "0.0.0.0:6001"}
+                ],
+            }))
+            .unwrap();
+            cfg.validate()
+        };
+        let err = own(serde_json::Value::Null).unwrap_err().to_string();
+        assert!(
+            err.contains("0.0.0.0:6001") && err.contains("listen_tls"),
+            "{err}"
+        );
+        own(serde_json::json!({"cert_file": "/tls.crt", "key_file": "/tls.key"}))
+            .expect("TLS serves any address");
     }
 
     /// An instance's own listener address is checked like the shared one.

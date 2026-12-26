@@ -17,10 +17,12 @@ use scalo::governor::UnifiedPressure;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::config::resolve::resolve_ingest_specs;
-use crate::config::{Config, ContainerExtractorConfig, SharedConfig};
+use crate::config::{
+    Config, ContainerExtractorConfig, IngestConfig, SharedConfig, VectorExtractorConfig,
+};
 use crate::extractor::container::ContainerExtractor;
 use crate::extractor::vector::VectorManager;
 use crate::ingest;
@@ -28,9 +30,9 @@ use crate::metrics::Metrics;
 use crate::pipeline::PipelineState;
 use crate::scheduler::fingerprint;
 
-/// The pause before a reload whose `ingest.auth_token` did not resolve is
-/// tried again.
-const RESOLVE_RETRY: Duration = Duration::from_secs(30);
+/// The pause before a reload is tried again when its `ingest.auth_token` did not
+/// resolve, or when it left an intake stopped.
+const RELOAD_RETRY: Duration = Duration::from_secs(30);
 
 /// One running piece: the digest of the config it was built from, the token
 /// that stops it, and what is awaited or stopped afterwards.
@@ -65,6 +67,9 @@ pub struct Intakes {
     ingest: Option<Running<Option<IngestServer>>>,
     containers: BTreeMap<String, ContainerSlot>,
     vector: Option<Running<VectorManager>>,
+    /// The sections that last started, for a reload that cannot to go back to.
+    last_ingest: Option<IngestConfig>,
+    last_vector: Option<VectorExtractorConfig>,
 }
 
 impl Intakes {
@@ -84,6 +89,8 @@ impl Intakes {
             ingest: None,
             containers: BTreeMap::new(),
             vector: None,
+            last_ingest: None,
+            last_vector: None,
         }
     }
 
@@ -95,13 +102,38 @@ impl Intakes {
     /// Returns an error when the ingest listener or the Vector extractor
     /// cannot start, which leaves an intake dead.
     pub async fn apply(&mut self, config: &Config) -> anyhow::Result<()> {
-        self.apply_ingest(config).await?;
+        self.apply_ingest(&config.ingest).await?;
         self.apply_containers(&config.extractors.containers)?;
-        self.apply_vector(config).await
+        self.apply_vector(&config.extractors.vector).await
     }
 
-    async fn apply_ingest(&mut self, config: &Config) -> anyhow::Result<()> {
-        let digest = fingerprint(&config.ingest)?;
+    /// [`Intakes::apply`] for a reload: an intake whose new settings cannot start
+    /// goes back to the ones it last ran on, and holds up no other. Returns
+    /// `false` when one is left stopped, which a later try may start.
+    async fn reload(&mut self, config: &Config) -> bool {
+        let mut serving = true;
+        if let Err(e) = self.apply_ingest(&config.ingest).await {
+            let back = match self.last_ingest.clone() {
+                Some(last) => self.apply_ingest(&last).await,
+                None => Err(anyhow::anyhow!("it has not run yet")),
+            };
+            serving &= gone_back("ingest listener", &e, back);
+        }
+        if let Err(e) = self.apply_containers(&config.extractors.containers) {
+            error!(error = %e, "the reloaded container extractors cannot be read, so they are unchanged");
+        }
+        if let Err(e) = self.apply_vector(&config.extractors.vector).await {
+            let back = match self.last_vector.clone() {
+                Some(last) => self.apply_vector(&last).await,
+                None => Err(anyhow::anyhow!("it has not run yet")),
+            };
+            serving &= gone_back("Vector extractor", &e, back);
+        }
+        serving
+    }
+
+    async fn apply_ingest(&mut self, config: &IngestConfig) -> anyhow::Result<()> {
+        let digest = fingerprint(config)?;
         if self
             .ingest
             .as_ref()
@@ -109,10 +141,12 @@ impl Intakes {
         {
             return Ok(());
         }
-        self.retire_ingest().await?;
+        if let Err(e) = self.retire_ingest().await {
+            warn!(error = %e, "the replaced ingest listener did not stop cleanly");
+        }
         let cancel = self.shutdown.child_token();
         let task = ingest::spawn_ingest_server(
-            &config.ingest,
+            config,
             Arc::clone(&self.pipeline),
             Arc::clone(&self.metrics),
             cancel.clone(),
@@ -123,6 +157,7 @@ impl Intakes {
             cancel,
             task,
         });
+        self.last_ingest = Some(config.clone());
         Ok(())
     }
 
@@ -189,10 +224,9 @@ impl Intakes {
         Ok(())
     }
 
-    async fn apply_vector(&mut self, config: &Config) -> anyhow::Result<()> {
-        let vector = &config.extractors.vector;
+    async fn apply_vector(&mut self, config: &VectorExtractorConfig) -> anyhow::Result<()> {
         // Its topics are built once at start, so the suffix is part of it.
-        let digest = fingerprint(&(vector, config.topic_suffix()))?;
+        let digest = fingerprint(&(config, self.pipeline.topic_suffix()))?;
         if self
             .vector
             .as_ref()
@@ -203,7 +237,7 @@ impl Intakes {
         self.retire_vector().await?;
         let cancel = self.shutdown.child_token();
         let manager = VectorManager::new(
-            vector.clone(),
+            config.clone(),
             Arc::clone(&self.pipeline),
             Arc::clone(&self.metrics),
             cancel.clone(),
@@ -215,6 +249,7 @@ impl Intakes {
                 .await
                 .map_err(|e| anyhow::anyhow!("the Vector extractor failed to start: {e}"))?;
         }
+        self.last_vector = Some(config.clone());
         self.vector = Some(Running {
             fingerprint: digest,
             cancel,
@@ -264,13 +299,14 @@ impl Intakes {
         vector
     }
 
-    /// Apply every reload until shutdown, then close. An intake that cannot
-    /// start, or an ingest server that ends by itself, cancels shutdown so the
-    /// process exits non-zero, as it would at startup.
+    /// Apply every reload until shutdown, then close. A reload that cannot start
+    /// leaves what was running and never stops the process, whose sources go on.
+    /// An ingest server that ends by itself cancels shutdown, so the process
+    /// exits non-zero to be restarted.
     ///
     /// # Errors
     ///
-    /// Returns what made an intake fail.
+    /// Returns what ended the ingest server.
     pub async fn watch(mut self, shared: SharedConfig) -> anyhow::Result<()> {
         let mut versions = shared.subscribe();
         let mut reloads = true;
@@ -286,22 +322,19 @@ impl Intakes {
                         continue;
                     }
                 }
-                () = tokio::time::sleep(RESOLVE_RETRY), if retry => {}
+                () = tokio::time::sleep(RELOAD_RETRY), if retry => {}
             }
             let mut live = shared.get();
             if let Err(e) = resolve_ingest_specs(&mut live.ingest).await {
                 error!(
                     error = %e,
-                    retry_secs = RESOLVE_RETRY.as_secs(),
+                    retry_secs = RELOAD_RETRY.as_secs(),
                     "the reloaded ingest.auth_token does not resolve, so the intakes are unchanged"
                 );
                 retry = true;
                 continue;
             }
-            retry = false;
-            if let Err(e) = self.apply(&live).await {
-                break Some(e);
-            }
+            retry = !self.reload(&live).await;
         };
         if failed.is_some() {
             self.shutdown.cancel();
@@ -312,6 +345,27 @@ impl Intakes {
             None => closed,
         }
     }
+}
+
+/// Log a reload `intake` could not start on, and whether going `back` to its last
+/// settings left it serving.
+fn gone_back(intake: &str, refused: &anyhow::Error, back: anyhow::Result<()>) -> bool {
+    match back {
+        Ok(()) => error!(
+            error = %refused,
+            "the reloaded {intake} cannot start, so it runs on its previous settings"
+        ),
+        Err(e) => {
+            error!(
+                error = %refused,
+                previous = %e,
+                retry_secs = RELOAD_RETRY.as_secs(),
+                "the reloaded {intake} cannot start, nor can its previous settings, so it is stopped"
+            );
+            return false;
+        }
+    }
+    true
 }
 
 /// Resolve when the ingest server ends while nothing asked it to, and never
@@ -707,6 +761,36 @@ exit 0
         intakes.close().await.unwrap();
     }
 
+    /// However many requests come, the accepted and the refused each log one
+    /// line in 10 s, and the line says where from.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_flood_of_ingest_requests_logs_one_line_with_its_address() {
+        let address = free_address();
+        let mut config = Config::default();
+        config.ingest.enabled = true;
+        config.ingest.bind_address.clone_from(&address);
+        config.ingest.auth_token = Some(SensitiveString::from("right"));
+        for (token, level) in [
+            ("right", tracing::Level::INFO),
+            ("wrong", tracing::Level::WARN),
+        ] {
+            let logged = crate::logged::Events::at(level, "security");
+            let _guard = tracing::subscriber::set_default(logged.clone());
+            let (mut intakes, shutdown) = intakes(&config);
+            intakes.apply(&config).await.unwrap();
+            for _ in 0..5 {
+                let (address, token) = (address.clone(), token.to_owned());
+                tokio::task::spawn_blocking(move || post_status(&address, &token))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(logged.count(), 1, "{token}");
+            assert!(logged.last().contains("127.0.0.1"), "{}", logged.last());
+            shutdown.cancel();
+            intakes.close().await.unwrap();
+        }
+    }
+
     /// A reload that lands after the startup apply and before the watch starts
     /// is still applied.
     #[tokio::test]
@@ -734,37 +818,60 @@ exit 0
         watch.await.unwrap().unwrap();
     }
 
-    /// The reload reaches the running set through the watch, and a listener
-    /// that cannot bind ends the process as it does at startup.
+    /// A reload whose listener cannot start leaves the one that was running, and
+    /// stops nothing else. The next reload that can start is applied.
     #[tokio::test]
-    async fn the_watch_applies_a_reload_and_stops_on_a_listener_that_cannot_bind() {
-        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = free_address();
-        let mut config = Config::default();
-        config.ingest.allow_unauthenticated = true;
-        let shared = SharedConfig::new(config.clone());
-        let (intakes, shutdown) = intakes(&config);
-        let watch = tokio::spawn(intakes.watch(shared.clone()));
+    async fn a_reload_that_cannot_start_keeps_what_was_running() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = holder.local_addr().unwrap().to_string();
+        for case in ["ingest", "vector"] {
+            let (first, second) = (free_address(), free_address());
+            let on = |address: &str| {
+                let mut config = Config::default();
+                if case == "ingest" {
+                    config.ingest.enabled = true;
+                    config.ingest.allow_unauthenticated = true;
+                    config.ingest.bind_address = address.to_owned();
+                } else {
+                    config.extractors.vector.enabled = true;
+                    config.extractors.vector.grpc_bind_address = address.to_owned();
+                }
+                config
+            };
+            let becomes = async |address: &str, up: bool| {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while listening(address) != up {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: {address} never listening = {up}"));
+            };
+            let errors = crate::logged::Events::at(tracing::Level::ERROR, "dfe_fetcher::intakes");
+            let _guard = tracing::subscriber::set_default(errors.clone());
+            let shared = SharedConfig::new(on(&first));
+            let (mut intakes, shutdown) = intakes(&shared.get());
+            intakes.apply(&shared.get()).await.unwrap();
+            let watch = tokio::spawn(intakes.watch(shared.clone()));
 
-        config.ingest.enabled = true;
-        config.ingest.bind_address.clone_from(&address);
-        shared.update(config.clone());
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !listening(&address) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the reload started the listener");
-
-        config.ingest.bind_address = held.local_addr().unwrap().to_string();
-        shared.update(config);
-        let error = tokio::time::timeout(Duration::from_secs(10), watch)
+            shared.update(on(&held));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while errors.count() == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
             .await
-            .expect("the watch ends")
-            .unwrap()
-            .expect_err("the port is taken");
-        assert!(error.to_string().contains("cannot bind"), "{error}");
-        assert!(shutdown.is_cancelled());
+            .unwrap_or_else(|_| panic!("{case}: the refusal is logged"));
+            becomes(&first, true).await;
+            assert!(!shutdown.is_cancelled(), "{case}: the process goes on");
+            assert_eq!(errors.count(), 1, "{case}: said once");
+
+            shared.update(on(&second));
+            becomes(&second, true).await;
+            becomes(&first, false).await;
+
+            shutdown.cancel();
+            watch.await.unwrap().unwrap();
+        }
     }
 }

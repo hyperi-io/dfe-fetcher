@@ -224,6 +224,7 @@ fn build_store(
                 &spec.unit,
                 Arc::clone(secret),
                 instance.tls.clone(),
+                instance.plaintext_permitted(scalo::env::is_production()),
                 spec.query.clone(),
                 spec.key.clone(),
                 Arc::clone(lease),

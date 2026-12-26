@@ -173,6 +173,23 @@ fn transport_for(base: &str, scheme: &str, tls: Option<&ClientTlsConfig>) -> Res
     })
 }
 
+/// What is wrong with `url` where plaintext is refused: http to a host that
+/// is not this one. A URL that does not parse is refused by [`connect`].
+pub(crate) fn plaintext_issue(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    let loopback = match url.host()? {
+        url::Host::Domain(name) => name == "localhost",
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.to_canonical().is_loopback(),
+    };
+    (url.scheme() == "http" && !loopback).then(|| {
+        "must be https, or http on a loopback address, in production: a plaintext hop hands the \
+         login and the rows to anyone on the path -- set allow_insecure_transport on the \
+         instance to opt in"
+            .to_owned()
+    })
+}
+
 /// A client from a URL of the form `http[s]://[user[:password]@]host[:port][/database]`,
 /// with the user, password and database percent-decoded, and `tls` as the
 /// trust of an `https` one.
@@ -352,6 +369,8 @@ fn parameter_value(placeholder: &str, value: Value) -> Result<Value> {
 pub struct ChStore {
     url: Arc<ScaloSecret>,
     tls: Option<ClientTlsConfig>,
+    /// Whether an http URL off loopback may be dialled.
+    plaintext_permitted: bool,
     connection: OnceCell<Connection>,
     query: String,
     /// The key columns as configured, written into the SQL.
@@ -366,12 +385,14 @@ pub struct ChStore {
 
 impl ChStore {
     /// A store over `query` on the endpoint `url` resolves to; `keys` is
-    /// empty for a dump.
+    /// empty for a dump. Without `plaintext_permitted` an http URL off
+    /// loopback is refused before it is dialled.
     #[must_use]
     pub fn new(
         unit: &str,
         url: Arc<ScaloSecret>,
         tls: Option<ClientTlsConfig>,
+        plaintext_permitted: bool,
         query: String,
         keys: Vec<String>,
         lease: Arc<dyn Lease>,
@@ -383,6 +404,7 @@ impl ChStore {
         Self {
             url,
             tls,
+            plaintext_permitted,
             connection: OnceCell::new(),
             query,
             keys,
@@ -395,7 +417,17 @@ impl ChStore {
 
     async fn connection(&self) -> Result<&Connection> {
         self.connection
-            .get_or_try_init(|| async { connect(self.url.value().await?, self.tls.as_ref()) })
+            .get_or_try_init(|| async {
+                let url = self.url.value().await?;
+                if !self.plaintext_permitted
+                    && let Some(issue) = plaintext_issue(url)
+                {
+                    return Err(Error::Config(format!(
+                        "clickhouse connection_string: {issue}"
+                    )));
+                }
+                connect(url, self.tls.as_ref())
+            })
             .await
     }
 
@@ -541,6 +573,34 @@ mod tests {
         }
     }
 
+    /// A URL that arrives from a secret store is held to the same rule as one
+    /// written in the config.
+    #[tokio::test]
+    async fn a_resolved_plaintext_url_is_refused_before_it_is_dialled() {
+        use dfe_fetcher_core::batch::NoLease;
+        for (url, permitted, refused) in [
+            ("http://ch.example:8123", false, true),
+            ("http://ch.example:8123", true, false),
+            ("http://127.0.0.1:8123", false, false),
+        ] {
+            let store = ChStore::new(
+                "audit",
+                Arc::new(ScaloSecret::new(scalo::SensitiveString::from(url))),
+                None,
+                permitted,
+                "SELECT 1".into(),
+                Vec::new(),
+                Arc::new(NoLease),
+            );
+            let connected = store.connection().await;
+            assert_eq!(
+                matches!(&connected, Err(Error::Config(e)) if e.contains("allow_insecure_transport")),
+                refused,
+                "{url} permitted {permitted}"
+            );
+        }
+    }
+
     #[test]
     fn the_tail_statement_declares_each_key_placeholder_with_the_described_type() {
         use dfe_fetcher_core::batch::NoLease;
@@ -551,6 +611,7 @@ mod tests {
                 "http://x".to_owned(),
             ))),
             None,
+            true,
             "SELECT ts, id, body FROM audit".into(),
             vec!["ts".into(), "id".into()],
             Arc::new(NoLease),

@@ -165,6 +165,8 @@ A `tls` section no client can be built from fails the load. So does one beside a
 
 While a named CA file is missing, no reload is taken and the app keeps its last good settings. A changed `tls` section rebuilds the source on reload. New contents in the same CA file are read at the next restart.
 
+In production (`APP_ENV=production`) an `http://` connection string off loopback is rejected, because the login and the rows cross the network unencrypted. `allow_insecure_transport: true` on the instance lifts it. A literal or `env:` URL is checked at load and a `vault:` or `file:` one at the first tick.
+
 ## ClickHouse read-only users
 
 The store sets `date_time_output_format=iso`, `session_timezone=UTC` and `output_format_json_quote_64bit_integers=0` on every query. A `readonly = 1` user fails with `164 READONLY`. Use `readonly = 2`. From 25.8 a `readonly = 1` user also works with the first two values in its settings profile.

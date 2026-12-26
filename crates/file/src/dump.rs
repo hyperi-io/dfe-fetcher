@@ -122,7 +122,8 @@ impl DumpDecoder {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DumpSpec {
-    /// Globs of the files to read.
+    /// Globs of the files to read. A symbolic link out of the directory a glob
+    /// starts in is skipped.
     pub paths: Vec<String>,
     /// How each file is framed.
     pub decoder: DumpDecoder,
@@ -232,11 +233,34 @@ fn change_time(meta: &std::fs::Metadata) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+/// The directory `pattern` watches, with every link resolved: the path up to
+/// its first wildcard component, or a plain file's own directory. `None` when
+/// it does not exist.
+fn watched_dir(pattern: &str) -> Option<PathBuf> {
+    let path = Path::new(pattern);
+    let fixed: PathBuf = path
+        .components()
+        .take_while(|part| !part.as_os_str().to_string_lossy().contains(['*', '?', '[']))
+        .collect();
+    let dir = if fixed == path {
+        fixed.parent()?
+    } else {
+        &fixed
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    dir.canonicalize().ok()
+}
+
 /// The files `patterns` match right now in `(change time, key)` order, without
 /// the ones at or before `marker` in that same order.
 ///
 /// The ordering and the exclusion read the one key [`Candidate::key`] defines,
-/// so the marker folded from a tick is the last file that tick listed.
+/// so the marker folded from a tick is the last file that tick listed. A
+/// symbolic link that leads out of the watched directory is skipped.
 ///
 /// # Errors
 ///
@@ -250,6 +274,8 @@ pub fn list(
     for pattern in patterns {
         let entries = glob::glob(pattern)
             .map_err(|e| Error::Config(format!("file dump glob `{pattern}`: {e}")))?;
+        let watched = watched_dir(pattern);
+        let mut outside: Vec<PathBuf> = Vec::new();
         for entry in entries {
             let path = entry.map_err(|e| {
                 Error::Source(format!(
@@ -271,7 +297,26 @@ pub fn list(
             if !past_marker(&candidate, marker) {
                 continue;
             }
-            found.push(candidate);
+            // A link planted in the directory must not name a file outside it.
+            let inside = watched.as_ref().is_some_and(|watched| {
+                candidate
+                    .path
+                    .canonicalize()
+                    .is_ok_and(|real| real.starts_with(watched))
+            });
+            if inside {
+                found.push(candidate);
+            } else {
+                outside.push(candidate.path);
+            }
+        }
+        if let Some(first) = outside.first() {
+            tracing::warn!(
+                pattern,
+                skipped = outside.len(),
+                first = %first.display(),
+                "file dump: a symbolic link leads out of the watched directory and is not read"
+            );
         }
     }
     found.sort_by(|a, b| (a.changed_at, a.key()).cmp(&(b.changed_at, b.key())));
@@ -810,6 +855,41 @@ mod tests {
         let second = collect(&dump, Some(&committed)).await.unwrap();
         assert_eq!(second.len(), 1, "the renamed-in file is new by ctime");
         assert_eq!(&second[0].payload[..], b"{\"id\":2}");
+    }
+
+    /// A symlink is read when what it points at is in the watched directory,
+    /// and skipped when it is not. The watched directory can be a link itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_followed_only_inside_the_watched_directory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (watched, outside) = (dir.path().join("watched"), dir.path().join("outside"));
+        for at in [&watched, &outside, &watched.join("sub")] {
+            std::fs::create_dir_all(at).unwrap();
+        }
+        std::fs::write(outside.join("secret.json"), "[]").unwrap();
+        std::fs::write(watched.join("sub/real.json"), "[]").unwrap();
+        symlink(outside.join("secret.json"), watched.join("out.json")).unwrap();
+        symlink("sub/real.json", watched.join("in.json")).unwrap();
+        symlink(&outside, watched.join("dir")).unwrap();
+        symlink(&watched, dir.path().join("link")).unwrap();
+
+        for (pattern, names) in [
+            ("watched/*.json", &["in.json"][..]),
+            ("watched/*/*.json", &["real.json"]),
+            ("link/*.json", &["in.json"]),
+            ("watched/out.json", &[]),
+            ("watched/in.json", &["in.json"]),
+        ] {
+            let listed = list(&[dir.path().join(pattern).display().to_string()], None).unwrap();
+            let found: Vec<_> = listed
+                .iter()
+                .map(|c| c.path.file_name().unwrap().to_str().unwrap())
+                .collect();
+            assert_eq!(found, names, "{pattern}");
+        }
     }
 
     /// The change time a file shares with the committed marker is built from

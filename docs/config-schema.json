@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "Main configuration struct.\n\n## Hot-reload behaviour\n\nThe config file is re-read on SIGHUP, when the file changes, and every\n`config_reload_secs` when that is set. A reload that does not validate is\nrefused and the running config kept. Not every setting takes effect without\na restart.\n\n**Hot-reloaded:**\n- `scheduler.default_interval_secs`, `scheduler.jitter_percent`,\n  `cursor.default_window_hours`, `cursor.on_missing_cursor` -- the scheduler\n  re-reads them on each tick\n- `sources.*.filter`, `output.routes`, `output.topic_suffix`,\n  `kafka.topic_suffix`, `org_id`, `default_org_id`, `unwrap_nested_json`,\n  `accumulate`, `oversize`, `self_regulation` -- each source re-reads them\n  on each tick, and `org_id` and `default_org_id` are also re-read for each\n  extractor record\n- adding, removing or changing a source, `enabled` and credentials\n  included -- its fetch task is started, stopped or rebuilt, its `env:` and\n  `vault:` specs resolved first\n- `ingest.*` -- the listener is closed and started again, `auth_token`\n  resolved first\n- `extractors.*` -- a container extractor added, removed or changed is\n  started, stopped or replaced, and the Vector extractor is rebuilt, as it\n  is when the topic suffix changes\n\n**Requires pod restart:**\n- `output.*` other than the two above -- transports and destinations are\n  built at startup\n- `kafka.*` other than `topic_suffix` -- transport config bound at startup\n- `metrics.*` -- metrics server binds at startup\n- `instance_id` -- cursor key prefix set at startup\n- `cursor.directory` -- cursor store created at startup\n- `scheduler.max_concurrent_fetches` -- semaphore created at startup\n- `dlq.*` -- DLQ created at startup\n- `memory.*` -- memory guard created at startup\n- `config_reload_secs` -- the reloader's own intervals are set at startup\n- `rest_client.*` -- the REST client and credential exchange client are\n  built at startup",
+  "description": "Main configuration struct.\n\n## Hot-reload behaviour\n\nThe config file is re-read on SIGHUP, when the file changes, and every\n`config_reload_secs` when that is set. A reload that does not validate is\nrefused and the running config kept, and an intake that cannot start on its\nnew settings goes back to its last working ones. Not every setting takes\neffect without a restart.\n\n**Hot-reloaded:**\n- `scheduler.default_interval_secs`, `scheduler.jitter_percent`,\n  `cursor.default_window_hours`, `cursor.on_missing_cursor` -- the scheduler\n  re-reads them on each tick\n- `sources.*.filter`, `output.routes`, `output.topic_suffix`,\n  `kafka.topic_suffix`, `org_id`, `default_org_id`, `unwrap_nested_json`,\n  `accumulate`, `oversize`, `self_regulation` -- each source re-reads them\n  on each tick, and `org_id` and `default_org_id` are also re-read for each\n  extractor record\n- adding, removing or changing a source, `enabled` and credentials\n  included -- its fetch task is started, stopped or rebuilt, its `env:` and\n  `vault:` specs resolved first\n- `ingest.*` -- the listener is closed and started again, `auth_token`\n  resolved first\n- `extractors.*` -- a container extractor added, removed or changed is\n  started, stopped or replaced, and the Vector extractor is rebuilt, as it\n  is when the topic suffix changes\n\n**Requires pod restart:**\n- `output.*` other than the two above -- transports and destinations are\n  built at startup\n- `kafka.*` other than `topic_suffix` -- transport config bound at startup\n- `metrics.*` -- metrics server binds at startup\n- `instance_id` -- cursor key prefix set at startup\n- `cursor.directory` -- cursor store created at startup\n- `scheduler.max_concurrent_fetches` -- semaphore created at startup\n- `dlq.*` -- DLQ created at startup\n- `memory.*` -- memory guard created at startup\n- `config_reload_secs` -- the reloader's own intervals are set at startup\n- `rest_client.*` -- the REST client and credential exchange client are\n  built at startup",
   "type": "object",
   "properties": {
     "scheduler": {
@@ -167,6 +167,8 @@
         "vector": {
           "enabled": false,
           "grpc_bind_address": "0.0.0.0:6000",
+          "listen_tls": null,
+          "allow_insecure_transport": false,
           "image": null,
           "instances": [],
           "acknowledgements": {
@@ -6753,6 +6755,11 @@
           ],
           "default": null
         },
+        "allow_insecure_transport": {
+          "description": "`clickhouse` only: take an `http://` connection string off loopback in\nproduction. Default `false`: production refuses it, because the login\nand the rows would cross the network in the clear.",
+          "type": "boolean",
+          "default": false
+        },
         "interval_secs": {
           "description": "Fetch interval; the scheduler default when unset.",
           "type": [
@@ -7437,7 +7444,7 @@
       "type": "object",
       "properties": {
         "paths": {
-          "description": "Globs of the files to read.",
+          "description": "Globs of the files to read. A symbolic link out of the directory a glob\nstarts in is skipped.",
           "type": "array",
           "items": {
             "type": "string"
@@ -7557,7 +7564,7 @@
       "type": "object",
       "properties": {
         "include": {
-          "description": "Globs of the files to follow.",
+          "description": "Globs of the files to follow. Symbolic links are followed wherever they\nlead, as `/var/log/containers` needs.",
           "type": "array",
           "items": {
             "type": "string"
@@ -7724,6 +7731,8 @@
           "default": {
             "enabled": false,
             "grpc_bind_address": "0.0.0.0:6000",
+            "listen_tls": null,
+            "allow_insecure_transport": false,
             "image": null,
             "instances": [],
             "acknowledgements": {
@@ -7930,6 +7939,23 @@
           "type": "string",
           "default": "0.0.0.0:6000"
         },
+        "listen_tls": {
+          "description": "TLS for every listener of this section, as every scalo listener reads\nit. `client_auth: required` is the one way a listener checks who is\npushing. Unset, the listeners serve plaintext, which production refuses\noff loopback without `allow_insecure_transport`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerTlsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "allow_insecure_transport": {
+          "description": "Let the listeners serve plaintext off loopback in production. Default\n`false`. Set `true` only where something else protects the traffic,\nsuch as a mesh that encrypts it.",
+          "type": "boolean",
+          "default": false
+        },
         "image": {
           "description": "The image a container-mode instance runs when it names none, pinned by\ndigest (`timberio/vector:<tag>@sha256:<digest>`). Unset, a container\ninstance without its own `image` is refused at load. A deployment sets\nit from the stack's pinned Vector, `DFE_FETCHER_EXTRACTORS__VECTOR__IMAGE`.",
           "type": [
@@ -7954,6 +7980,124 @@
           }
         }
       }
+    },
+    "ServerTlsConfig": {
+      "description": "The `tls:` section every TLS server reads: a profile, and where its\ncertificate, key and client CA come from.\n\nThe certificate and key each take a `*_file` path or a `*_secret` spec,\nnever both, and the client CA takes `ca_files` or `ca_secret`. A spec is\nanything `scalo::secrets::resolve` reads (`vault:`, `file:`, `aws:`,\n`env:`) and needs the `secrets` feature.\n\n```yaml\ntls:\n  profile: cnsa2\n  cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert\n  key_file: /etc/tls/tls.key        # or key_secret\n  ca_files: /etc/tls/ca.crt         # or a list, or ca_secret\n  client_auth: none                 # none | optional | required\n  reload_interval_secs: 30\n  handshake_timeout_ms: 10000\n```",
+      "type": "object",
+      "properties": {
+        "profile": {
+          "description": "`cnsa2` (default) or `cnsa2-strict`. `public-web` is for clients\nonly and fails here.",
+          "$ref": "#/$defs/CryptoProfile",
+          "default": "cnsa2"
+        },
+        "exception": {
+          "description": "What this listener adds to `cnsa2` for clients that can't meet it,\nwith the reason, as in [`TlsException`].",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsException"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cert_file": {
+          "description": "PEM certificate chain, leaf first.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "cert_secret": {
+          "description": "Secret spec for the PEM certificate chain.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_file": {
+          "description": "PEM private key.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_secret": {
+          "description": "Secret spec for the PEM private key.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "ca_files": {
+          "description": "PEM CA files client certificates must chain to. One path or a list.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "default": []
+        },
+        "ca_secret": {
+          "description": "Secret spec for the PEM CA bundle.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "client_auth": {
+          "description": "Whether clients are asked for a certificate. Default `none`.",
+          "$ref": "#/$defs/ClientAuth",
+          "default": "none"
+        },
+        "reload_interval_secs": {
+          "description": "How often the sources are re-read, in seconds. `0` turns reload off.\nDefault 30.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 30
+        },
+        "handshake_timeout_ms": {
+          "description": "How long a client has to finish its handshake, in milliseconds.\nDefault 10,000.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 10000
+        }
+      },
+      "additionalProperties": false
+    },
+    "ClientAuth": {
+      "description": "Whether a server asks clients for a certificate.",
+      "oneOf": [
+        {
+          "description": "No client certificate is asked for.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "A client certificate is checked against the CA when one is presented.",
+          "type": "string",
+          "const": "optional"
+        },
+        {
+          "description": "Every client presents a certificate that chains to the CA.",
+          "type": "string",
+          "const": "required"
+        }
+      ]
     },
     "VectorInstance": {
       "description": "A managed Vector instance configuration.",
@@ -9522,124 +9666,6 @@
           }
         }
       }
-    },
-    "ServerTlsConfig": {
-      "description": "The `tls:` section every TLS server reads: a profile, and where its\ncertificate, key and client CA come from.\n\nThe certificate and key each take a `*_file` path or a `*_secret` spec,\nnever both, and the client CA takes `ca_files` or `ca_secret`. A spec is\nanything `scalo::secrets::resolve` reads (`vault:`, `file:`, `aws:`,\n`env:`) and needs the `secrets` feature.\n\n```yaml\ntls:\n  profile: cnsa2\n  cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert\n  key_file: /etc/tls/tls.key        # or key_secret\n  ca_files: /etc/tls/ca.crt         # or a list, or ca_secret\n  client_auth: none                 # none | optional | required\n  reload_interval_secs: 30\n  handshake_timeout_ms: 10000\n```",
-      "type": "object",
-      "properties": {
-        "profile": {
-          "description": "`cnsa2` (default) or `cnsa2-strict`. `public-web` is for clients\nonly and fails here.",
-          "$ref": "#/$defs/CryptoProfile",
-          "default": "cnsa2"
-        },
-        "exception": {
-          "description": "What this listener adds to `cnsa2` for clients that can't meet it,\nwith the reason, as in [`TlsException`].",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TlsException"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "cert_file": {
-          "description": "PEM certificate chain, leaf first.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "cert_secret": {
-          "description": "Secret spec for the PEM certificate chain.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "key_file": {
-          "description": "PEM private key.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "key_secret": {
-          "description": "Secret spec for the PEM private key.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "ca_files": {
-          "description": "PEM CA files client certificates must chain to. One path or a list.",
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          ],
-          "default": []
-        },
-        "ca_secret": {
-          "description": "Secret spec for the PEM CA bundle.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "client_auth": {
-          "description": "Whether clients are asked for a certificate. Default `none`.",
-          "$ref": "#/$defs/ClientAuth",
-          "default": "none"
-        },
-        "reload_interval_secs": {
-          "description": "How often the sources are re-read, in seconds. `0` turns reload off.\nDefault 30.",
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 30
-        },
-        "handshake_timeout_ms": {
-          "description": "How long a client has to finish its handshake, in milliseconds.\nDefault 10,000.",
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 10000
-        }
-      },
-      "additionalProperties": false
-    },
-    "ClientAuth": {
-      "description": "Whether a server asks clients for a certificate.",
-      "oneOf": [
-        {
-          "description": "No client certificate is asked for.",
-          "type": "string",
-          "const": "none"
-        },
-        {
-          "description": "A client certificate is checked against the CA when one is presented.",
-          "type": "string",
-          "const": "optional"
-        },
-        {
-          "description": "Every client presents a certificate that chains to the CA.",
-          "type": "string",
-          "const": "required"
-        }
-      ]
     },
     "CoalesceConfig": {
       "description": "How `send_batch` joins small blocks for one endpoint into one `RouteBatch`\ncall.\n\nWhen a call slot is free, the next queued block goes out with every block\nqueued behind it, up to `max_batch_bytes` and `max_message_size` encoded,\nwith no timer. A block at that cap or over it is sent at once on its own.\n`send_timeout_ms` bounds the wait for a slot too.",

@@ -35,7 +35,7 @@ use serde_json::Value;
 use bytes::Bytes;
 use dfe_fetcher_core::autoparse::Autoparsers;
 use dfe_fetcher_core::checkpoint::CheckpointValue;
-use dfe_fetcher_core::error::{Error, Result};
+use dfe_fetcher_core::error::{Error, Result, quoted};
 use dfe_fetcher_core::metric_names;
 use dfe_fetcher_core::rules::splice_fields;
 use dfe_fetcher_core::{Mark, Row, RowSource, RowStream, SourceMaturity, TickCtx, UnitSpec};
@@ -209,7 +209,7 @@ impl RestShape {
     ) -> Result<reqwest::Url> {
         let joined = join_url(base_url, path.render(ctx)?);
         let mut url = reqwest::Url::parse(&joined)
-            .map_err(|e| Error::Config(format!("request URL `{joined}`: {e}")))?;
+            .map_err(|e| Error::Config(format!("request URL `{}`: {e}", quoted(&joined))))?;
         {
             let mut pairs = url.query_pairs_mut();
             for (name, value) in query.render(ctx)? {
@@ -323,7 +323,7 @@ impl RestShape {
     ) -> Result<(reqwest::Url, HeaderMap, Option<Value>)> {
         let mut url = if let Some(next) = &state.next_url {
             reqwest::Url::parse(next)
-                .map_err(|e| Error::Source(format!("next page URL `{next}`: {e}")))?
+                .map_err(|e| Error::Source(format!("next page URL `{}`: {e}", quoted(next))))?
         } else {
             Self::request_url(base_url, &request.path, &request.query, ctx)?
         };
@@ -544,7 +544,7 @@ impl RestShape {
                     tracing::warn!(
                         source,
                         unit = %unit,
-                        upload = %key,
+                        upload = %quoted(&key),
                         initiated = %at,
                         "a multipart upload begun over a day ago holds this unit's listing; nothing newer is read until it completes or is aborted"
                     );
@@ -619,6 +619,19 @@ impl RestShape {
             );
         }
         let listing = listing?;
+        if let Some(key) = &listing.first_refused {
+            let (source, unit) = (&self.bound.connection_id, &endpoint.unit.name);
+            metrics::counter!(metric_names::OBJECT_KEYS_REFUSED_TOTAL, "source" => source.clone(), "unit" => unit.to_string()).increment(listing.refused);
+            if self.first_warning(format!("refused keys {unit}")) {
+                tracing::warn!(
+                    source,
+                    unit = %unit,
+                    key = %quoted(key),
+                    refused = listing.refused,
+                    "an object key with a `.` or `..` segment is not read: its URL is another object's (logged once, counted every listing)"
+                );
+            }
+        }
         Ok(Page {
             rows: futures::stream::iter(listing.items.into_iter().map(Ok)).boxed(),
             state: Pager::None.first(),
@@ -803,8 +816,9 @@ impl RestShape {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::Array(keys)) => Ok(keys.clone()),
             Some(other) => Err(Error::Decode(format!(
-                "unit `{}`: construct.keyset.keys_at `{keys_at}` holds {other}, not a list",
-                endpoint.unit.name
+                "unit `{}`: construct.keyset.keys_at `{keys_at}` holds {}, not a list",
+                endpoint.unit.name,
+                quoted(&other.to_string())
             ))),
         }
     }
@@ -1050,8 +1064,9 @@ impl<'a> LookupBatch<'a> {
                     })
                     .map_err(|e| {
                         Error::Decode(format!(
-                            "unit `{}`: manifest position `{position}` is not RFC 3339: {e}",
-                            endpoint.unit.name
+                            "unit `{}`: manifest position `{}` is not RFC 3339: {e}",
+                            endpoint.unit.name,
+                            quoted(&position)
                         ))
                     })?
                     .with_timezone(&chrono::Utc);
@@ -1282,7 +1297,7 @@ impl<'a> Tick<'a> {
                     |_| String::from_utf8_lossy(payload).into_owned(),
                     |id| id.as_str().map_or_else(|| id.to_string(), str::to_owned),
                 );
-                self.skipped_named.push(id);
+                self.skipped_named.push(quoted(&id).into_owned());
             }
             return Ok(None);
         }
@@ -1310,7 +1325,7 @@ impl<'a> Tick<'a> {
         let key = self
             .fields
             .iter()
-            .map(|(name, value)| format!("{name}={value}"))
+            .map(|(name, value)| format!("{name}={}", quoted(&value.to_string())))
             .collect::<Vec<_>>()
             .join(" ");
         tracing::warn!(

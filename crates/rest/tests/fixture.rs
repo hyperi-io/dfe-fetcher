@@ -2588,6 +2588,28 @@ async fn an_instance_unit_runs_an_endpoint_under_its_own_name_and_topic() {
     assert_eq!(fx.paths(), ["/keyed/alpha", "/keyed/beta"]);
 }
 
+/// The provider's text in a manifest or keyset refusal is quoted short.
+#[tokio::test]
+async fn a_refused_manifest_item_or_key_list_is_quoted_short() {
+    let fx = common::start().await;
+    let manifest = format!(
+        "{PLAIN}vars: {{ long: \"\" }}\nendpoints:\n  - unit: files\n    path: /manifest/list\n    rows: {{ decoder: json_array }}\n    construct:\n      manifest:\n        item_request: {{ path: \"/manifest/blob/{{{{ item.id }}}}\" }}\n        rows: {{ decoder: json_array }}\n        key: \"{{{{ item.id }}}}\"\n        position: \"{{{{ vars.long }}}}\"\n"
+    );
+    let instance = format!(
+        "profile: x\ntopic: t\nauth: {{ mode: none }}\nvars: {{ long: {} }}\n",
+        "y".repeat(100_000)
+    );
+    let error = fetch(&shape(&fx, &manifest, &instance), "files", None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("yyyy") && error.len() < 400,
+        "{}",
+        error.len()
+    );
+}
+
 /// A lister unit (the S3 backend): the signed listing walked on its
 /// continuation token, the objects newer than the cutoff (the window's
 /// start on a first tick, the checkpoint after) read oldest first, each

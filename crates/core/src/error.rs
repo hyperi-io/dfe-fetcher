@@ -12,7 +12,23 @@
 //! profile declared that refusal a throttle, so the metrics label comes from
 //! typed fields rather than from matching on the message text.
 
+use std::borrow::Cow;
+
 use thiserror::Error;
+
+/// The most of a provider's own text, in bytes, that a message quotes.
+const QUOTED_BYTES: usize = 200;
+
+/// `text` as an error or a log line quotes it: whole, or its first 200 bytes
+/// and the length it had.
+#[must_use]
+pub fn quoted(text: &str) -> Cow<'_, str> {
+    if text.len() <= QUOTED_BYTES {
+        return Cow::Borrowed(text);
+    }
+    let cut = &text[..text.floor_char_boundary(QUOTED_BYTES)];
+    Cow::Owned(format!("{cut}... ({} bytes)", text.len()))
+}
 
 /// Error raised by a shape, the batcher, the rules or a checkpoint store.
 #[derive(Error, Debug)]

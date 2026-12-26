@@ -7,8 +7,9 @@ description: |-
 
   The config file is re-read on SIGHUP, when the file changes, and every
   `config_reload_secs` when that is set. A reload that does not validate is
-  refused and the running config kept. Not every setting takes effect without
-  a restart.
+  refused and the running config kept, and an intake that cannot start on its
+  new settings goes back to its last working ones. Not every setting takes
+  effect without a restart.
 
   **Hot-reloaded:**
   - `scheduler.default_interval_secs`, `scheduler.jitter_percent`,
@@ -183,6 +184,8 @@ properties:
       vector:
         enabled: false
         grpc_bind_address: 0.0.0.0:6000
+        listen_tls: null
+        allow_insecure_transport: false
         image: null
         instances: []
         acknowledgements:
@@ -5921,6 +5924,13 @@ $defs:
         - $ref: "#/$defs/ClientTlsConfig"
         - type: "null"
         default: null
+      allow_insecure_transport:
+        description: |-
+          `clickhouse` only: take an `http://` connection string off loopback in
+          production. Default `false`: production refuses it, because the login
+          and the rows would cross the network in the clear.
+        type: boolean
+        default: false
       interval_secs:
         description: Fetch interval; the scheduler default when unset.
         type:
@@ -6475,7 +6485,9 @@ $defs:
     type: object
     properties:
       paths:
-        description: Globs of the files to read.
+        description: |-
+          Globs of the files to read. A symbolic link out of the directory a glob
+          starts in is skipped.
         type: array
         items:
           type: string
@@ -6575,7 +6587,9 @@ $defs:
     type: object
     properties:
       include:
-        description: Globs of the files to follow.
+        description: |-
+          Globs of the files to follow. Symbolic links are followed wherever they
+          lead, as `/var/log/containers` needs.
         type: array
         items:
           type: string
@@ -6706,6 +6720,8 @@ $defs:
         default:
           enabled: false
           grpc_bind_address: 0.0.0.0:6000
+          listen_tls: null
+          allow_insecure_transport: false
           image: null
           instances: []
           acknowledgements:
@@ -6867,6 +6883,23 @@ $defs:
           `grpc_bind_address` of its own, or on `vector` when there is none.
         type: string
         default: 0.0.0.0:6000
+      listen_tls:
+        description: |-
+          TLS for every listener of this section, as every scalo listener reads
+          it. `client_auth: required` is the one way a listener checks who is
+          pushing. Unset, the listeners serve plaintext, which production refuses
+          off loopback without `allow_insecure_transport`.
+        anyOf:
+        - $ref: "#/$defs/ServerTlsConfig"
+        - type: "null"
+        default: null
+      allow_insecure_transport:
+        description: |-
+          Let the listeners serve plaintext off loopback in production. Default
+          `false`. Set `true` only where something else protects the traffic,
+          such as a mesh that encrypts it.
+        type: boolean
+        default: false
       image:
         description: |-
           The image a container-mode instance runs when it names none, pinned by
@@ -6896,6 +6929,113 @@ $defs:
         $ref: "#/$defs/AcknowledgementsConfig"
         default:
           enabled: true
+  ServerTlsConfig:
+    description: |-
+      The `tls:` section every TLS server reads: a profile, and where its
+      certificate, key and client CA come from.
+
+      The certificate and key each take a `*_file` path or a `*_secret` spec,
+      never both, and the client CA takes `ca_files` or `ca_secret`. A spec is
+      anything `scalo::secrets::resolve` reads (`vault:`, `file:`, `aws:`,
+      `env:`) and needs the `secrets` feature.
+
+      ```yaml
+      tls:
+        profile: cnsa2
+        cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert
+        key_file: /etc/tls/tls.key        # or key_secret
+        ca_files: /etc/tls/ca.crt         # or a list, or ca_secret
+        client_auth: none                 # none | optional | required
+        reload_interval_secs: 30
+        handshake_timeout_ms: 10000
+      ```
+    type: object
+    properties:
+      profile:
+        description: |-
+          `cnsa2` (default) or `cnsa2-strict`. `public-web` is for clients
+          only and fails here.
+        $ref: "#/$defs/CryptoProfile"
+        default: cnsa2
+      exception:
+        description: |-
+          What this listener adds to `cnsa2` for clients that can't meet it,
+          with the reason, as in [`TlsException`].
+        anyOf:
+        - $ref: "#/$defs/TlsException"
+        - type: "null"
+        default: null
+      cert_file:
+        description: PEM certificate chain, leaf first.
+        type:
+        - string
+        - "null"
+        default: null
+      cert_secret:
+        description: Secret spec for the PEM certificate chain.
+        type:
+        - string
+        - "null"
+        default: null
+      key_file:
+        description: PEM private key.
+        type:
+        - string
+        - "null"
+        default: null
+      key_secret:
+        description: Secret spec for the PEM private key.
+        type:
+        - string
+        - "null"
+        default: null
+      ca_files:
+        description: PEM CA files client certificates must chain to. One path or a list.
+        anyOf:
+        - type: string
+        - type: array
+          items:
+            type: string
+        default: []
+      ca_secret:
+        description: Secret spec for the PEM CA bundle.
+        type:
+        - string
+        - "null"
+        default: null
+      client_auth:
+        description: Whether clients are asked for a certificate. Default `none`.
+        $ref: "#/$defs/ClientAuth"
+        default: none
+      reload_interval_secs:
+        description: |-
+          How often the sources are re-read, in seconds. `0` turns reload off.
+          Default 30.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 30
+      handshake_timeout_ms:
+        description: |-
+          How long a client has to finish its handshake, in milliseconds.
+          Default 10,000.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 10000
+    additionalProperties: false
+  ClientAuth:
+    description: Whether a server asks clients for a certificate.
+    oneOf:
+    - description: No client certificate is asked for.
+      type: string
+      const: none
+    - description: A client certificate is checked against the CA when one is presented.
+      type: string
+      const: optional
+    - description: Every client presents a certificate that chains to the CA.
+      type: string
+      const: required
   VectorInstance:
     description: A managed Vector instance configuration.
     type: object
@@ -8671,113 +8811,6 @@ $defs:
           enabled: true
           max_batch_bytes: 65536
           in_flight: 4
-  ServerTlsConfig:
-    description: |-
-      The `tls:` section every TLS server reads: a profile, and where its
-      certificate, key and client CA come from.
-
-      The certificate and key each take a `*_file` path or a `*_secret` spec,
-      never both, and the client CA takes `ca_files` or `ca_secret`. A spec is
-      anything `scalo::secrets::resolve` reads (`vault:`, `file:`, `aws:`,
-      `env:`) and needs the `secrets` feature.
-
-      ```yaml
-      tls:
-        profile: cnsa2
-        cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert
-        key_file: /etc/tls/tls.key        # or key_secret
-        ca_files: /etc/tls/ca.crt         # or a list, or ca_secret
-        client_auth: none                 # none | optional | required
-        reload_interval_secs: 30
-        handshake_timeout_ms: 10000
-      ```
-    type: object
-    properties:
-      profile:
-        description: |-
-          `cnsa2` (default) or `cnsa2-strict`. `public-web` is for clients
-          only and fails here.
-        $ref: "#/$defs/CryptoProfile"
-        default: cnsa2
-      exception:
-        description: |-
-          What this listener adds to `cnsa2` for clients that can't meet it,
-          with the reason, as in [`TlsException`].
-        anyOf:
-        - $ref: "#/$defs/TlsException"
-        - type: "null"
-        default: null
-      cert_file:
-        description: PEM certificate chain, leaf first.
-        type:
-        - string
-        - "null"
-        default: null
-      cert_secret:
-        description: Secret spec for the PEM certificate chain.
-        type:
-        - string
-        - "null"
-        default: null
-      key_file:
-        description: PEM private key.
-        type:
-        - string
-        - "null"
-        default: null
-      key_secret:
-        description: Secret spec for the PEM private key.
-        type:
-        - string
-        - "null"
-        default: null
-      ca_files:
-        description: PEM CA files client certificates must chain to. One path or a list.
-        anyOf:
-        - type: string
-        - type: array
-          items:
-            type: string
-        default: []
-      ca_secret:
-        description: Secret spec for the PEM CA bundle.
-        type:
-        - string
-        - "null"
-        default: null
-      client_auth:
-        description: Whether clients are asked for a certificate. Default `none`.
-        $ref: "#/$defs/ClientAuth"
-        default: none
-      reload_interval_secs:
-        description: |-
-          How often the sources are re-read, in seconds. `0` turns reload off.
-          Default 30.
-        type: integer
-        format: uint64
-        minimum: 0
-        default: 30
-      handshake_timeout_ms:
-        description: |-
-          How long a client has to finish its handshake, in milliseconds.
-          Default 10,000.
-        type: integer
-        format: uint64
-        minimum: 0
-        default: 10000
-    additionalProperties: false
-  ClientAuth:
-    description: Whether a server asks clients for a certificate.
-    oneOf:
-    - description: No client certificate is asked for.
-      type: string
-      const: none
-    - description: A client certificate is checked against the CA when one is presented.
-      type: string
-      const: optional
-    - description: Every client presents a certificate that chains to the CA.
-      type: string
-      const: required
   CoalesceConfig:
     description: |-
       How `send_batch` joins small blocks for one endpoint into one `RouteBatch`

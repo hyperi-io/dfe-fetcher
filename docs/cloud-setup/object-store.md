@@ -287,6 +287,10 @@ The keys `AccessKeyId` / `SecretAccessKey` (AWS casing) are also accepted.
    `filtered`, `oversize` and `flushes` counts on every tick. A refused
    listing logs `unit tick failed` with the API's text.
 
+   An object key with a `.` or `..` path segment is never read, because its
+   URL is another object's. The first one is logged and each counts in
+   `dfe_fetcher_object_keys_refused_total` at every listing.
+
 3. The health check is the key pair resolving, with no probe request.
 
 4. Emitted records carry a `_dfe_fetcher_object` envelope with
