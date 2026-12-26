@@ -51,8 +51,6 @@ dfe-fetcher never writes, modifies, or deletes anything.
 
 ## Required Permissions
 
-What each part of the delegated call needs:
-
 | Service | Object/Endpoint/Scope | IAM role or grant | Notes |
 | --- | --- | --- | --- |
 | Admin SDK API (Reports) | `admin/reports/v1/activity/users/all/applications/<app>` | API enabled on the GCP project | Must be enabled on the host project or every call 403s |
@@ -170,8 +168,9 @@ sources:
 impersonated admin belongs to - correct for single-tenant deployments. Set an
 explicit C-prefixed ID for reseller scenarios alone.
 
-As environment variables, over a config file that lists the services. No
-variable names one and a source with none listed fetches nothing:
+As environment variables, over a config file that lists the services (a source with none
+listed fetches nothing). To list them here too:
+`DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__SERVICES="[{name=login}]"`:
 
 ```bash
 DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__ENABLED="true"

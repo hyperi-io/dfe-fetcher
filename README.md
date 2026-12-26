@@ -138,17 +138,13 @@ A default build has the REST sources and the file dump. The database engines and
 
 ## Configuration
 
-[config.example.yaml](config.example.yaml) is the annotated reference, [docs/config-schema.yaml](docs/config-schema.yaml) the generated list of every key the fetcher defines and [docs/reference/profile-grammar.md](docs/reference/profile-grammar.md) the profile grammar field by field. The runtime's sections (`memory`, `logger`, `version_check`) are in [docs/reference/configuration.md](docs/reference/configuration.md).
+[config.example.yaml](config.example.yaml) is the annotated reference, [docs/config-schema.yaml](docs/config-schema.yaml) the generated list of every key the fetcher defines and [docs/reference/profile-grammar.md](docs/reference/profile-grammar.md) the profile grammar field by field. The runtime's `memory` section is in [docs/reference/configuration.md](docs/reference/configuration.md#memory) and `logger` and `version_check` are in the example.
 
 Settings load through a cascade: CLI flags, then `DFE_FETCHER_*` environment variables, then the config file, then defaults. The file is the one `--config` names, else the one `DFE_FETCHER_CONFIG` names. With neither, scalo searches for `settings.yaml` and `defaults.yaml` and reads `.env` from the working directory.
 
-Most providers have a typed block (`sources.aws`, `sources.okta` and so on). A second account goes in that block's `connections` list where it has one, else in a `sources.rest.<id>` instance. An API with no typed block is also a `sources.rest.<id>` instance, on a shipped or inline profile. The id is the connection id: the end of the cursor key, the metric and log label and the prefix of `_source_fetcher` on every record.
+Most providers have a typed block (`sources.aws`, `sources.okta` and so on). A second account goes in that block's `connections` list where it has one, else in a `sources.rest.<id>` instance. An API with no typed block is also a `sources.rest.<id>` instance, on a shipped or inline profile. The id is the connection id. It follows the instance id in every cursor key, labels the metrics and logs and starts `_source_fetcher` on every record.
 
-A source's credential fields, the identity fields of the typed blocks (tenant, account, client id and the like), `ingest.auth_token` and a container extractor's `env` values take a spec: `vault:<mount>/<path>:<key>` (or its `bao:` and `openbao:` spellings), `env:NAME`, `file:<path>` or a literal. `credential_secret` and `private_key_secret` reject a literal. The Kafka SASL fields, a Pub/Sub subscription's `project_id`, and `client_id` and `username` under `sources.rest.<id>.auth` are used as written.
-
-Identity fields resolve at startup and one that can't be resolved stops the process with a configuration error. A reload that changes a source resolves its specs again. A provider secret resolves on first use and is held until its source is rebuilt or the process restarts. A secret rotated behind an unchanged spec takes a restart.
-
-The fetcher is built without the AWS Secrets Manager resolver, so an `aws:` spec in a source credential fails the load. In an identity field it stops startup, and on a reload the running sources are kept. [Credentials in Kubernetes](docs/cloud-setup/README.md#credentials-in-kubernetes) shows how a deployment supplies them.
+Credentials take a spec: `vault:<mount>/<path>:<key>`, `env:NAME`, `file:<path>` or a literal. [Credential specs](docs/reference/configuration.md#credential-specs) lists which fields take one and when each resolves. [Credentials in Kubernetes](docs/cloud-setup/README.md#credentials-in-kubernetes) shows how a deployment supplies credentials.
 
 Each REST source is a shipped profile under `crates/fetcher/profiles/`, and databases and files are separate source kinds (`sources.db`, `sources.file`). A profile's `maturity` is repeated in [docs/capability-catalog.yaml](docs/capability-catalog.yaml), and the fetcher warns at startup for any enabled source that is not stable. [docs/cloud-setup/README.md](docs/cloud-setup/README.md) indexes the setup guides.
 

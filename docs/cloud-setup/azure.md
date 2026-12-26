@@ -53,8 +53,6 @@ A field Azure sends as JSON text in an `activity_log`, `defender`, `entra_provis
 
 ## Required Permissions
 
-The role or Graph permission each service needs, on the one app registration:
-
 | Service | API / Audience | Role / Permission | Type |
 | --- | --- | --- | --- |
 | `activity_log` | Azure Management | `Reader` on subscription | RBAC |

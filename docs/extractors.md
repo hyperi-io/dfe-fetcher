@@ -111,9 +111,11 @@ flowchart LR
 
 ## How it works
 
-The shipped image has no Docker or podman client, so a container extractor or a managed Vector container fails there. Running either takes a derived image with the client installed, and a daemon the fetcher's user (uid 1000) can reach: a mounted socket, or `DOCKER_HOST` or `CONTAINER_HOST` naming a remote one. Whoever reaches that daemon has root on its host. The release binary run on a host with Docker or podman needs neither. A Vector sidecar needs no client.
+The shipped image has no Docker or podman client, so a container extractor or a managed Vector container fails there. A container extractor runs the client its `runtime` names and managed Vector always runs `docker`. Either takes a derived image with that client and a daemon the fetcher's user (uid 1000) can reach: a mounted socket, or `DOCKER_HOST` or `CONTAINER_HOST` naming a remote one. Whoever reaches a rootful daemon has root on its host.
 
-A container extractor runs its tool in Docker or podman. A scheduled one runs every `interval_secs` and waits between runs. A continuous one starts at once and is restarted after it exits.
+The release binary on a host needs no derived image but its user must reach the daemon. A Vector sidecar needs no client.
+
+A container extractor runs its tool in Docker or podman. A scheduled one runs every `interval_secs`, and a run longer than that is followed at once by the next. A continuous one starts at once and is restarted after it exits.
 
 ```mermaid
 ---
@@ -182,21 +184,21 @@ stateDiagram-v2
 
 *Figure 3. L4 Detail -- Container extractor stop.* Up: L4 Detail -- Container extractor lifecycle, above.
 
-Anyone who can run `docker inspect` can read a container's `env` values. `config-check` hides one only where its name looks like a secret. Write every sensitive value as a reference (`vault:`, `env:` or `file:`), never a literal, so the config file and the checks never hold it.
+Anyone who can run `docker inspect` can read a container's `env` values. `config-check` hides one only where its name looks like a secret. Write every sensitive value as a reference (`vault:`, `env:` or `file:`), never a literal, so the config file never holds it.
 
-The backoff doubles up to 64 s, or up to `max_restart_backoff_secs` when that is lower. It resets once a run stays up for `stable_after_secs`. A container that exits more than `max_restart_attempts` times with no stable run between stops for good (0, the default, restarts it forever). A managed Vector container that exits restarts on the same backoff with those settings at their defaults and counts in `dfe_fetcher_extractor_runs_total`. No health check runs during a run: an extractor is judged by its container's exit.
+The backoff doubles up to 64 s, or `max_restart_backoff_secs` when lower, and resets once a run stays up for `stable_after_secs`. A container that exits more than `max_restart_attempts` times with no stable run between stops for good (0, the default, restarts it forever). A managed Vector container that exits or can't start is tried again on the same backoff with those settings at their defaults and counts in `dfe_fetcher_extractor_runs_total`. The sources and other intakes carry on. No health check runs during a run: an extractor is judged by its container's exit.
 
-Each container is named `dfe-fetcher-<name>` (or `dfe-fetcher-vector-<name>` for Vector) and labelled `managed-by=dfe-fetcher`. A container a dead fetcher left under that name is removed before the start. Two fetchers on one container host therefore need different extractor names or each removes the other's running container.
+Each container is named `dfe-fetcher-<name>` (or `dfe-fetcher-vector-<name>` for Vector) and labelled `managed-by=dfe-fetcher`. A container a dead fetcher left under that name is removed before the start. Two fetchers on one host need different extractor names or each removes the other's running container.
 
-A container without the label is never removed. A container extractor logs the clash and tries again on its schedule or its restart backoff. A managed Vector instance fails startup or the reload, and one that meets the clash on a later restart tries again on its backoff.
+A container without the label is never removed. The extractor logs the clash and tries again on its schedule or its restart backoff.
 
-The stdout reader and the ingest server hand each line or body to the sink as it came. The Vector receiver converts a push's events to JSON first. The sink stamps them as the [Emitter](delivery.md) page sets out.
+Each line or body reaches the sink as it came, except that a Vector push's events become JSON first. The sink stamps them as the [Emitter](delivery.md) page sets out.
 
 ## Interfaces
 
-The ingest server needs `ingest.auth_token`, and every `/ingest` call carries `Authorization: Bearer <token>`. With no token it won't start unless `ingest.allow_unauthenticated: true` is set. `/livez` and `/readyz` are exempt. `/ingest/{source}/{topic}` takes its topic from the URL, so an open listener lets anything that reaches the port write to any topic. A rejected token is counted in `auth_failures_total{reason}`. Rejected and accepted requests each log one line in 10 s with the sender's address.
+The ingest server needs `ingest.auth_token`, and every `/ingest` call carries `Authorization: Bearer <token>`. With no token it won't start unless `ingest.allow_unauthenticated: true` is set. `/livez` and `/readyz` are exempt. `/ingest/{source}/{topic}` takes its topic from the URL, so an open listener lets anything that reaches the port write to any topic. A rejected token is counted in `auth_failures_total{reason}`. With a token set, rejected and accepted requests each log at most one line in 10 s with the sender's address. An open listener logs neither.
 
-The ingest server checks the token, then reads the whole body into memory before it delivers it. `ingest.max_body_size` (10 MiB) bounds one body and the listener takes 10,000 connections, with no budget across them. So anything with a token, or anything that reaches the port of a listener with none, can make it hold up to 10,000 x 10 MiB, about 98 GiB, and 26 full bodies pass the chart's 256 MiB limit. Set `ingest.max_body_size` to your largest record.
+The ingest server checks the token, then reads the whole body into memory before it delivers it. `ingest.max_body_size` (10 MiB) bounds one body and no budget covers them all. Set it to your largest record and give the listener a token.
 
 The Vector receiver speaks cleartext gRPC unless `extractors.vector.listen_tls` is set, so a proxy in front of it must speak h2c. In production (`APP_ENV=production`) a cleartext listener off loopback is rejected at load unless `extractors.vector.allow_insecure_transport` is `true`, for traffic a mesh or a TLS proxy already protects. Both keys cover every Vector listener.
 
@@ -209,16 +211,16 @@ A Vector push names no instance, so the listener it arrives on decides its topic
 What each mode guarantees its sender:
 
 - Vector: With `extractors.vector.acknowledgements.enabled` (the default), a push is answered `OK` once the outputs took its events or the DLQ confirmed them, and `UNAVAILABLE` otherwise. Vector's sink retries. A push still unanswered near its 25 s hold budget is answered `UNAVAILABLE` too, so a slow output can duplicate but not lose. Disabled, a push is answered once queued and a crash loses it. Under memory pressure a push is rejected `UNAVAILABLE` before any work.
-- HTTP: With `ingest.acknowledgements.enabled` (the default), `/ingest` answers `200` once the outputs took the record or the DLQ confirmed it, and `503` otherwise, with `Retry-After` on backpressure. Disabled, it answers `200` at once and holds the record until the outputs take it. At most `accumulate.in_flight` records wait that way, and past that `/ingest` answers `503` with `Retry-After`. A crash, or a shutdown while the outputs still reject it, loses the record.
-- stdout: A pipe can't be read twice, so a line the outputs can't take is held and sent again (every 200 ms to 5 s under backpressure and every 1 s to 30 s after a failure). The container blocks on its writes meanwhile. A reload that changes the container stops it at once. Its replacement starts when the held line is taken, on the new topic where the reload renamed it. A line is dropped and counted when it is over `oversize.max_record_bytes`, when there is no output or when it is still held at shutdown.
+- HTTP: With `ingest.acknowledgements.enabled` (the default), `/ingest` answers `200` once the outputs took the record or the DLQ confirmed it and `503` when they don't, with `Retry-After` on backpressure. A request still open after 30 s is answered `408` and its record may have been sent, so retry that too. Disabled, it answers `200` at once and holds the record until the outputs take it. At most `accumulate.in_flight` records wait that way, and past that `/ingest` answers `503` with `Retry-After`. A crash, or a shutdown while the outputs still reject it, loses the record.
+- stdout: A pipe can't be read twice, so a line the outputs can't take is held and sent again (every 200 ms to 5 s under backpressure and every 1 s to 30 s after a failure). The container blocks on its writes meanwhile. A reload that changes the container stops it at once. The held line goes to the new topic if the reload renamed it, and the replacement starts once that line is taken. A line is dropped and counted when it is over `oversize.max_record_bytes`, when there is no output or when it is still held at shutdown.
 
 ## Shutdown, reload and timeouts
 
-At shutdown the extractors deliver what they hold for up to 20 s before the outputs close. A Vector or ingest listener that can't bind fails the process at startup. So does a container runtime that can't run for managed Vector. The pod restarts rather than stay Ready with a dead intake.
+At shutdown the extractors deliver what they hold for up to 20 s before the outputs close. A Vector or ingest listener that can't bind fails the process at startup. The pod restarts rather than stay Ready with a dead intake.
 
 A reload never stops the process. An intake that can't start on its new settings logs an error and goes back to its last working ones, and the sources and other intakes carry on. Where the reload changed its token, `allow_unauthenticated`, `listen_tls` or `allow_insecure_transport` it doesn't go back, because that would serve what the reload replaced. There, and where the last working ones fail too, it stays stopped and is tried again every 30 s. While an `ingest.auth_token` doesn't resolve, a listener that has a token keeps it and one that ran without a token is stopped. It is tried again every 30 s and the other intakes take the reload.
 
-A scheduled container's `timeout_secs` bounds the whole run, stdout included. At the timeout the container is killed, again each second for up to 5 minutes while the runtime rejects the kill. After that the run fails with a warning that names the container it may leave. Stopping a container has the same limit, so a hung client can't keep a reload from starting the replacement.
+`timeout_secs` bounds how long a scheduled container runs once its image is pulled. A line the outputs can't take can hold the run open longer. At the timeout the container is killed, again each second for up to 5 minutes while the runtime rejects the kill. After that the run fails with a warning that names the container it may leave. Stopping a container extractor has the same limit and a managed Vector container gets 15 s, so a hung client can't keep a reload from starting the replacement.
 
 ## Profile, container or Vector
 
@@ -425,11 +427,9 @@ A log file the fetcher can read is a `sources.file` tail unit, not a container. 
 
 ## Key metrics
 
-The intakes' series on `/metrics`:
-
 | Metric | Healthy when |
 |---|---|
-| `dfe_fetcher_extractor_runs_total{name,status}` | `status="error"` stays flat. A rise is a container run that failed to start, timed out or exited non-zero, or a managed Vector container that exited or failed a restart. A managed Vector container that fails its first start isn't counted |
+| `dfe_fetcher_extractor_runs_total{name,status}` | `status="error"` stays flat. A rise is a container run that failed to start, timed out or exited non-zero, or a managed Vector container that exited non-zero or failed to start. A clean exit counts as `success` |
 | `dfe_fetcher_extractor_restart_exhausted_total` | Zero. Any count is a container stopped for good |
 | `dfe_fetcher_extractor_records_failed_total{extractor,outcome}` | No `dropped` outcomes |
 | `dfe_fetcher_ingest_requests_total{status}` | `status="error"` stays rare |

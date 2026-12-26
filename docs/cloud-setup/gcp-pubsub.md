@@ -13,7 +13,7 @@ log entries delivered through a Cloud Logging sink into a Pub/Sub topic.
 
 ## Overview
 
-dfe-fetcher consumes Pub/Sub via **REST synchronous pull**. For each configured subscription it calls `POST /v1/projects/<project>/subscriptions/<sub>:pull` once per tick, delivers the messages, and then, not before, acknowledges them with `POST /v1/projects/<project>/subscriptions/<sub>:acknowledge`, 500 ids a request: a batch the transport rejects is never acknowledged, so the broker redelivers it rather than losing it.
+dfe-fetcher consumes Pub/Sub via **REST synchronous pull**. For each configured subscription it calls `POST /v1/projects/<project>/subscriptions/<sub>:pull` once per tick. It acknowledges messages only after delivering them, 500 ids a request, with `POST /v1/projects/<project>/subscriptions/<sub>:acknowledge`, and the broker redelivers the rest. A record the transport can never take is [dead-lettered or dropped](../delivery.md) and acknowledged.
 
 Each message's base64 `data` field is decoded. A JSON object (typical for Cloud Logging sink payloads, where `data` is a base64-encoded `LogEntry`) is emitted as itself, any other JSON value as `{"payload": <value>}`, and text that is not JSON as `{"data": "..."}`. The Pub/Sub envelope (the subscription's full `projects/<p>/subscriptions/<s>` path, message ID, publish time, attributes, ordering key) is attached under `_dfe_fetcher_pubsub` on every record. Each subscription produces records tagged `gcp_pubsub.<subscription-id>`. A field inside the message with JSON text in it lands as that text whatever `unwrap_nested_json` says.
 
@@ -42,8 +42,6 @@ administers Pub/Sub.
   identity to the topic.
 
 ## Required Permissions
-
-The role each identity on the path needs:
 
 | Service | Object/Endpoint/Scope | IAM role or grant | Notes |
 | --- | --- | --- | --- |

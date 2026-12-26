@@ -4386,7 +4386,7 @@
       ]
     },
     "SignatureDigest": {
-      "description": "The digest a signature is made with.\n\nThe same digest hashes the body and the signed headers where the canonical\nstring carries those, because every supported scheme uses one hash\nthroughout. `sha1` is for Duo's legacy v2 scheme, which a signature block\nthat names no scheme falls back to.",
+      "description": "The digest a signature is made with.\n\nThe same digest hashes the body and the signed headers where the canonical\nstring carries those, because every supported scheme uses one hash\nthroughout. `sha1` is for Duo's legacy v2 scheme.",
       "oneOf": [
         {
           "description": "SHA-1; Duo v2 only.",
@@ -4777,7 +4777,7 @@
           "default": null
         },
         "retention": {
-          "description": "How far back the provider still serves records. Set it only where the\nprovider refuses a request for older ones: a unit further behind starts\nhere, and the span it skipped is logged and counted when it next reads.",
+          "description": "How far back the provider still serves records. Set it only where the\nprovider refuses a request for older ones: a unit further behind starts\na minute inside it, and the span it skipped is logged and counted when\nit next reads.",
           "anyOf": [
             {
               "$ref": "#/$defs/DurationText"
@@ -8883,7 +8883,7 @@
           "default": null
         },
         "topic_suffix": {
-          "description": "Suffix appended to source topic names (e.g., \"_land\").\nIf set, takes precedence over legacy `kafka.topic_suffix`.",
+          "description": "Suffix appended to source topic names (e.g., \"_land\").\nIf set, takes precedence over `kafka.topic_suffix`.",
           "type": [
             "string",
             "null"

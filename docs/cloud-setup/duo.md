@@ -72,8 +72,6 @@ fetch window. A missing host or key is rejected at load, naming `sources.duo`.
 
 ## Required Permissions
 
-The permission each call needs on the Admin API application:
-
 | Service | Object/Endpoint | Permission or Scope | Notes |
 | --- | --- | --- | --- |
 | Authentication logs | `GET /admin/v2/logs/authentication` | **Grant read log** | Read-only. The one permission dfe-fetcher needs |
@@ -127,8 +125,9 @@ sources:
     # filter: 'result == "FRAUD"'  # hot-reloaded CEL expression
 ```
 
-As environment variables, over a config file that lists the services. No
-variable names one and a source with none listed fetches nothing:
+As environment variables, over a config file that lists the services (a source with none
+listed fetches nothing). To list them here too:
+`DFE_FETCHER_SOURCES__DUO__SERVICES="[{name=authentication_logs}]"`:
 
 ```bash
 DFE_FETCHER_SOURCES__DUO__ENABLED="true"
@@ -176,8 +175,8 @@ sources:
     topic: "duo"
 ```
 
-A signature the tenant doesn't verify comes back as a 401, and its `message`
-names the credential, and the tick fails without advancing the fetch window.
+A signature the tenant doesn't verify comes back as a 401 with a `message`
+naming the credential. The tick fails and the fetch window stays put.
 A connection on `v2` warns at startup, because SHA-1 signing is an exemption
 from the platform's crypto baseline taken for this tenant alone.
 

@@ -32,8 +32,6 @@ The source is the shipped `bitwarden` profile (`crates/fetcher/profiles/bitwarde
 
 ## Required Permissions
 
-The two hosts the fetcher calls and what each checks:
-
 | Service | Object/Endpoint | Permission or Scope | Notes |
 | --- | --- | --- | --- |
 | Identity | `/connect/token` on the identity host | grant_type `client_credentials`, scope `api.organization` | Token lives ~60 min, and dfe-fetcher caches and refreshes it |
@@ -104,8 +102,9 @@ sources:
     # filter: 'type < 1500'   # optional, hot-reloaded
 ```
 
-As environment variables, over a config file that lists the services. No
-variable names one and a source with none listed fetches nothing:
+As environment variables, over a config file that lists the services (a source with none
+listed fetches nothing). To list them here too:
+`DFE_FETCHER_SOURCES__BITWARDEN__SERVICES="[{name=events}]"`:
 
 ```bash
 DFE_FETCHER_SOURCES__BITWARDEN__ENABLED="true"

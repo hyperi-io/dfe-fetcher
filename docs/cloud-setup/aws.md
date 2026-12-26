@@ -17,9 +17,9 @@ dfe-fetcher polls AWS service APIs on an interval and hands each record to the D
 
 The source is the shipped `aws` profile (`crates/fetcher/profiles/aws.yaml`) and the `sources.aws` block below maps onto an instance of it at load. Every unit is a separate AWS service signed for that service in the configured region (Health is region-locked to `us-east-1`). Every list pages on the token the API documents.
 
-A 429 or 5xx is retried with backoff (honouring `Retry-After`). A call the key has no permission for is not retried inside the tick and holds back that service alone. It asks for the same window next tick while the others read on. The health check is STS `GetCallerIdentity` (the one call every key may make).
+A 429, a 5xx or a 400 `ThrottlingException` is retried with backoff (honouring `Retry-After`). A call the key has no permission for is not retried inside the tick and holds back that service alone. It keeps its position while the others read on. The health check is STS `GetCallerIdentity` (the one call every key may make).
 
-A CloudTrail row is the event itself (`eventName`, `eventTime`, `userIdentity` at the top), the format CloudTrail delivers to S3. `LookupEvents` wraps each event as a JSON string beside its lookup fields, and the fetcher lifts the event out of it. A record with a `CloudTrailEvent` that is not a JSON object lands as the lookup record with the reason under `_dfe_fetcher_parse_error`, so one bad record neither fails the tick nor is lost. A `filter` on this unit therefore names event fields (`eventName`), not lookup fields (`EventName`).
+A CloudTrail row is the event itself (`eventName`, `eventTime`, `userIdentity` at the top), the format CloudTrail delivers to S3. `LookupEvents` wraps each event as a JSON string beside its lookup fields, and the fetcher lifts the event out of it. A record with a `CloudTrailEvent` that is not a JSON object lands as the lookup record with the reason under `_dfe_fetcher_parse_error`, so the tick goes on and the record isn't lost. A `filter` on this unit therefore names event fields (`eventName`), not lookup fields (`EventName`).
 
 A field AWS sends as JSON text in a CloudTrail, GuardDuty or Config row (`requestParameters.policyDocument`, `service.additionalInfo.value`, `InputParameters`) lands as that text whatever `unwrap_nested_json` says, because Sigma and Elastic rules match it as text or Elastic's pipeline parses it.
 
@@ -27,7 +27,7 @@ A field AWS sends as JSON text in a CloudTrail, GuardDuty or Config row (`reques
 
 - An AWS account with the services you intend to fetch enabled
   (GuardDuty, SecurityHub, Config recording, and Inspector v2 must be turned
-  on tenant-side or their APIs return empty or reject).
+  on tenant-side or their APIs return nothing or reject the call).
 - An IAM user (or role) for dfe-fetcher, plus permission to create it.
 - AWS CLI v2 authenticated (SSO or a profile) if using the manual or OpenTofu
   paths.
@@ -320,7 +320,7 @@ The vault secret must be JSON with these keys (PascalCase `AccessKeyId` /
 
 A rule another AWS service made (`CreatedBy` is set, as Security Hub's are) is skipped, because AWS answers `AccessDeniedException` for its evaluations. A rule deleted since the listing (`NoSuchConfigRuleException`) is passed over with a warning and counted in `dfe_fetcher_lookups_refused_total`. Any other rejection fails the unit, because an expired credential and a denied action both leave the rules after it unread. So does a tick where every rule was deleted.
 
-`config` runs after the account's other services at 1 request a second, because AWS publishes no rate for `GetComplianceDetailsByConfigRule`. One tick takes at least a second for each rule and for each further 100 results. An account can have 1,000 rules. The other services wait for it and their next window covers the time it took. They arrive late but complete.
+`config` runs last because it is the slowest service. It sends 1 request a second, as AWS publishes no rate for `GetComplianceDetailsByConfigRule`. One tick takes at least a second for each rule and for each further 100 results. An account can have 1,000 rules. The other services wait for it and their next window covers the time it took. They arrive late but complete.
 
 To poll the other services at their usual interval, take `config` out of `sources.aws.services` and give it an instance of its own. An instance runs every service of the profile. Switch the others off:
 
@@ -347,7 +347,7 @@ sources:
         health: { enabled: false }
 ```
 
-Raw resource configuration (`SelectResourceConfig`) isn't fetched. It can be a separate source later.
+Raw resource configuration (`SelectResourceConfig`) isn't fetched.
 
 ## Verification
 

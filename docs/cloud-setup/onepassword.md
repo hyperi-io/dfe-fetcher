@@ -111,8 +111,9 @@ sources:
     # filter: 'category != "miss"'   # optional, hot-reloaded
 ```
 
-As environment variables, over a config file that lists the services. No
-variable names one and a source with none listed fetches nothing:
+As environment variables, over a config file that lists the services (a source with none
+listed fetches nothing). To list them too:
+`DFE_FETCHER_SOURCES__ONEPASSWORD__SERVICES="[{name=signin_attempts}]"`:
 
 ```bash
 DFE_FETCHER_SOURCES__ONEPASSWORD__ENABLED="true"

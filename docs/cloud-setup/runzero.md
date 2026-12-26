@@ -61,8 +61,6 @@ The row key names the object's identity for the oversize stub and the logs. On t
 
 ## Required Permissions
 
-The two credentials a console issues and what each reads:
-
 | Path | Credential | Where it is created | Grants |
 | --- | --- | --- | --- |
 | Export token | The organisation's export token, sent as `Authorization: Bearer` | Organizations -> the organisation -> Export token | Read-only access to every export of that one organisation, and bound to it, so no `_oid` is needed |
@@ -133,7 +131,7 @@ it, or the console answers 400.
 The stanzas below are the ones in [config.example.yaml](../../config.example.yaml), the annotated reference, which ships them with `enabled: false` and a few more comments:
 
 ```yaml
-instance_id: "runzero"                # required with two instances
+instance_id: "runzero"                # required unless another source supplies one
 sources:
   rest:
     runzero_self_hosted:
@@ -163,7 +161,7 @@ sources:
         base_url: "https://console.runzero.example/api/v1.0"
         org_id: "00000000-0000-0000-0000-000000000000"             # required with OAuth2: 400 without it
       units:
-        findings: { enabled: false }    # rejected for an API client, and that fails the tick
+        findings: { enabled: false }    # rejected for an API client, so it would fail every tick
         tasks: { enabled: false }
         users: { enabled: false }
         groups: { enabled: false }

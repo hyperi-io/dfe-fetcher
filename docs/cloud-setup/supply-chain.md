@@ -19,17 +19,16 @@ These three sources poll public, unauthenticated registry APIs. On each tick the
 | Source | Endpoint(s) | Record unit | Auth |
 | --- | --- | --- | --- |
 | `pypi` | `https://pypi.org/pypi/<package>/json` | one record per package | no credentials |
-| `crates_io` | `https://crates.io/api/v1/crates/<name>` then `.../<name>/versions` | one record per crate (without its versions) and one per version | no credentials |
+| `crates_io` | `https://crates.io/api/v1/crates/<name>` and `.../<name>/versions` | one record per crate (without its versions) and one per version | no credentials |
 | `go_modules` | `https://proxy.golang.org/<module>/@v/list` then `.../@v/<version>.info` | one record per module (the first 100 versions of the list, and their info) | no credentials |
 
-There is NO authentication for any of these sources. There are no API
-keys, OAuth flows, or service accounts to provision. The one "setup" step is
+No source needs authentication. The one "setup" step is
 deciding which packages you own and listing them. Each source accepts an `api_url_override` so you can point at an internal mirror or a
 test server.
 
 The three sources are the shipped `pypi`, `crates_io` and `go_modules` profiles (`crates/fetcher/profiles/`) and each typed block below maps onto an instance of its profile at load. A 404 for a configured name is an empty answer and the other names still land. A 5xx or 429 on one name is retried with backoff. A name that still fails after the retries, or that the registry rejects, fails the tick. The names after it aren't fetched until it answers or is taken off the list.
 
-The Go source fetches at most 100 versions' `.info` per module per tick in list order. A retracted version (a 404 on its `.info`) is left out of the row. The proxy's list isn't in version order, so the versions past the 100 aren't the oldest. A module with more logs a warning with the `skipped` count and the first 20 versions skipped, and counts them in `dfe_fetcher_manifest_items_skipped_total`.
+The Go source fetches at most 100 versions' `.info` per module per tick in list order. A retracted version (a 404 on its `.info`) is left out of the row. The proxy's list isn't in version order, so the versions past the 100 aren't the oldest. For a module with more, the fetcher logs a warning with the `skipped` count and the first 20 skipped versions. `dfe_fetcher_manifest_items_skipped_total` counts every one.
 
 ## Prerequisites
 
@@ -49,11 +48,11 @@ The registries do, however, ask consumers to be polite:
 
 | Registry | Operator expectation |
 | --- | --- |
-| PyPI | A descriptive User-Agent. No published rate limit (heavy polling may be throttled or banned) |
+| PyPI | A descriptive User-Agent and respect for `ETag`. No published rate limit (heavy polling may be throttled or banned) |
 | crates.io | A descriptive User-Agent (required) and at most 1 request a second |
 | Go module proxy | None published |
 
-dfe-fetcher sends `dfe-fetcher (https://github.com/hyperi-io/dfe-fetcher)` as its User-Agent. The Go proxy receives module paths and versions and nothing else. Leave a private module off the list so its path never reaches the public mirror.
+dfe-fetcher sends `dfe-fetcher (https://github.com/hyperi-io/dfe-fetcher)` to crates.io and `dfe-fetcher/<version>` to PyPI and the Go proxy. Leave a private module off the list so its path never reaches the public mirror.
 
 ## Source-Side Setup
 
@@ -87,7 +86,7 @@ Each source takes a list of names to monitor plus a `topic`. No field is
 required, and an empty list fetches nothing.
 
 ```yaml
-instance_id: "supply-chain"           # required with more than one source
+instance_id: "supply-chain"           # required unless another source supplies one
 sources:
   pypi:
     enabled: true
@@ -134,7 +133,7 @@ Scalar fields follow the
 `DFE_FETCHER_SOURCES__<SOURCE>__<FIELD>` pattern (double underscores):
 
 ```bash
-DFE_FETCHER_INSTANCE_ID="supply-chain"    # required with more than one source
+DFE_FETCHER_INSTANCE_ID="supply-chain"    # required unless another source supplies one
 DFE_FETCHER_SOURCES__PYPI__ENABLED="true"
 DFE_FETCHER_SOURCES__PYPI__TOPIC="pypi"
 

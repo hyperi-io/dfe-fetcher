@@ -19,7 +19,7 @@ deliver them as objects into a bucket. The `object_store` source family
 polls bucket prefixes for new objects, decodes them (gzip aware), and
 emits one record per line. Typical feeds:
 
-- AWS WAF logs -> S3 (`json_gz`)
+- AWS WAF logs -> S3 (`json_gz`), to a bucket named `aws-waf-logs-*`
 - AWS GuardDuty findings export -> S3 (`json_gz`)
 - AWS VPC Flow Logs -> S3 (`text_gz`)
 
@@ -37,13 +37,19 @@ objects, buckets, or containers.
 
 The S3 backend runs on the shipped `object_store` profile (`crates/fetcher/profiles/object_store.yaml`), and the `sources.object_store` block below maps onto one instance of it at load, one unit per prefix.
 
-The highest `last_modified` (and key) a tick delivered is the prefix's checkpoint, committed once the prefix's whole tick is delivered, and the next listing starts there. So an object is read once while ticks succeed.
+The highest `last_modified` (and key) a tick delivered is the prefix's checkpoint, committed once the prefix's whole tick is delivered, and the next listing starts there. An object is read once while ticks succeed.
 
-A tick that fails partway, or a crash before the commit, commits nothing, and the next tick reads again the objects it had already delivered: delivery is at least once. A consumer that counts records dedupes on the whole row, `_dfe_fetcher_object` included. The object's key alone won't do, because every record of the object has it. Two identical lines in one object then count once.
+Delivery is at least once. A tick that fails partway or crashes before the commit commits nothing, so the next one reads its objects again. A consumer that counts records dedupes on every field except `_timestamp_fetcher` and `_timestamp_received`. Identical lines in one object then count once.
+
+A record the transport can never take is [dead-lettered or dropped](../delivery.md) and the checkpoint moves past it.
 
 A first tick, with no checkpoint, starts at the start of the scheduler's window: `cursor.default_window_hours` back (one hour by default, or one fetch interval if that is longer), so objects already older than that are never read. A rejected listing (401 or 403) fails that prefix's tick and the other prefixes still run. An object that keeps failing is retried per the profile's policy and then fails the prefix's tick, so the checkpoint never advances past it.
 
-Supported object formats: `json_gz`, `jsonl`, `json`, `xml`, `text_gz`, `text`. A field with JSON text in it lands as that text from the three JSON formats whatever `unwrap_nested_json` says. Each tick walks the prefix's whole listing (1000 keys a page, at most 1000 pages, past which the unit fails and wants a narrower prefix) and reads at most 1000 objects, oldest first. The remainder waits for the next tick. One S3 backend per block: a second bucket account runs as a `sources.rest` instance of the `object_store` profile with its own key pair.
+Supported object formats: `json_gz`, `jsonl`, `json`, `xml`, `text_gz`, `text`. A field with JSON text in it lands as that text from the three JSON formats whatever `unwrap_nested_json` says.
+
+Each tick walks the prefix's whole listing (1000 keys a page) and reads at most 1000 objects, oldest first. The remainder waits for the next tick and the prefix's window stays where it was. A listing past 1000 pages fails the unit, so narrow the prefix.
+
+One S3 backend per block: a second bucket account runs as a `sources.rest` instance of the `object_store` profile with its own key pair.
 
 ## Prerequisites
 
@@ -70,9 +76,10 @@ mistake - `ListBucket` then silently fails.
 
 | Action | Resource ARN | Why |
 | --- | --- | --- |
-| `s3:ListBucket` | `arn:aws:s3:::my-log-bucket` | List object keys + last-modified under each prefix |
-| `s3:ListBucketMultipartUploads` | `arn:aws:s3:::my-log-bucket` | Hold the listing behind uploads still in progress (see Multipart Uploads) |
-| `s3:GetObject` | `arn:aws:s3:::my-log-bucket/*` | Download each object body |
+| `s3:ListBucket` | `arn:aws:s3:::aws-waf-logs-example` | List object keys + last-modified under each prefix |
+| `s3:ListBucketMultipartUploads` | `arn:aws:s3:::aws-waf-logs-example` | Hold the listing behind uploads still in progress (see Multipart Uploads) |
+| `s3:GetObject` | `arn:aws:s3:::aws-waf-logs-example/*` | Download each object body |
+| `kms:Decrypt` | the export's KMS key | GuardDuty exports only, which AWS encrypts with your key |
 
 All actions are read-only. No write, delete, or bucket-config actions are
 needed. For cross-account delivery buckets, the bucket policy on the
@@ -131,13 +138,13 @@ prefix at it.
          "Sid": "ListLogBucket",
          "Effect": "Allow",
          "Action": ["s3:ListBucket", "s3:ListBucketMultipartUploads"],
-         "Resource": ["arn:aws:s3:::my-log-bucket"]
+         "Resource": ["arn:aws:s3:::aws-waf-logs-example"]
        },
        {
          "Sid": "GetLogObjects",
          "Effect": "Allow",
          "Action": ["s3:GetObject"],
-         "Resource": ["arn:aws:s3:::my-log-bucket/*"]
+         "Resource": ["arn:aws:s3:::aws-waf-logs-example/*"]
        }
      ]
    }
@@ -151,7 +158,7 @@ prefix at it.
    ```
 
    To restrict to a single prefix, narrow the `GetObject` resource to
-   `arn:aws:s3:::my-log-bucket/AWSLogs/123456789012/vpcflowlogs/*` and add
+   `arn:aws:s3:::aws-waf-logs-example/AWSLogs/123456789012/vpcflowlogs/*` and add
    an `s3:prefix` condition to the `ListBucket` statement.
 
 3. Generate an access key:
@@ -173,7 +180,7 @@ sources:
   object_store:
     enabled: true
     topic: "object_store"
-    # filter: '_dfe_fetcher_object.bucket == "my-log-bucket"'  # hot-reloaded
+    # filter: '_dfe_fetcher_object.bucket == "aws-waf-logs-example"'  # hot-reloaded
     backends:
       - provider: s3
         region: "ap-southeast-2"
@@ -181,7 +188,7 @@ sources:
         secret_access_key: "wJalrXUtnFEMI..."
         # endpoint_override: "http://localhost:9000"  # MinIO / R2 / B2
         buckets:
-          - bucket: "my-log-bucket"
+          - bucket: "aws-waf-logs-example"
             prefixes:
               - prefix: "AWSLogs/123456789012/WAFLogs/ap-southeast-2/"
                 format: json_gz
@@ -255,7 +262,7 @@ sources:
         region: "ap-southeast-2"
         credential_secret: "vault:kv/data/dfe/aws-s3-reader:credentials"
         buckets:
-          - bucket: "my-log-bucket"
+          - bucket: "aws-waf-logs-example"
             prefixes:
               - prefix: "AWSLogs/123456789012/WAFLogs/ap-southeast-2/"
                 format: json_gz
@@ -278,7 +285,7 @@ The keys `AccessKeyId` / `SecretAccessKey` (AWS casing) are also accepted.
 1. Confirm the IAM identity can list and read the prefix directly:
 
    ```bash
-   aws s3 ls s3://my-log-bucket/AWSLogs/123456789012/vpcflowlogs/ \
+   aws s3 ls s3://aws-waf-logs-example/AWSLogs/123456789012/vpcflowlogs/ \
      --profile dfe-fetcher-s3-reader
    ```
 
@@ -286,7 +293,7 @@ The keys `AccessKeyId` / `SecretAccessKey` (AWS casing) are also accepted.
    to confirm `s3:GetObject`:
 
    ```bash
-   aws s3 cp s3://my-log-bucket/<one-key-from-above> /tmp/probe.gz \
+   aws s3 cp s3://aws-waf-logs-example/<one-key-from-above> /tmp/probe.gz \
      --profile dfe-fetcher-s3-reader
    ```
 
@@ -296,8 +303,9 @@ The keys `AccessKeyId` / `SecretAccessKey` (AWS casing) are also accepted.
    listing logs `unit tick failed` with the API's text.
 
    An object key with a `.` or `..` path segment is never read, because its
-   URL is another object's. The first one is logged and each counts in
-   `dfe_fetcher_object_keys_refused_total` at every listing.
+   URL is another object's. Each prefix logs the first one. Each key
+   counts in `dfe_fetcher_object_keys_refused_total` at every listing until the
+   checkpoint passes it.
 
 3. The health check is the key pair resolving, with no probe request.
 
@@ -307,14 +315,9 @@ The keys `AccessKeyId` / `SecretAccessKey` (AWS casing) are also accepted.
 
 ## Cost
 
-dfe-fetcher only reads objects. It never creates trails, flow logs, sinks,
-or diagnostic settings. The object LIST/GET calls it makes may generate
-usage charges (API requests and any cross-region or egress data transfer),
-so there could be a cost depending on bucket traffic and where the fetcher
-runs - polling is bounded per tick, and tuning the fetch interval limits
-request volume. The producing service's own logging/storage is billed
-separately by the cloud provider. Confirm any cost implications against
-your own cloud agreement.
+The LIST and GET calls may generate usage charges (requests and any
+cross-region or egress transfer). A longer fetch interval makes fewer of them.
+The producing service's own logging and storage is billed separately.
 
 ## References
 

@@ -3918,8 +3918,7 @@ $defs:
 
       The same digest hashes the body and the signed headers where the canonical
       string carries those, because every supported scheme uses one hash
-      throughout. `sha1` is for Duo's legacy v2 scheme, which a signature block
-      that names no scheme falls back to.
+      throughout. `sha1` is for Duo's legacy v2 scheme.
     oneOf:
     - description: SHA-1; Duo v2 only.
       type: string
@@ -4243,7 +4242,8 @@ $defs:
         description: |-
           How far back the provider still serves records. Set it only where the
           provider refuses a request for older ones: a unit further behind starts
-          here, and the span it skipped is logged and counted when it next reads.
+          a minute inside it, and the span it skipped is logged and counted when
+          it next reads.
         anyOf:
         - $ref: "#/$defs/DurationText"
         - type: "null"
@@ -7785,7 +7785,7 @@ $defs:
       topic_suffix:
         description: |-
           Suffix appended to source topic names (e.g., "_land").
-          If set, takes precedence over legacy `kafka.topic_suffix`.
+          If set, takes precedence over `kafka.topic_suffix`.
         type:
         - string
         - "null"

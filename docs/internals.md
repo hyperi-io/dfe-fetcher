@@ -170,8 +170,6 @@ A dump scoped per tick opens its snapshot before the first row, so an empty stor
 
 ## Interfaces
 
-What each kind of unit marks as read, and the topic its rows land on:
-
 | Reader and unit | Checkpoint mark | Lands on |
 |---|---|---|
 | REST, incremental | The unit's position in the scheduler's cursor. A manifest unit marks each item | `<topic>` |
@@ -188,7 +186,7 @@ A REST profile describes an API with no identity, and an instance binds it to on
 
 A DB tail selects rows past the last committed key tuple, in key order. A file dump reads each matched file once (NDJSON, a JSON array, CSV or XML, gzip by magic) and reads it again if it changes in place. A symbolic link that leads to nothing or out of the directory its glob starts in is skipped with a warning. The `lost+found` at the root of a mounted volume is skipped while it can't be read. Any other file, link or folder the glob reaches and can't read fails the tick.
 
-`**` enters no linked folder, because links that lead to each other would never end. A linked folder inside the folder `**` starts in is read where it really is. One elsewhere is not read and a warning names it. Give that folder its own entry in `paths`.
+`**` enters no linked folder, because links that lead to each other would never end. A linked folder inside the folder `**` starts in is read where it really is. One elsewhere is not read, and a warning for each pattern gives the count and names the first. Give that folder its own entry in `paths`.
 
 The saved position is one change time and path. A file that lands after the listing is missed when it has the change time of the last file read and a path that sorts before it.
 
@@ -204,22 +202,20 @@ When the memory guard crosses `self_regulation.pause_above`, a source stops poll
 
 A DB tail reads pages of `limit` rows within one tick and stops at the first short page or at `max_pages_per_tick`. One query a tick would cap a table at `limit / interval` rows a second, and a faster table would fall behind with no signal.
 
-Each windowed unit has a separate position in the source's cursor. It moves to the end of its window once the unit has read the whole window and every row is acknowledged. A unit that fails, is stopped or stops at a cap stays where it was and asks for the same window next tick, while the source's other units read on.
+Each windowed unit has a separate position in the source's cursor. It moves to the end of its window once the unit has read the whole window and every row is acknowledged. A unit that fails, is stopped or stops at a cap stays where it was and reads from there next tick, while the source's other units read on.
 
-The cursor's `last_fetch_end` is the oldest position and `units` names the units past it. A unit added to a source starts at the oldest position. A unit that leaves the profile or the config leaves the cursor. Where a profile sets `window.retention`, a unit that reads its window and is further behind than that skips to it, logs one warning when it next reads and records the gap in `dfe_fetcher_window_expired_seconds`.
+The cursor's `last_fetch_end` is the oldest position and `units` names the units past it. A unit added to a source starts at the oldest position. A unit that leaves the profile or the config leaves the cursor. Where a profile sets `window.retention`, a unit further behind than that starts a minute inside it, logs one warning when it next reads and records the gap in `dfe_fetcher_window_expired_seconds`.
 
-A source with no cursor is a cold start. `cursor.on_missing_cursor: lookback` (the default) fetches the last `default_window_hours`, so a lost cursor skips anything older. `refuse` fetches nothing until a cursor exists, so a new source never starts unaided. A cursor read that fails is rejected under either setting and tried again next tick. A unit checkpoint that can't be read logs `checkpoint read failed; starting the unit over` and the unit starts from empty.
+A source with no cursor is a cold start. `cursor.on_missing_cursor: lookback` (the default) fetches the last `default_window_hours`, so a lost cursor skips anything older. `refuse` fetches nothing until a cursor exists, so a new source never starts unaided. When the cursor can't be read, nothing is fetched under either setting and the next tick reads it again. A unit checkpoint that can't be read logs `checkpoint read failed; starting the unit over` and the unit starts from empty.
 
 A cursor directory with no volume behind it loses every cursor on a restart. The chart mounts a persistent 1 GiB volume for it.
 
 ## Key metrics
 
-The framework's series on `/metrics`:
-
 | Metric | Healthy when |
 |---|---|
 | `dfe_fetcher_fetches_total{source,status}` | Errors stay a small share of successes |
-| `dfe_fetcher_cursor_age_seconds` | Stays near the source's interval. It is the age of the unit furthest behind, so a rise is a unit the provider keeps rejecting |
+| `dfe_fetcher_cursor_age_seconds` | Stays near the source's interval. It is the age of the unit furthest behind, so a rise is a unit that keeps failing or can't keep up |
 | `dfe_fetcher_window_expired_seconds{source,unit}` | No samples. Each one is a span of records the provider no longer served |
 | `dfe_fetcher_cursor_cold_start_total{source}` | Counts once per new source, never after a restart |
 | `dfe_fetcher_fetch_pressure_ratio` | Below 1. At 1 every fetch slot is busy |

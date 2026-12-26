@@ -40,9 +40,9 @@ Files are listed by `CreatedDate` (200 a tick) and the next tick resumes after t
 
 Every unit's window ends at least five minutes before now. A row or file that becomes visible within five minutes of its timestamp is read. A later one can be missed.
 
-The source is the shipped `salesforce` profile (`crates/fetcher/profiles/salesforce.yaml`) and the `sources.salesforce` block below maps onto an instance of it at load. The SOQL units follow `nextRecordsUrl` until the API says `done`. An unknown service name or a missing credential is rejected at load, naming `sources.salesforce`.
+The source is the shipped `salesforce` profile (`crates/fetcher/profiles/salesforce.yaml`) and the `sources.salesforce` block below maps onto an instance of it at load. The SOQL units follow `nextRecordsUrl` until a page has none. An unknown service name or a missing credential is rejected at load, naming `sources.salesforce`.
 
-A 429 or 5xx is retried with backoff (honouring `Retry-After`). A 401 or 403 on a data call, or a log file that keeps failing, holds back that service alone. It asks for the same window next tick while the others read on. A rejected token exchange fails every service, because they share one token.
+A 429 or 5xx on a data call is retried with backoff (honouring `Retry-After`). The token exchange isn't retried inside the tick. A 401 or 403 on a data call, or a log file that keeps failing, holds back that service alone. It keeps its position while the others read on. A failed exchange fails every service, because they share one token.
 
 ## Prerequisites
 
@@ -187,7 +187,7 @@ Client credentials: replace `username` + `private_key` with `client_secret`.
 
 Recognised top-level fields: `enabled`, `login_url`, `api_version`, `client_id`, `username`, `private_key`, `private_key_secret`, `client_secret`, `credential_secret`, `instance_url_override`, `interval_secs`, `services`, `topic`, `filter`, `connections`. The `event_log_file` service config accepts `interval` (`Daily`/`Hourly`) and `event_types` (an allow-list, omitted to pull every available type).
 
-Pattern: `DFE_FETCHER_SOURCES__SALESFORCE__<FIELD>` (double underscores).
+Pattern: `DFE_FETCHER_SOURCES__SALESFORCE__<FIELD>` (double underscores), over a config file that lists the services. A source with none listed fetches nothing.
 
 ```bash
 DFE_FETCHER_SOURCES__SALESFORCE__ENABLED="true"
@@ -243,7 +243,7 @@ Sandboxes: set `login_url: "https://test.salesforce.com"`. My Domain: token exch
      `aud`/`login_url` (sandbox vs production).
    - SOQL `403`/`INVALID_TYPE`: integration user lacks the relevant
      read permission (e.g. View Event Log Files).
-   - `event_log_file` empty: Salesforce publishes log files late (up to ~24h for `Daily` and ~1h for `Hourly`). Each file is read once it is published, so an empty result before then is expected.
+   - `event_log_file` empty: Salesforce publishes log files late (up to ~24h for `Daily` and ~1h for `Hourly`). A published file is read on the first tick at least five minutes after its `CreatedDate`.
 
 ## Cost
 
@@ -251,9 +251,7 @@ dfe-fetcher never writes. The SOQL surfaces (`setup_audit_trail`,
 `login_history`) and a small built-in set of `event_log_file` event types
 are available on standard orgs. The full EventLogFile event-type set and
 longer retention may require a paid add-on (Event Monitoring or Salesforce
-Shield), so there could be a cost depending on what you need. API calls
-count against the org's API request allowance. Confirm any cost implications
-against your Salesforce agreement.
+Shield). Calls count against the org's API allowance.
 
 ## References
 

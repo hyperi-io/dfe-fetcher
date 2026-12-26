@@ -52,8 +52,6 @@ ends the tick, and a tick that fails doesn't advance the fetch window.
 
 ## Required Permissions
 
-The grant each audit log needs, by token type:
-
 | Service | Endpoint | Permission or Scope | Notes |
 | --- | --- | --- | --- |
 | `audit_log` (org) | `GET /orgs/{org}/audit-log` | Classic PAT scope `read:audit_log` | Reliable path. Token owner must be able to read the org audit log |

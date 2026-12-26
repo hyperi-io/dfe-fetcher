@@ -37,8 +37,6 @@ doesn't advance the fetch window. A missing token is rejected at load, naming
 
 ## Required Permissions
 
-The scopes the app requests:
-
 | Service | Object/Endpoint | Permission or Scope | Notes |
 | --- | --- | --- | --- |
 | Audit Logs | `audit/v1/logs` | `auditlogs:read` (User Token Scope) | The single scope that enables Audit Logs API access, org-wide |
@@ -119,8 +117,9 @@ sources:
     # filter: 'action != "user_login"'   # optional, hot-reloaded
 ```
 
-As environment variables, over a config file that lists the service. No
-variable names one and a source with none listed fetches nothing:
+As environment variables, over a config file that lists the service (a source with none
+listed fetches nothing). To list it here too:
+`DFE_FETCHER_SOURCES__SLACK__SERVICES="[{name=audit_logs}]"`:
 
 ```bash
 DFE_FETCHER_SOURCES__SLACK__ENABLED="true"

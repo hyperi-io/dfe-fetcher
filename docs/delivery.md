@@ -74,14 +74,14 @@ config:
 ---
 flowchart LR
     accTitle: L4 Detail -- Emitter
-    accDescr: The source framework and the extractors hand stamped batches to the emitter. The emitter sends each batch's records concurrently, retries the backpressured ones and writes a refused record to the dead letters. Records go to Kafka topics or a DFE service over gRPC.
+    accDescr: The source framework and the extractors hand stamped batches to the emitter. The emitter sends each batch as blocks to Kafka or as concurrent sends, retries the backpressured records and writes a rejected one to the dead letters. Records go to Kafka topics or a DFE service over gRPC.
     framework("<b>Source framework</b><br/><span>batches per unit</span>")
     extractors("<b>Extractors</b><br/><span>batches per push or line</span>")
     subgraph EM["Emitter"]
         direction LR
         send("<b>Send</b><br/><span>accumulate.in_flight at once</span>")
         retry("<b>Retry</b><br/><span>backpressured records</span>")
-        dead("<b>Dead-letter</b><br/><span>refused records</span>")
+        dead("<b>Dead-letter</b><br/><span>rejected records</span>")
         send --> retry
         send --> dead
     end
@@ -92,7 +92,7 @@ flowchart LR
     extractors --> EM
     EM --> kafka
     EM --> grpc
-    EM -.->|refused for good| dlq
+    EM -.->|rejected for good| dlq
   class framework,extractors,send,retry,dead part
   class kafka,dlq bus
   class grpc load
@@ -118,14 +118,14 @@ flowchart LR
 
 1. A flush's records go out `accumulate.in_flight` at a time: as one block when every default output is Kafka, else as concurrent sends. A routed record goes out as its own send.
 2. Every record ends sent, dead-lettered or backpressured.
-3. The backpressured ones are held and sent again to the outputs that haven't taken them, until they do or the fetcher shuts down. The wait doubles from 200 ms to 5 s, and drops back to 200 ms when a pass delivers any. A timed-out delivery, a lost broker or a missing topic is backpressure too. The batch keeps its memory lease meanwhile, so it counts toward the memory brake. The ingest listener answers `503` instead, unless its acknowledgements are off ([extractors](extractors.md#scaling-and-failure)).
+3. The backpressured ones are held and sent again to the outputs that haven't taken them, until they do or the fetcher shuts down. The wait doubles from 200 ms to 5 s and resets when a pass delivers any. A timed-out delivery, a lost broker or a missing topic is backpressure too. The batch keeps its memory lease meanwhile. With acknowledgements on, ingest answers `503` instead and a Vector push is held for up to about 25 s, then answered `UNAVAILABLE` ([extractors](extractors.md#scaling-and-failure)).
 4. A record the transport rejects, and would reject again, goes to the DLQ with its payload cut at `dlq.max_payload_bytes`.
 
-After the shutdown signal a held batch is still sent for up to 6 s, because an intake record has no upstream copy. Then the tick ends with no checkpoint and the rows are fetched again on restart.
+After the shutdown signal a held batch is still sent for up to 6 s. Then the tick ends with no checkpoint and the rows are fetched again on restart.
 
 A transport failure that waiting won't clear (the transport closed, authorisation rejected) is not a dead letter. The tick aborts and the rows are fetched again.
 
-A flush that settles adds each sent record's fetched length to `usage_ingested_bytes_total{org_id}`. A dead-lettered or dropped record isn't counted, and neither is any record of a flush that aborts, because the fetch sends it again.
+A flush that settles adds each sent record's fetched length to `usage_ingested_bytes_total{org_id}`. A dead-lettered or dropped record isn't counted. Nor is a flush that aborts.
 
 ## Interfaces
 
@@ -154,13 +154,11 @@ On Kubernetes the spool is an `emptyDir`, so its dead letters go when the pod do
 
 An enabled DLQ with no backend that starts logs an ERROR at startup and rejects every dead-letter write, so a rejected record is fetched again. A DLQ config that doesn't parse fails startup.
 
-With no DLQ, a rejected record is dropped and counted in `pipeline_dead_letters_dropped_total{reason}`: `transport_refused`, `too_large` for an oversize row and `unstampable` for a row enrichment rejected. Fetching it again would hold the source back for nothing. A dead letter too big for any DLQ backend is dropped the same way. The default `dlq.max_payload_bytes` cut keeps an entry under Kafka's `message.max.bytes`.
+With no DLQ, a rejected record is dropped, because fetching it again would hold the source for ever. `pipeline_dead_letters_dropped_total{reason}` counts each: `transport_refused`, `too_large` for an oversize row and `unstampable` for a row enrichment rejected. An error line (one in 10 s) names the topic, `_source_fetcher` and fetch time, never the content. A dead letter too big for any DLQ backend is dropped the same way. The default `dlq.max_payload_bytes` cut keeps an entry under Kafka's `message.max.bytes`.
 
 Each intake reports its guarantee in `pipeline_delivery_guarantee{listener,guarantee,reason}`. A scheduled source and the ingest listener hold their cursor or answer until delivery, so over Kafka or gRPC they are `at_least_once`. A container's stdout is `best_effort`.
 
 ## Key metrics
-
-The send path's series on `/metrics`:
 
 | Metric | Healthy when |
 |---|---|

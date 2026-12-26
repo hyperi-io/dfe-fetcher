@@ -40,8 +40,8 @@ scheduler:
 # =============================================================================
 # Native Sources (Rust-native, maintained in this repo)
 # =============================================================================
-# Decision: use native source when a good Rust crate exists.
-# Otherwise, use a container extractor.
+# Profile, container or Vector: see "Profile, container or Vector" in
+# docs/extractors.md.
 
 # Sources -- HOT-RELOADED. A source added, removed or changed is started,
 # stopped or rebuilt, and a filter is re-read on each tick.
@@ -375,8 +375,7 @@ sources:
   #
   # Polls bucket prefixes for new objects, parses gzipped JSON-lines / JSON /
   # plain text, and emits one record per line. Used for log feeds that only
-  # deliver via bucket (CloudTrail, VPC Flow Logs, WAF, Cloud Logging storage
-  # sinks, Azure diagnostic-to-blob).
+  # deliver via bucket (WAF, GuardDuty exports, VPC Flow Logs).
   #
   # Formats: json_gz | jsonl | json | xml | text_gz | text
   # ---------------------------------------------------------------------------
@@ -384,7 +383,7 @@ sources:
   object_store:
     enabled: false
     topic: "object_store"
-    # filter: '_dfe_fetcher_object.bucket == "my-cloudtrail-bucket"'
+    # filter: '_dfe_fetcher_object.bucket == "aws-waf-logs-example"'
     backends: []
       # --- S3 example ---
       # - provider: s3
@@ -397,7 +396,7 @@ sources:
       #   # credential lacks s3:ListBucketMultipartUploads (default 300).
       #   # settle_secs: 300
       #   buckets:
-      #     - bucket: my-log-bucket
+      #     - bucket: aws-waf-logs-example
       #       prefixes:
       #         - prefix: "AWSLogs/123456789012/WAFLogs/ap-southeast-2/"
       #           format: json_gz

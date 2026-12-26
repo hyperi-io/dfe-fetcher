@@ -37,8 +37,6 @@ dfe-fetcher reads the v1 `audit_logs` endpoint, not Cloudflare's newer Audit Log
 
 ## Required Permissions
 
-The permission the API token needs:
-
 | Service | Endpoint | Permission or Scope | Notes |
 | --- | --- | --- | --- |
 | `audit_logs` | `GET /accounts/{account_id}/audit_logs` (v1) | **Account Settings: Read** (`Account` -> `Account Settings` -> `Read`) | The v1 endpoint needs this permission. Cloudflare has no v1 permission named "Account Audit Logs Read" |

@@ -32,8 +32,6 @@ and tell dfe-fetcher which region to use.
 
 The source is the shipped `crowdstrike` profile (`crates/fetcher/profiles/crowdstrike.yaml`), and the `sources.crowdstrike` block below maps onto an instance of it at load. The id query walks `offset` against `meta.pagination.total` and the entity lookup runs per batch of ids. Both calls are reads, so a 429 or 5xx on either is retried with backoff (honouring `Retry-After`), a rejected exchange or a 401 or 403 ends the tick, and a tick that fails doesn't advance the fetch window. A missing client id or secret is rejected at load, naming `sources.crowdstrike`.
 
-> **History.** CrowdStrike renamed "Detections" to "Alerts" and decommissioned the legacy `/detects/*` endpoints. dfe-fetcher uses the Alerts API (`/alerts/queries/alerts/v2` and `/alerts/entities/alerts/v2`), which needs the **Alerts: Read** scope.
-
 ## Prerequisites
 
 - A CrowdStrike Falcon subscription with the Falcon console.
@@ -43,8 +41,6 @@ The source is the shipped `crowdstrike` profile (`crates/fetcher/profiles/crowds
   Base URL on the API clients page).
 
 ## Required Permissions
-
-The scope each call needs on the API client:
 
 | Service | Object/Endpoint | Permission or Scope | Notes |
 | --- | --- | --- | --- |
@@ -123,8 +119,9 @@ sources:
     # filter: 'severity >= 70'  # hot-reloaded CEL expression
 ```
 
-As environment variables, over a config file that lists the services. No
-variable names one and a source with none listed fetches nothing:
+As environment variables, over a config file that lists the services (a source with none
+listed fetches nothing). To list them here too:
+`DFE_FETCHER_SOURCES__CROWDSTRIKE__SERVICES="[{name=alerts}]"`:
 
 ```bash
 DFE_FETCHER_SOURCES__CROWDSTRIKE__ENABLED="true"
