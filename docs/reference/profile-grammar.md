@@ -24,7 +24,6 @@ JSON Schema of the whole config surface (this grammar included) is
 `config.example.yaml` shows an instance of one and an inline profile. Defaults
 are not repeated here: read them off the `Default` impls in the grammar.
 
-
 ## Vocabulary
 
 Every closed enum of the grammar, with the shipped profiles that use each
