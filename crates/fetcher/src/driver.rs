@@ -961,7 +961,7 @@ impl Driver {
                     if unit.is_dump() {
                         metrics::counter!(metric_names::SNAPSHOTS_TOTAL, "store" => unit.store(&self.connection_id), "status" => "aborted").increment(1);
                     }
-                    warn!(source = self.name, unit = %unit.name, error = %e, "unit tick failed; the unit stays where it had read to");
+                    warn!(source = self.name, unit = %unit.name, error = %e.logged(), "unit tick failed; the unit stays where it had read to");
                     outcome.failed.push(Arc::clone(&unit.name));
                     outcome.error.get_or_insert(e);
                 }
@@ -1084,6 +1084,28 @@ mod tests {
         }
         fn rows<'a>(&'a self, _tick: TickCtx<'a>) -> RowStream<'a> {
             futures::stream::iter(self.rows.clone().into_iter().map(Ok)).boxed()
+        }
+        fn probe(&self) -> BoxFuture<'_, dfe_fetcher_core::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A shape whose one unit fails, naming this text.
+    struct Failing(Vec<UnitSpec>, String);
+
+    impl RowSource for Failing {
+        fn name(&self) -> &'static str {
+            "failing"
+        }
+        fn maturity(&self) -> SourceMaturity {
+            SourceMaturity::Alpha
+        }
+        fn units(&self) -> &[UnitSpec] {
+            &self.0
+        }
+        fn rows<'a>(&'a self, _tick: TickCtx<'a>) -> RowStream<'a> {
+            let problem = dfe_fetcher_core::Error::Decode(self.1.clone());
+            futures::stream::iter([Err(problem)]).boxed()
         }
         fn probe(&self) -> BoxFuture<'_, dfe_fetcher_core::Result<()>> {
             Box::pin(async { Ok(()) })
@@ -1727,6 +1749,29 @@ mod tests {
             1,
             "one WARN for the burst, not a debug line"
         );
+    }
+
+    /// A failed unit's error can quote the provider at any length, so the line
+    /// logged for it is cut.
+    #[tokio::test]
+    async fn a_failed_unit_logs_a_bounded_error() {
+        let warnings = crate::logged::Events::at(tracing::Level::WARN, "dfe_fetcher::driver");
+        let _guard = tracing::subscriber::set_default(warnings.clone());
+        let (_rx, endpoint) = listener().await;
+        let (mut config, _) = Config::parse_yaml("{}\n", "fetcher.yaml").unwrap();
+        config.dlq.enabled = false;
+        config.output.output_type = OutputType::Grpc;
+        config.output.grpc = Some(GrpcConfig::client(&endpoint));
+        let mut d = Box::pin(driver_over(config, vec![])).await;
+        let unit = UnitSpec::new("events", UnitShape::Incremental, "s");
+        d.shape = Box::new(Failing(vec![unit], "x".repeat(1 << 20)));
+
+        d.run_tick(None).await.expect_err("the unit fails");
+
+        assert_eq!(warnings.count(), 1);
+        let logged = warnings.last();
+        assert!(logged.contains("decode error: xxx"), "{logged:.200}");
+        assert!(logged.len() < 5000, "{} bytes", logged.len());
     }
 
     /// The memory-pressure brake follows the live config too: switched on by

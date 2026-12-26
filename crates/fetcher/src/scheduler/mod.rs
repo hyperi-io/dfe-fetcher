@@ -408,7 +408,7 @@ impl Scheduler {
                         metrics.inc_fetches_error_for(label);
                         error!(
                             source = label,
-                            error = %e,
+                            error = %e.logged(),
                             error_code = code,
                             duration_ms = fetch_duration.as_millis(),
                             "Fetch failed"

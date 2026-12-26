@@ -72,6 +72,9 @@ pub enum Error {
     Framework(#[from] dfe_fetcher_core::Error),
 }
 
+/// Longest error text one log line takes, as long as the HTTP error body read.
+const LOGGED_BYTES: usize = 4096;
+
 /// Result type alias for dfe-fetcher operations.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -87,6 +90,17 @@ impl Error {
             Error::Framework(inner) => inner.api_error_code(),
             other => dfe_fetcher_core::error::non_http_error_code(&other.to_string()),
         }
+    }
+
+    /// The error as text for a log line, cut where it quotes a provider at length.
+    #[must_use]
+    pub fn logged(&self) -> String {
+        let text = self.to_string();
+        if text.len() <= LOGGED_BYTES {
+            return text;
+        }
+        let head = &text[..text.floor_char_boundary(LOGGED_BYTES)];
+        format!("{head}... ({} bytes)", text.len())
     }
 }
 
@@ -134,6 +148,23 @@ mod tests {
     fn test_error_from_string() {
         let err: Error = "test error".into();
         assert!(matches!(err, Error::Config(_)));
+    }
+
+    #[test]
+    fn a_logged_error_is_cut_on_a_character_boundary() {
+        for (text, want) in [
+            ("short".to_owned(), "source error: short".to_owned()),
+            (
+                format!("x{}", "\u{e9}".repeat(LOGGED_BYTES)),
+                format!(
+                    "source error: x{}... ({} bytes)",
+                    "\u{e9}".repeat((LOGGED_BYTES - 15) / 2),
+                    2 * LOGGED_BYTES + 15
+                ),
+            ),
+        ] {
+            assert_eq!(Error::Source(text).logged(), want);
+        }
     }
 
     // --- Display tests for all variants ---
