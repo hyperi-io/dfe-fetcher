@@ -51,7 +51,7 @@ struct Case {
     config: Config,
     /// The instance, for a profile with no typed block.
     instance: Option<RestInstance>,
-    /// Text in the refused unit's requests and in no other unit's.
+    /// Text in the requests the provider refuses, and in no other unit's.
     refused: &'static str,
     /// Text in the healthy unit's requests and in no other unit's.
     healthy: &'static str,
@@ -74,10 +74,11 @@ fn text(request: &Request) -> String {
     )
 }
 
-/// The earliest and latest `YYYY-MM-DDTHH:MM:SS` in `text`.
+/// The earliest and latest `YYYY-MM-DDTHH:MM:SS` in `text`, or epoch seconds
+/// where it has none.
 fn window(text: &str) -> Option<(String, String)> {
     let bytes = text.as_bytes();
-    let found = (0..bytes.len().saturating_sub(18))
+    let mut found = (0..bytes.len().saturating_sub(18))
         .filter(|&i| {
             bytes[i..i + 19].iter().enumerate().all(|(n, b)| match n {
                 4 | 7 => *b == b'-',
@@ -88,6 +89,13 @@ fn window(text: &str) -> Option<(String, String)> {
         })
         .map(|i| text[i..i + 19].to_owned())
         .collect::<Vec<_>>();
+    if found.is_empty() {
+        found = text
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|digits| digits.len() == 10)
+            .map(str::to_owned)
+            .collect();
+    }
     Some((found.iter().min()?.clone(), found.iter().max()?.clone()))
 }
 
@@ -253,9 +261,10 @@ fn cases(base: &str) -> Vec<Case> {
     )
     .expect("datadog instance");
     vec![
+        // Refused its subscription, the unit never asks for a window.
         Case {
             source: "m365",
-            config: m365,
+            config: m365.clone(),
             instance: None,
             refused: "contentType=DLP.All",
             healthy: "contentType=Audit.General",
@@ -308,6 +317,13 @@ fn cases(base: &str) -> Vec<Case> {
             instance: Some(datadog),
             refused: "/security_monitoring/signals",
             healthy: "/audit/events",
+        },
+        Case {
+            source: "m365",
+            config: m365,
+            instance: None,
+            refused: "contentType=DLP.All&endTime",
+            healthy: "contentType=Audit.General",
         },
     ]
 }
@@ -450,8 +466,7 @@ async fn every_unit_moves_when_none_is_refused() {
 }
 
 /// The sources whose healthy unit repeated a window or a row, or whose other
-/// unit moved while refused or stayed while allowed. AWS CloudTrail sends its
-/// window as epoch seconds, which this does not read.
+/// unit moved while refused or stayed while allowed.
 async fn held(refusing: bool) -> Vec<&'static str> {
     let sources = 0..cases("").len();
     let runs = sources.map(|n| held_source(n, refusing));
@@ -465,6 +480,7 @@ async fn held_source(n: usize, refusing: bool) -> Option<&'static str> {
     let base = server.uri();
     let case = cases(&base).remove(n);
     let (source, healthy) = (case.source, case.healthy);
+    let subscribed = case.refused != "contentType=DLP.All";
     let refused = if refusing { case.refused } else { "nothing" };
     Mock::given(wiremock::matchers::any())
         .respond_with(move |request: &Request| answer(request, refused, healthy, &base))
@@ -476,6 +492,7 @@ async fn held_source(n: usize, refusing: bool) -> Option<&'static str> {
         "{source}\n  healthy asked {windows:?}\n  healthy landed {landed:?}\n  refused from {refused:?}"
     );
     assert!(windows.len() >= TICKS, "{source}: {windows:?}");
+    assert!(!subscribed || refused.len() >= 2, "{source}: {refused:?}");
     let moves = windows.windows(2).all(|w| w[0].1 == w[1].0);
     let second = refused.windows(2).all(|w| (w[0] == w[1]) == refusing);
     let mut once = landed.clone();

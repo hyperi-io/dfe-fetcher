@@ -791,15 +791,29 @@ mod tests {
     use super::*;
     use crate::config::*;
 
-    /// A fatal send is the transport's fault whatever its text says, so no
-    /// record is dead-lettered for it.
+    /// A record the transport rejects or filters is dead-lettered. A fatal
+    /// send is the transport's fault whatever its text says, so none is.
     #[test]
-    fn a_fatal_send_is_never_a_record_fault() {
-        let fatal = SendResult::Fatal(TransportError::Send(
-            "Message production error: MessageSizeTooLarge (Broker: Message size too large)".into(),
-        ));
-        let outcome = send_outcome("kafka", "t", Duration::ZERO, fatal);
-        assert!(matches!(outcome, Err(Error::Transport(_))), "{outcome:?}");
+    fn only_a_rejected_or_filtered_send_is_a_record_fault() {
+        let error = || {
+            TransportError::Send(
+                "Message production error: MessageSizeTooLarge (Broker: Message size too large)"
+                    .into(),
+            )
+        };
+        for (result, record_fault) in [
+            (SendResult::Reject(error()), true),
+            (SendResult::FilteredDlq, true),
+            (SendResult::Fatal(error()), false),
+        ] {
+            let outcome = send_outcome("kafka", "t", Duration::ZERO, result);
+            let as_expected = match &outcome {
+                Err(Error::TransportRecord(_)) => record_fault,
+                Err(Error::Transport(_)) => !record_fault,
+                _ => false,
+            };
+            assert!(as_expected, "{outcome:?}");
+        }
     }
 
     /// A bus destination that names a topic takes that topic with the suffix
