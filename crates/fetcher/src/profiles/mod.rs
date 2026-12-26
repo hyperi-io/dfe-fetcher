@@ -92,6 +92,36 @@ mod tests {
         assert_eq!(shipped().len(), SHIPPED.len());
     }
 
+    /// The units whose Elastic pipeline parses a JSON string field itself, and
+    /// fails or drops the field when it arrives as an object.
+    #[test]
+    fn a_unit_whose_pipeline_parses_a_json_string_ships_it_verbatim() {
+        let verbatim: Vec<String> = shipped()
+            .iter()
+            .flat_map(|(name, profile)| {
+                profile
+                    .endpoints
+                    .iter()
+                    .filter(|endpoint| profile.content_of(endpoint) == "json_verbatim")
+                    .map(move |endpoint| format!("{name} {}", endpoint.unit))
+            })
+            .collect();
+        assert_eq!(
+            verbatim,
+            [
+                "aws config",
+                "m365 audit_log.audit_azureactivedirectory",
+                "m365 audit_log.audit_exchange",
+                "m365 audit_log.audit_sharepoint",
+                "m365 audit_log.audit_general",
+                "m365 audit_log.dlp_all",
+                "m365 dlp",
+                "m365 exchange_audit",
+                "okta system_log",
+            ]
+        );
+    }
+
     /// `allow_hosts` widens the hosts a source may send its credential to, so
     /// every declaration is pinned here and a new one is a deliberate review
     /// rather than a quiet edit.

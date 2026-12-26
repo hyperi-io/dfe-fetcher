@@ -73,7 +73,7 @@ defaults:
   construct:
     manifest:
       item_request: { path: "{{ item.contentUri }}" }
-      rows: { decoder: json_array }
+      rows: { decoder: json_array, content: json_verbatim }
       key: "{{ item.contentId }}"
       position: "{{ item.contentCreated }}"
 endpoints:

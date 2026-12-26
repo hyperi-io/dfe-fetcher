@@ -300,8 +300,16 @@ async fn started(server: &MockServer) -> Vec<String> {
         .collect()
 }
 
+/// `Data` is JSON text, as Microsoft sends it, so every landed row shows it
+/// stays a string.
 fn record(id: &str) -> Value {
-    json!({"Id": id, "Operation": "FileAccessed", "Workload": "SharePoint", "UserId": "alice@contoso.example"})
+    json!({
+        "Id": id,
+        "Operation": "FileAccessed",
+        "Workload": "SharePoint",
+        "UserId": "alice@contoso.example",
+        "Data": "{\"eid\":\"alice@contoso.example\"}",
+    })
 }
 
 fn ids(rows: &[Landed]) -> Vec<String> {

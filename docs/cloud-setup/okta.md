@@ -31,6 +31,8 @@ and is the simplest path.
 
 The source is the shipped `okta` REST profile (`crates/fetcher/profiles/okta.yaml`), and the `sources.okta` block below maps onto an instance of it at load, so the profile's retry policy applies: a 429 or 5xx is retried with backoff (honouring `Retry-After`), a 401 or 403 ends the tick, and a tick that fails doesn't advance the fetch window.
 
+A field Okta sends as JSON text (`debugContext.debugData.logOnlySecurityData`, `device.device_integrator`) lands as that text whatever `unwrap_nested_json` says, because Elastic's Okta pipeline parses it.
+
 ## Prerequisites
 
 - Any Okta org (Workforce or Customer Identity). The System Log API is

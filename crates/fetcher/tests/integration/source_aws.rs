@@ -1170,7 +1170,7 @@ async fn test_aws_fetch_cloudwatch_logs_success() {
         .respond_with(ok(json!({"events": [
             {"eventId": "ev-1", "logStreamName": "stream-1", "message": "INFO hello"},
             {"eventId": "ev-2", "logStreamName": "stream-1", "message": "ERROR fail"},
-            {"eventId": "ev-3", "logStreamName": "stream-2", "message": "WARN something"}
+            {"eventId": "ev-3", "logStreamName": "stream-2", "message": "{\"level\":\"WARN\"}"}
         ]})))
         .mount(&server)
         .await;
@@ -1204,6 +1204,12 @@ async fn test_aws_fetch_cloudwatch_logs_success() {
     for row in &rows {
         assert_eq!(enriched(row).source_fetcher, "aws.cloudwatch_logs");
     }
+    assert_eq!(rows[0].record["message"], "INFO hello");
+    assert_eq!(
+        rows[2].record["message"],
+        json!({"level": "WARN"}),
+        "a JSON line lands as an object"
+    );
 }
 
 #[tokio::test]

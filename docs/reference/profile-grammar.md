@@ -627,7 +627,7 @@ opts out of the defaults'.
 | `rows.xml` | Settings for the `xml` decoder, every key optional ([below](#xml-rows)) |
 | `rows.quoted` | Each framed row is a JSON string holding the row. It is unquoted first |
 | `rows.builder` | A row builder applied to each framed row: `columnar_table`, `cloudwatch_logs`, `cloudwatch_metrics`, `wrap_non_object`, `pubsub_message`, `cloudtrail_event`, `config_rule`, `config_evaluation`, `event_time`. The folding builder `go_module_aggregate` is set under `fold`, never here |
-| `rows.content` | `json` (the default), `json_verbatim` or `binary`, a template rendered once when the unit binds, so a builder with output a var decides can say which (aws `cloudwatch_metrics` emits OTLP as `binary`). A binary row is emitted verbatim, never enriched, filtered, routed or unwrapped, and a dump unit can't be binary. A `json_verbatim` row is `json` with every string that holds JSON left a string whatever `unwrap_nested_json` says, for a reader that parses it (aws `config`) |
+| `rows.content` | `json` (the default), `json_verbatim` or `binary`, a template rendered once when the unit binds, so a builder with output a var decides can say which (aws `cloudwatch_metrics` emits OTLP as `binary`). A binary row is emitted verbatim, never enriched, filtered, routed or unwrapped, and a dump unit can't be binary. A `json_verbatim` row is `json` with every string that holds JSON left a string whatever `unwrap_nested_json` says, for a reader that parses it (aws `config`, `okta` and the `m365` audit units) |
 
 ### XML rows
 
