@@ -196,6 +196,8 @@ The stdout reader and the ingest server hand each line or body to the sink as it
 
 The ingest server needs `ingest.auth_token`, and every `/ingest` call carries `Authorization: Bearer <token>`. With no token it won't start unless `ingest.allow_unauthenticated: true` is set. `/livez` and `/readyz` are exempt. `/ingest/{source}/{topic}` takes its topic from the URL, so an open listener lets anything that reaches the port write to any topic. A rejected token is counted in `auth_failures_total{reason}`. Rejected and accepted requests each log one line in 10 s with the sender's address.
 
+The ingest server checks the token, then reads the whole body into memory before it delivers it. `ingest.max_body_size` (10 MiB) bounds one body and the listener takes 10,000 connections, with no budget across them. So token holders can make it hold up to 10,000 x 10 MiB, about 98 GiB, and 26 full bodies pass the chart's 256 MiB limit. Set `ingest.max_body_size` to your largest record.
+
 The Vector receiver speaks cleartext gRPC unless `extractors.vector.listen_tls` is set, so a proxy in front of it must speak h2c. In production (`APP_ENV=production`) a cleartext listener off loopback is rejected at load unless `extractors.vector.allow_insecure_transport` is `true`, for traffic a mesh or a TLS proxy already protects. Both keys cover every Vector listener.
 
 `listen_tls` takes scalo's server TLS section: a certificate, a key and the `cnsa2` profile, with an exception for a sender that can't meet it. The listeners take no credential and each logs a warning at start, because anything that reaches one can write to its topic. `client_auth: required` with a client CA ends both.
