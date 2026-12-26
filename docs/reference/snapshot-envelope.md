@@ -24,7 +24,7 @@ with `shape: dump` (a REST profile dump, a `sources.db` dump store, a
 | --- | --- | --- |
 | `begin` | First frame of a dump, buffered before the first row is polled | Nothing beyond the common fields |
 | `row` | One provider record | `record`, the row |
-| `oversize` | A record that exceeded the transport limit, replaced by a stub | `bytes`, the size of the record not sent. `row_key`, its identity per the unit's `row_key` when it had one |
+| `oversize` | A record that exceeded the transport limit or whose JSON was rejected, replaced by a stub | `bytes`, the size of the record not sent. `row_key`, its identity per the unit's `row_key` when it had one |
 | `end` | Last frame of a dump | `row_count`, rows and stubs emitted. `completed_at`, when the dump finished |
 
 ## Fields
@@ -89,6 +89,10 @@ checkpoint for it would stall the unit for ever, so it is dropped: counted in
 error naming the row (at most one line every 10 seconds a connection). The tick's `oversize`
 count includes it.
 
+## Rejected rows
+
+A row whose JSON can't be stamped ([delivery.md](../delivery.md#interfaces)) goes to the dead-letter queue as fetched, and an `oversize` stub takes its `seq`. The tick's `refused` count includes it, and its `oversize` count doesn't.
+
 ## Consuming a snapshot
 
 Frames may arrive in any order and more than once (at-least-once delivery).
@@ -105,6 +109,6 @@ order (stubs counted for completeness and excluded from the rows).
 | --- | --- | --- |
 | `dfe_fetcher_snapshots_total` | `store`, `status` (`complete`, `aborted`) | snapshots closed with an `end`, and dump ticks that failed before one |
 | `dfe_fetcher_snapshot_rows_total` | `store` | `row` frames and `oversize` stubs emitted |
-| `dfe_fetcher_snapshot_rows_oversize_total` | `store` | `oversize` stubs emitted |
+| `dfe_fetcher_snapshot_rows_oversize_total` | `store` | `oversize` stubs emitted for rows over the size limit |
 
 The names are declared in `crates/core/src/metric_names.rs`.

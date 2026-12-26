@@ -128,12 +128,14 @@ pub enum Tenancy {
 /// Why a row's JSON could not be stamped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// The row opens as a JSON object with no closing brace, a reserved key
-    /// that does not parse, or line breaks and does not parse.
+    /// The row opens as a JSON object and is neither one object nor several
+    /// that all parse.
     Object,
-    /// The row opens as a JSON array that holds a non-object or does not parse.
+    /// The row opens as a JSON array of objects, and holds anything else or
+    /// does not parse.
     Array,
-    /// The row is text with a line that opens as JSON.
+    /// The row is an array of anything but objects, or text with a line that
+    /// starts with JSON.
     Text,
 }
 
@@ -148,9 +150,7 @@ impl Refusal {
             Self::Array => {
                 "the record opens as a JSON array the fetcher could not split into objects stamped with their org"
             }
-            Self::Text => {
-                "the record is text holding JSON the fetcher could not stamp with its org"
-            }
+            Self::Text => "the record holds JSON the fetcher could not stamp with its org",
         }
     }
 }

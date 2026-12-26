@@ -300,7 +300,15 @@ pub fn enrich(data: &[u8]) {
                 );
             }
         }
-        Enriched::Split(rows) => rows.iter().for_each(|(row, _)| assert_one_line(row)),
+        Enriched::Split(rows) => {
+            for (row, _) in &rows {
+                assert_one_line(row);
+                assert!(
+                    serde_json::from_slice::<Value>(row).is_ok_and(|v| v["_org_id"] == "org-1"),
+                    "each row of a split body is a stamped object"
+                );
+            }
+        }
     }
 }
 

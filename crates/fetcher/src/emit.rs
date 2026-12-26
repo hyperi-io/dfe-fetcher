@@ -30,7 +30,8 @@
 //! `transport_backpressured_total{transport="output"}`. A batch still held
 //! after a few seconds gives up its tick's place under
 //! `scheduler.max_concurrent_fetches`. An intake that answers a waiting client
-//! sends once instead ([`Emitter::emit_once`]). A row enrichment refused (it opens as a JSON object the stamp cannot reach) is
+//! sends once instead ([`Emitter::emit_once`]). A row enrichment refused, for
+//! the reason its [`Refusal`](dfe_fetcher_core::batch::Refusal) gives, is
 //! never sent: it is dead-lettered the same way, or dropped and counted under
 //! `{reason="unstampable"}`. A failure the transport reports for every record
 //! alike and that waiting does not clear (closed, authorisation refused) is

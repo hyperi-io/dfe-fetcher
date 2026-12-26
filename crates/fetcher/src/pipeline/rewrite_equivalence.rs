@@ -6,8 +6,9 @@
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-use super::{RESERVED_KEYS, Stamp, rewrite_reserved_keys};
+use super::{RESERVED_KEYS, Stamp, is_plain_object, stamp_object};
 use scalo::grippo::json::KeyIndex;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
 /// The pre-swap rewrite, kept as the oracle for these tests.
@@ -173,7 +174,7 @@ fn rewrite_matches_the_pre_swap_rewrite_on_generated_records() {
         };
         let shown = String::from_utf8_lossy(&row).into_owned();
         let old = pre_swap::rewrite_reserved_keys(&row, 1_764_460_800_000, &stamp);
-        let new = rewrite_reserved_keys(&row, 1_764_460_800_000, &stamp);
+        let new = stamp_object(&row, 1_764_460_800_000, &stamp, true);
         let (Some(old), Some(new)) = (old.as_ref(), new.as_ref()) else {
             assert_eq!(old.is_none(), new.is_none(), "case {case}: {shown}");
             continue;
@@ -202,4 +203,56 @@ fn rewrite_matches_the_pre_swap_rewrite_on_generated_records() {
         }
     }
     assert!(parked_more > 0, "the generator reaches a key sent twice");
+}
+
+/// Bodies built from these are often a value or two, or close to one.
+const PIECES: [&str; 14] = [
+    "{",
+    "}",
+    "[",
+    "]",
+    "\"",
+    "\"a\":",
+    ",",
+    ":",
+    " ",
+    "1",
+    "\\",
+    "\n",
+    "{\"b\":2}",
+    "\"}{\"",
+];
+
+/// A body read as a plain object holds one value to its last byte, and is
+/// stamped as the full read stamps it.
+#[test]
+fn a_plain_object_stamps_as_the_full_read_does() {
+    let stamp = Stamp::new("ingest", "ingest.source", "org-1");
+    let mut r = Rng(0x1357_9bdf_0246_8ace);
+    let (mut plain, mut whole) = (0, 0);
+    for case in 0..200_000 {
+        let row = if case % 4 == 0 {
+            object(&mut r, 0)
+        } else {
+            let inner: String = (0..r.below(12)).map(|_| *r.pick(&PIECES)).collect();
+            format!("{{\"a\":{inner}}}")
+        };
+        if !is_plain_object(row.as_bytes()) {
+            continue;
+        }
+        plain += 1;
+        let mut values = serde_json::Deserializer::from_str(&row).into_iter::<IgnoredAny>();
+        if values.next().is_some_and(|first| first.is_ok()) {
+            assert_eq!(values.byte_offset(), row.len(), "case {case}: {row}");
+        }
+        if let Some(full) = stamp_object(row.as_bytes(), 1_764_460_800_000, &stamp, true) {
+            whole += 1;
+            let quick = stamp_object(row.as_bytes(), 1_764_460_800_000, &stamp, false);
+            assert_eq!(quick, Some(full), "case {case}: {row}");
+        }
+    }
+    assert!(
+        plain > 1_000 && whole > 1_000,
+        "{plain} plain, {whole} whole"
+    );
 }
