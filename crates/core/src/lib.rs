@@ -187,6 +187,9 @@ pub enum RowContent {
     /// One JSON object per row: enriched, filtered, routed and unwrapped.
     #[default]
     Json,
+    /// `Json`, but a string field that holds JSON is left a string whatever the
+    /// deployment's `unwrap_nested_json`, for a reader that parses it itself.
+    JsonVerbatim,
     /// Opaque bytes (an OTLP protobuf): emitted verbatim, so the identity a
     /// JSON row carries in `_source*` and `_timestamp*` is the topic's alone.
     Binary,
@@ -198,9 +201,10 @@ impl std::str::FromStr for RowContent {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s {
             "json" => Ok(RowContent::Json),
+            "json_verbatim" => Ok(RowContent::JsonVerbatim),
             "binary" => Ok(RowContent::Binary),
             other => Err(format!(
-                "`{other}` is not a row content kind (json, binary)"
+                "`{other}` is not a row content kind (json, json_verbatim, binary)"
             )),
         }
     }
@@ -494,6 +498,10 @@ mod tests {
         };
         assert!(binary.is_binary());
         assert_eq!("json".parse::<RowContent>(), Ok(RowContent::Json));
+        assert_eq!(
+            "json_verbatim".parse::<RowContent>(),
+            Ok(RowContent::JsonVerbatim)
+        );
         assert_eq!("binary".parse::<RowContent>(), Ok(RowContent::Binary));
         let err = "protobuf".parse::<RowContent>().unwrap_err();
         assert!(

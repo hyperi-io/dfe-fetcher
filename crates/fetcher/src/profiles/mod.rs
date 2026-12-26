@@ -1745,8 +1745,8 @@ mod tests {
     /// `us-east-1`), the JSON-1.x units as targeted POSTs to the service
     /// root and the REST-JSON ones on their documented paths, every list
     /// paged to the end on its body token, the window as typed epoch
-    /// seconds (milliseconds for CloudWatch Logs), Config's quoted results,
-    /// the CloudWatch list-then-get lookup with its builder, and STS as the
+    /// seconds (milliseconds for CloudWatch Logs), Config's rules and
+    /// their evaluations joined by its two builders, the CloudWatch list-then-get lookup with its builder, and STS as the
     /// probe.
     #[test]
     fn aws_ships_as_one_key_signing_each_unit_for_its_own_service() {
@@ -1948,18 +1948,21 @@ mod tests {
         let config = unit("config");
         assert_eq!(
             config.headers.get("X-Amz-Target").map(String::as_str),
-            Some("StarlingDoveService.SelectResourceConfig")
+            Some("StarlingDoveService.DescribeConfigRules")
         );
-        let rows = profile.rows_of(config);
-        assert_eq!(rows.decoder, DecoderKind::JsonAt);
-        assert_eq!(rows.at.as_deref(), Some("/Results"));
-        assert!(rows.quoted, "Results are JSON-encoded strings");
-        assert!(
-            profile.vars["expression"]
-                .as_str()
-                .is_some_and(|e| e.starts_with("SELECT ") && e.contains("configuration")),
-            "the default expression returns every resource's configuration"
+        assert_eq!(
+            profile.rows_of(config).builder,
+            Some(RowBuilderKind::ConfigRule)
         );
+        let evaluations = profile
+            .lookup_of(config)
+            .expect("the evaluations are the lookup");
+        assert_eq!(evaluations.batch, 1, "the API takes one rule a call");
+        assert_eq!(
+            evaluations.rows.builder,
+            Some(RowBuilderKind::ConfigEvaluation)
+        );
+        assert_eq!(evaluations.max_pages, Some(1000));
 
         let logs = unit("cloudwatch_logs");
         assert_eq!(

@@ -59,7 +59,7 @@ entry.
 |  | `lines` (plain text, one row per line) | go_modules, object_store |
 |  | `csv` (one object per record, optional header) | salesforce `event_log_file` |
 |  | `xml` (one object per record element, streamed, a SOAP envelope unwrapped and a Fault fails the unit) | object_store |
-| Row flags (`rows.*`) | `gzip` (inflate a gzip member sequence before framing), `quoted` (each row is a JSON string holding the row), `header` (CSV) | object_store, aws `config`, salesforce |
+| Row flags (`rows.*`) | `gzip` (inflate a gzip member sequence before framing), `quoted` (each row is a JSON string holding the row), `header` (CSV) | object_store, salesforce |
 | Construct (`construct.*`, at most one of the last three per unit) | `keyset` (one page sequence per key of a list, from a template or a first request) | aws, azure, pypi, crates_io, go_modules |
 |  | `lookup` (a second request per batch of ids the pages yield, with its rows and pager) | aws `guardduty`, aws `cloudwatch_metrics`, crowdstrike |
 |  | `manifest` (a second request per item the pages point at. `key` and `position` give each row an item checkpoint) | m365, object_store, salesforce, go_modules |
@@ -72,6 +72,7 @@ entry.
 |  | `wrap_non_object` | object_store |
 |  | `pubsub_message` | gcp_pubsub |
 |  | `cloudtrail_event` | aws `cloudtrail` |
+|  | `config_rule`, `config_evaluation` | aws `config` |
 |  | `event_time` | azure `entra_signins`, `entra_directory_audits`, `entra_provisioning` |
 | Lister (`lister`) | `s3` (`ListObjectsV2`, the keys modified after the unit's checkpoint) | object_store |
 | Window (`window.format`) | `rfc3339_secs`, `rfc3339_millis`, `epoch_secs`, `epoch_millis`, `strftime:<pattern>`. `step` chunks the window, `lookback` is the window of a tick run with none, which a scheduled tick never is. A unit may override the format | every incremental profile |
@@ -625,8 +626,8 @@ opts out of the defaults'.
 | `rows.header` | The first CSV record names the columns |
 | `rows.xml` | Settings for the `xml` decoder, every key optional ([below](#xml-rows)) |
 | `rows.quoted` | Each framed row is a JSON string holding the row. It is unquoted first |
-| `rows.builder` | A row builder applied to each framed row: `columnar_table`, `cloudwatch_logs`, `cloudwatch_metrics`, `wrap_non_object`, `pubsub_message`, `cloudtrail_event`, `event_time`. The folding builder `go_module_aggregate` is set under `fold`, never here |
-| `rows.content` | `json` (the default) or `binary`, a template rendered once when the unit binds, so a builder with output a var decides can say which (aws `cloudwatch_metrics` emits OTLP as `binary`). A binary row is emitted verbatim, never enriched, filtered, routed or unwrapped, and a dump unit can't be binary |
+| `rows.builder` | A row builder applied to each framed row: `columnar_table`, `cloudwatch_logs`, `cloudwatch_metrics`, `wrap_non_object`, `pubsub_message`, `cloudtrail_event`, `config_rule`, `config_evaluation`, `event_time`. The folding builder `go_module_aggregate` is set under `fold`, never here |
+| `rows.content` | `json` (the default), `json_verbatim` or `binary`, a template rendered once when the unit binds, so a builder with output a var decides can say which (aws `cloudwatch_metrics` emits OTLP as `binary`). A binary row is emitted verbatim, never enriched, filtered, routed or unwrapped, and a dump unit can't be binary. A `json_verbatim` row is `json` with every string that holds JSON left a string whatever `unwrap_nested_json` says, for a reader that parses it (aws `config`) |
 
 ### XML rows
 

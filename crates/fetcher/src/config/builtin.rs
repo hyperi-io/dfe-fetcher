@@ -91,7 +91,6 @@ fn service_settings(block: &str, service: &str) -> &'static [&'static str] {
             "stat",
             "output_format",
         ],
-        ("aws", "config") => &["expression"],
         ("aws", "inspector" | "health") => &["max_results"],
         ("aws", "securityhub") => &["workflow_status"],
         ("azure", "sentinel") => &["resource_group", "workspace_name"],
@@ -1810,11 +1809,6 @@ impl AwsSourceConfig {
                                     if let Some(value) = knobs.text(knob) {
                                         unit.vars.insert(knob.into(), Value::String(value.to_owned()));
                                     }
-                                }
-                            }
-                            "config" => {
-                                if let Some(expression) = knobs.text("expression") {
-                                    unit.vars.insert("expression".into(), Value::String(expression.to_owned()));
                                 }
                             }
                             "inspector" | "health" => {

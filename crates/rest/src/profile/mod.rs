@@ -1360,6 +1360,12 @@ pub enum RowBuilderKind {
     /// A record with no usable event lands unchanged with the reason under
     /// `_dfe_fetcher_parse_error`.
     CloudtrailEvent,
+    /// An AWS Config rule passes as it came, unless its `CreatedBy` names the
+    /// service that made it: AWS refuses that rule's evaluations to anyone else.
+    ConfigRule,
+    /// An AWS Config evaluation gets the rule the lookup asked about, as
+    /// `DescribeConfigRules` gave it, under `ConfigRuleInfo`.
+    ConfigEvaluation,
     /// A row's event time, from the field the unit's `time_field` var names,
     /// is also stamped as the `timestamp` the common header reads. The rest
     /// of the record is untouched, and a row with no usable time lands as it
@@ -1427,11 +1433,12 @@ pub struct RowsSpec {
     /// How an XML body becomes rows (`xml` only).
     pub xml: XmlConfig,
     /// Each framed row is a JSON string whose content is the row (AWS
-    /// Config's `Results`); it is unquoted before it is a row.
+    /// Config's `SelectResourceConfig`); it is unquoted before it is a row.
     pub quoted: bool,
     /// A transform each framed row goes through before it is a row.
     pub builder: Option<RowBuilderKind>,
-    /// What the rows are made of, `json` or `binary`, as a template rendered
+    /// What the rows are made of, `json`, `json_verbatim` (its string fields
+    /// are never unwrapped) or `binary`, as a template rendered
     /// once when the unit is bound (so a builder whose output a var decides
     /// can say `{{ vars.output_format == 'otlp' ? 'binary' : 'json' }}`); a
     /// binary row is emitted verbatim, never enriched, filtered, routed or

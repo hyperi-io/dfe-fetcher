@@ -179,10 +179,10 @@ async fn aws_fetch_securityhub() {
     aws_fetch("securityhub", HashMap::new()).await;
 }
 
-/// `config` -- every recorded resource's configuration; the key needs
-/// `config:SelectResourceConfig`.
+/// `config` -- every rule's current evaluations; the key needs
+/// `config:DescribeConfigRules` and `config:GetComplianceDetailsByConfigRule`.
 #[tokio::test]
-#[ignore = "requires live AWS credentials AND config:SelectResourceConfig"]
+#[ignore = "requires live AWS credentials AND the two AWS Config read actions"]
 async fn aws_fetch_config() {
     aws_fetch("config", HashMap::new()).await;
 }

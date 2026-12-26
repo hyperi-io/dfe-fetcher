@@ -13,7 +13,7 @@ operational data from AWS.
 
 ## Overview
 
-dfe-fetcher polls AWS service APIs on an interval and hands each record to the DFE pipeline over Kafka or gRPC. It supports these AWS services: CloudTrail (management-event audit trail), GuardDuty (threat-detection findings), SecurityHub (aggregated security findings), Config (resource configuration through `SelectResourceConfig`), CloudWatch Logs (log events), CloudWatch Metrics (monitoring data, emitted as JSON or OTLP), Inspector (Inspector v2 vulnerability findings), and Health (AWS Health events). All access is read-only: dfe-fetcher never writes, modifies, or deletes resources. Requests are direct AWS REST/JSON API calls signed with SigV4, not the AWS SDK. Authentication is a static access key pair, inline or from a secrets manager, which may assume a role (see Cross-Account Access).
+dfe-fetcher polls AWS service APIs on an interval and hands each record to the DFE pipeline over Kafka or gRPC. It supports these AWS services: CloudTrail (management-event audit trail), GuardDuty (threat-detection findings), SecurityHub (aggregated security findings), Config (rule evaluations), CloudWatch Logs (log events), CloudWatch Metrics (monitoring data, emitted as JSON or OTLP), Inspector (Inspector v2 vulnerability findings), and Health (AWS Health events). All access is read-only: dfe-fetcher never writes, modifies, or deletes resources. Requests are direct AWS REST/JSON API calls signed with SigV4, not the AWS SDK. Authentication is a static access key pair, inline or from a secrets manager, which may assume a role (see Cross-Account Access).
 
 The source is the shipped `aws` profile (`crates/fetcher/profiles/aws.yaml`) and the `sources.aws` block below maps onto an instance of it at load. Every unit is a separate AWS service signed for that service in the configured region (Health is region-locked to `us-east-1`). Every list pages on the token the API documents.
 
@@ -47,7 +47,7 @@ permission.
 | CloudTrail | `cloudtrail:LookupEvents` (or managed policy `AWSCloudTrail_ReadOnlyAccess`) | `LookupEvents` covers the last 90 days of management events |
 | GuardDuty | `guardduty:ListDetectors`, `guardduty:ListFindings`, `guardduty:GetFindings` | One detector per region. The fetcher walks all detectors and looks findings up under the detector that listed them |
 | SecurityHub | `securityhub:GetFindings` | Needs SecurityHub enabled in the account. Fetches every finding with a record changed in the window, in any workflow status, so a finding's resolution arrives as an update. The `workflow_status` knob narrows it |
-| Config | `config:SelectResourceConfig` | Needs AWS Config recording in the account. The `expression` knob replaces the default query |
+| Config | `config:DescribeConfigRules`, `config:GetComplianceDetailsByConfigRule` | Needs AWS Config recording and at least one rule in the account |
 | CloudWatch Logs | `logs:FilterLogEvents` | Per-service config must set `log_group_name`. Each event has `logGroupName` and `awsRegion` from the call, and `awsAccountId` when the connection sets `assume_role_arn` (the role's account) |
 | CloudWatch Metrics | `cloudwatch:ListMetrics`, `cloudwatch:GetMetricData` | Per-service config must set `namespaces` |
 | Inspector | `inspector2:ListFindings` (or managed policy `AmazonInspector2ReadOnlyAccess`) | Inspector v2, which returns empty unless enabled tenant-side |
@@ -89,7 +89,8 @@ permission.
       "Sid": "ConfigRead",
       "Effect": "Allow",
       "Action": [
-        "config:SelectResourceConfig"
+        "config:DescribeConfigRules",
+        "config:GetComplianceDetailsByConfigRule"
       ],
       "Resource": "*"
     },
@@ -243,8 +244,6 @@ sources:
         # config:
         #   workflow_status: ["NEW", "RESOLVED"]   # every status unless set
       - name: config
-        # config:
-        #   expression: "SELECT resourceId, resourceType, configuration"   # replaces the default SELECT
       - name: cloudwatch_logs
         config:
           log_group_name: "/aws/vpc/flowlogs"   # required
@@ -272,10 +271,13 @@ sources:
 
 Notes: `inspector` calls the Inspector v2 REST API (`inspector2`), and
 `health` is region-locked to `us-east-1` regardless of the configured
-`region`. `config` runs `SelectResourceConfig` with a default expression that
-names the configuration item's top-level properties (`SELECT *` would not
-return `configuration`), and the `expression` knob replaces it. Each `Results`
-string lands as the document it holds.
+`region`.
+
+`config` lists the account's Config rules with `DescribeConfigRules` and reads each one's evaluations with `GetComplianceDetailsByConfigRule`. A row is one evaluation: the resource, its `ComplianceType` and the times, with the rule under `ConfigRuleInfo`. That is the row Elastic's `aws.config` pipeline reads. The API has no time filter, so every tick lands the current result of every rule and resource. A rule another AWS service made (`CreatedBy` is set) is skipped, because AWS refuses to return its evaluations.
+
+Raw resource configuration (`SelectResourceConfig`) isn't fetched. It can be a separate source later.
+
+Elastic's CloudWatch metrics and AWS Health pipelines read fields Metricbeat builds (`aws.dimensions`, `aws.awshealth.end_time`). A `cloudwatch_metrics` or `health` row is AWS's own record, so those pipelines fill no field on it.
 
 Pattern: `DFE_FETCHER_SOURCES__AWS__<FIELD>` (double underscores).
 
@@ -334,8 +336,10 @@ The vault secret must be JSON with these keys (PascalCase `AccessKeyId` /
    - Empty results from GuardDuty / SecurityHub / Inspector: the service is
      not enabled, or there is no detector / scan target. This is normal on a
      fresh account.
-   - `AccessDeniedException` on Config: `config:SelectResourceConfig` is not
-     granted, or AWS Config is not recording in the account.
+   - `AccessDeniedException` on Config: `config:DescribeConfigRules` or
+     `config:GetComplianceDetailsByConfigRule` is not granted.
+   - No rows from Config: the account has no rule, or AWS Config isn't
+     recording in the region.
    - `SubscriptionRequiredException` on Health: account is below Business
      support tier.
    - ``sources.aws: `cloudwatch_logs log_group_name` is required`` or ``sources.aws: `cloudwatch_metrics` needs `namespaces` in its config``: the per-service `config` block is missing a required key, and the config is rejected at load.
@@ -354,8 +358,8 @@ agreement.
 
 - AWS managed policy AWSCloudTrail_ReadOnlyAccess: <https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AWSCloudTrail_ReadOnlyAccess.html>
 - CloudTrail LookupEvents (90-day window): <https://docs.aws.amazon.com/awscloudtrail/latest/APIReference/API_LookupEvents.html>
-- AWS Config SelectResourceConfig: <https://docs.aws.amazon.com/config/latest/APIReference/API_SelectResourceConfig.html>
-- AWS Config query limitations (`SELECT *` returns scalar properties alone): <https://docs.aws.amazon.com/config/latest/developerguide/querying-AWS-resources.html>
+- AWS Config DescribeConfigRules: <https://docs.aws.amazon.com/config/latest/APIReference/API_DescribeConfigRules.html>
+- AWS Config GetComplianceDetailsByConfigRule: <https://docs.aws.amazon.com/config/latest/APIReference/API_GetComplianceDetailsByConfigRule.html>
 - GuardDuty ListFindings / GetFindings: <https://docs.aws.amazon.com/guardduty/latest/APIReference/API_ListFindings.html>
 - Amazon Inspector2 IAM actions: <https://docs.aws.amazon.com/service-authorization/latest/reference/list_inspector2.html>
 - Amazon Inspector managed policies: <https://docs.aws.amazon.com/inspector/latest/user/security-iam-awsmanpol.html>

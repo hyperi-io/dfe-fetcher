@@ -50,7 +50,7 @@ use dfe_fetcher_core::envelope::{OversizePolicy, Snapshot};
 use dfe_fetcher_core::metric_names;
 use dfe_fetcher_core::rules::{Routed, RowRules, Verdict};
 use dfe_fetcher_core::{
-    FetchWindow, Mark, Row, RowSource, SourceMaturity, TickCtx, TickReport, UnitSpec,
+    FetchWindow, Mark, Row, RowContent, RowSource, SourceMaturity, TickCtx, TickReport, UnitSpec,
 };
 use dfe_fetcher_rest::{ExchangeClients, HttpClient, RestShape};
 
@@ -773,7 +773,7 @@ impl Driver {
                     item = Some(key.clone());
                 }
             }
-            let raw = if settings.unwrap_nested_json && !binary {
+            let raw = if settings.unwrap_nested_json && unit.content == RowContent::Json {
                 unwrap_nested_json(&raw)
             } else {
                 raw

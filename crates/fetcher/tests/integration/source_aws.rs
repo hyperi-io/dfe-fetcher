@@ -42,7 +42,8 @@ const FILTER_LOG_EVENTS: &str = "Logs_20140328.FilterLogEvents";
 const LIST_METRICS: &str = "GraniteServiceVersion20100801.ListMetrics";
 const GET_METRIC_DATA: &str = "GraniteServiceVersion20100801.GetMetricData";
 const DESCRIBE_EVENTS: &str = "AWSHealth_20160804.DescribeEvents";
-const SELECT_RESOURCE_CONFIG: &str = "StarlingDoveService.SelectResourceConfig";
+const DESCRIBE_CONFIG_RULES: &str = "StarlingDoveService.DescribeConfigRules";
+const COMPLIANCE_DETAILS: &str = "StarlingDoveService.GetComplianceDetailsByConfigRule";
 
 /// A deployment config carrying `aws` as its one source, landing on
 /// `<topic>_land`, no dead-letter queue. The broker is named so `validate`
@@ -1043,82 +1044,116 @@ async fn test_aws_fetch_securityhub_pagination() {
 }
 
 // =============================================================================
-// AWS Config: SelectResourceConfig, Results are JSON-encoded strings
+// AWS Config: DescribeConfigRules, then GetComplianceDetailsByConfigRule a rule
 // =============================================================================
 
-/// `SelectResourceConfig` with an expression selecting every resource's
-/// configuration, 100 a page, `NextToken` followed; each `Results` element
-/// is a JSON-encoded string and lands as the document it holds. (The
-/// legacy sent `SelectAggregateResourceConfig` with `{"limit": 100}`, which
-/// AWS refuses outright, so the unit never landed a row.)
+fn config_rule(name: &str) -> Value {
+    json!({
+        "ConfigRuleName": name,
+        "ConfigRuleArn": format!("arn:aws:config:us-east-1:123456789012:config-rule/{name}"),
+        "ConfigRuleState": "ACTIVE",
+        "InputParameters": "{\"maxAccessKeyAge\":\"90\"}",
+        "Source": {"Owner": "AWS", "SourceIdentifier": "ACCESS_KEYS_ROTATED"}
+    })
+}
+
+fn evaluation(rule: &str, resource: &str) -> Value {
+    json!({
+        "EvaluationResultIdentifier": {
+            "EvaluationResultQualifier": {
+                "ConfigRuleName": rule,
+                "ResourceType": "AWS::IAM::User",
+                "ResourceId": resource,
+                "EvaluationMode": "DETECTIVE"
+            },
+            "OrderingTimestamp": 1_742_541_951.883
+        },
+        "ComplianceType": "NON_COMPLIANT",
+        "ResultRecordedTime": 1_742_799_480.061,
+        "ConfigRuleInvokedTime": 1_742_799_479.852
+    })
+}
+
+/// Every rule's evaluations land, each with its rule under `ConfigRuleInfo`.
+/// Both calls page on `NextToken`, and a rule another service made is never
+/// asked about, because AWS refuses it.
 #[tokio::test]
-async fn test_aws_fetch_config_resources() {
+async fn test_aws_fetch_config_evaluations() {
     let server = MockServer::start().await;
-    json_target(SELECT_RESOURCE_CONFIG)
-        .respond_with(ok(json!({
-            "QueryInfo": {"SelectFields": [{"Name": "resourceId"}]},
-            "Results": [
-                "{\"resourceId\":\"i-1\",\"resourceType\":\"AWS::EC2::Instance\",\"configuration\":{\"instanceType\":\"t2.micro\"}}"
-            ],
-            "NextToken": "page-2"
-        })))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    json_target(SELECT_RESOURCE_CONFIG)
-        .respond_with(ok(json!({
-            "QueryInfo": {"SelectFields": [{"Name": "resourceId"}]},
-            "Results": [
-                "{\"resourceId\":\"vol-1\",\"resourceType\":\"AWS::EC2::Volume\",\"configuration\":{\"size\":100}}"
-            ]
-        })))
-        .mount(&server)
-        .await;
+    let mut owned = config_rule("securityhub-rule");
+    owned["CreatedBy"] = json!("securityhub.amazonaws.com");
+    let pages = [
+        json!({"ConfigRules": [config_rule("first"), owned], "NextToken": "rules-2"}),
+        json!({"ConfigRules": [config_rule("second")]}),
+    ];
+    for page in pages {
+        json_target(DESCRIBE_CONFIG_RULES)
+            .respond_with(ok(page))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    for (body, answer) in [
+        (
+            json!({"ConfigRuleName": "first", "Limit": 100}),
+            json!({"EvaluationResults": [evaluation("first", "alice")], "NextToken": "results-2"}),
+        ),
+        (
+            json!({"ConfigRuleName": "first", "Limit": 100, "NextToken": "results-2"}),
+            json!({"EvaluationResults": [evaluation("first", "bob")]}),
+        ),
+        (
+            json!({"ConfigRuleName": "second", "Limit": 100}),
+            json!({"EvaluationResults": [evaluation("second", "carol")]}),
+        ),
+    ] {
+        json_target(COMPLIANCE_DETAILS)
+            .and(wiremock::matchers::body_json(body))
+            .respond_with(ok(answer))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
 
     let (outcome, rows) = run(one(&server, "config"), None).await;
     outcome.expect("fetch");
-    let seen = requests_targeting(&server, SELECT_RESOURCE_CONFIG).await;
-    assert_eq!(seen.len(), 2, "the NextToken is followed");
-    assert_eq!(header_of(&seen[0], "content-type"), Some(JSON_1_1));
-    let first = body_of(&seen[0]);
-    let expression = first["Expression"].as_str().expect("an Expression");
-    assert!(
-        expression.starts_with("SELECT ") && expression.contains("configuration"),
-        "every resource's configuration: {expression}"
-    );
-    assert_eq!(first["Limit"], 100);
-    assert!(first.get("NextToken").is_none());
-    assert_eq!(body_of(&seen[1])["NextToken"], "page-2");
-    assert_signed(&seen[0], ACCESS_KEY, "us-east-1", "config");
-    assert_eq!(rows.len(), 2);
-    assert_landed(
-        &rows[0],
-        &json!({"resourceId": "i-1", "resourceType": "AWS::EC2::Instance", "configuration": {"instanceType": "t2.micro"}}),
-        "config",
-    );
-    assert_eq!(rows[1].record["resourceId"], "vol-1");
 
-    let cfg = account_config(
-        &server,
-        vec![service(
-            "config",
-            &[(
-                "expression",
-                json!("SELECT resourceId WHERE resourceType = 'AWS::S3::Bucket'"),
-            )],
-        )],
-    );
-    server.reset().await;
-    json_target(SELECT_RESOURCE_CONFIG)
-        .respond_with(ok(json!({"Results": []})))
+    let listed = requests_targeting(&server, DESCRIBE_CONFIG_RULES).await;
+    assert_eq!(listed.len(), 2, "the NextToken is followed");
+    assert_eq!(body_of(&listed[0]), json!({}));
+    assert_eq!(body_of(&listed[1])["NextToken"], "rules-2");
+    assert_signed(&listed[0], ACCESS_KEY, "us-east-1", "config");
+    let asked = requests_targeting(&server, COMPLIANCE_DETAILS).await;
+    assert_eq!(asked.len(), 3, "never for the service's own rule");
+    assert_eq!(header_of(&asked[0], "content-type"), Some(JSON_1_1));
+    assert_signed(&asked[0], ACCESS_KEY, "us-east-1", "config");
+
+    assert_eq!(rows.len(), 3);
+    for (row, (rule, resource)) in
+        rows.iter()
+            .zip([("first", "alice"), ("first", "bob"), ("second", "carol")])
+    {
+        let mut expected = evaluation(rule, resource);
+        expected["ConfigRuleInfo"] = config_rule(rule);
+        assert_landed(row, &expected, "config");
+    }
+}
+
+/// An account with no rule lands nothing and asks for no evaluation.
+#[tokio::test]
+async fn test_aws_config_with_no_rules_lands_nothing() {
+    let server = MockServer::start().await;
+    json_target(DESCRIBE_CONFIG_RULES)
+        .respond_with(ok(json!({"ConfigRules": []})))
         .mount(&server)
         .await;
-    let (outcome, _) = run(config(cfg), None).await;
+    let (outcome, rows) = run(one(&server, "config"), None).await;
     outcome.expect("fetch");
-    assert_eq!(
-        body_of(&requests_targeting(&server, SELECT_RESOURCE_CONFIG).await[0])["Expression"],
-        "SELECT resourceId WHERE resourceType = 'AWS::S3::Bucket'",
-        "the expression knob replaces the default"
+    assert!(rows.is_empty());
+    assert!(
+        requests_targeting(&server, COMPLIANCE_DETAILS)
+            .await
+            .is_empty()
     );
 }
 

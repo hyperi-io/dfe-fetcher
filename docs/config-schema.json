@@ -5063,7 +5063,7 @@
           }
         },
         "quoted": {
-          "description": "Each framed row is a JSON string whose content is the row (AWS\nConfig's `Results`); it is unquoted before it is a row.",
+          "description": "Each framed row is a JSON string whose content is the row (AWS\nConfig's `SelectResourceConfig`); it is unquoted before it is a row.",
           "type": "boolean",
           "default": false
         },
@@ -5080,7 +5080,7 @@
           "default": null
         },
         "content": {
-          "description": "What the rows are made of, `json` or `binary`, as a template rendered\nonce when the unit is bound (so a builder whose output a var decides\ncan say `{{ vars.output_format == 'otlp' ? 'binary' : 'json' }}`); a\nbinary row is emitted verbatim, never enriched, filtered, routed or\nunwrapped, and a dump unit cannot be binary.",
+          "description": "What the rows are made of, `json`, `json_verbatim` (its string fields\nare never unwrapped) or `binary`, as a template rendered\nonce when the unit is bound (so a builder whose output a var decides\ncan say `{{ vars.output_format == 'otlp' ? 'binary' : 'json' }}`); a\nbinary row is emitted verbatim, never enriched, filtered, routed or\nunwrapped, and a dump unit cannot be binary.",
           "type": "string",
           "default": "json"
         }
@@ -5503,6 +5503,16 @@
           "description": "A CloudTrail `LookupEvents` record becomes the event its\n`CloudTrailEvent` string holds, the form CloudTrail delivers to S3.\nA record with no usable event lands unchanged with the reason under\n`_dfe_fetcher_parse_error`.",
           "type": "string",
           "const": "cloudtrail_event"
+        },
+        {
+          "description": "An AWS Config rule passes as it came, unless its `CreatedBy` names the\nservice that made it: AWS refuses that rule's evaluations to anyone else.",
+          "type": "string",
+          "const": "config_rule"
+        },
+        {
+          "description": "An AWS Config evaluation gets the rule the lookup asked about, as\n`DescribeConfigRules` gave it, under `ConfigRuleInfo`.",
+          "type": "string",
+          "const": "config_evaluation"
         },
         {
           "description": "A row's event time, from the field the unit's `time_field` var names,\nis also stamped as the `timestamp` the common header reads. The rest\nof the record is untouched, and a row with no usable time lands as it\ncame.",
