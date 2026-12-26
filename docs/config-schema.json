@@ -7454,7 +7454,7 @@
       "type": "object",
       "properties": {
         "paths": {
-          "description": "Globs of the files to read. A symbolic link out of the directory a glob\nstarts in is skipped.",
+          "description": "Globs of the files to read. A symbolic link that leads out of the\ndirectory a glob starts in, or that can't be followed, is skipped.",
           "type": "array",
           "items": {
             "type": "string"

@@ -122,8 +122,8 @@ impl DumpDecoder {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct DumpSpec {
-    /// Globs of the files to read. A symbolic link out of the directory a glob
-    /// starts in is skipped.
+    /// Globs of the files to read. A symbolic link that leads out of the
+    /// directory a glob starts in, or that can't be followed, is skipped.
     pub paths: Vec<String>,
     /// How each file is framed.
     pub decoder: DumpDecoder,
@@ -260,7 +260,8 @@ fn watched_dir(pattern: &str) -> Option<PathBuf> {
 ///
 /// The ordering and the exclusion read the one key [`Candidate::key`] defines,
 /// so the marker folded from a tick is the last file that tick listed. A
-/// symbolic link that leads out of the watched directory is skipped.
+/// symbolic link that leads out of the watched directory, or cannot be
+/// followed, is skipped.
 ///
 /// # Errors
 ///
@@ -276,6 +277,7 @@ pub fn list(
             .map_err(|e| Error::Config(format!("file dump glob `{pattern}`: {e}")))?;
         let watched = watched_dir(pattern);
         let mut outside: Vec<PathBuf> = Vec::new();
+        let mut unread: Vec<(PathBuf, std::io::Error)> = Vec::new();
         for entry in entries {
             let path = entry.map_err(|e| {
                 Error::Source(format!(
@@ -284,9 +286,17 @@ pub fn list(
                     e.error()
                 ))
             })?;
-            let meta = std::fs::metadata(&path).map_err(|e| {
-                Error::Source(format!("file dump: cannot stat {}: {e}", path.display()))
-            })?;
+            let meta = match std::fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if path.is_symlink() => {
+                    unread.push((path, e));
+                    continue;
+                }
+                Err(e) => {
+                    let at = path.display();
+                    return Err(Error::Source(format!("file dump: cannot stat {at}: {e}")));
+                }
+            };
             if !meta.is_file() {
                 continue;
             }
@@ -316,6 +326,15 @@ pub fn list(
                 skipped = outside.len(),
                 first = %first.display(),
                 "file dump: a symbolic link leads out of the watched directory and is not read"
+            );
+        }
+        if let Some((first, error)) = unread.first() {
+            tracing::warn!(
+                pattern,
+                skipped = unread.len(),
+                first = %first.display(),
+                %error,
+                "file dump: a symbolic link cannot be followed and is not read"
             );
         }
     }
@@ -889,6 +908,23 @@ mod tests {
                 .map(|c| c.path.file_name().unwrap().to_str().unwrap())
                 .collect();
             assert_eq!(found, names, "{pattern}");
+        }
+    }
+
+    /// A link that can't be read is passed over and the files beside it are read.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_cannot_be_read_does_not_fail_the_listing() {
+        use std::os::unix::fs::symlink;
+
+        for (case, target) in [("dangling", "gone.json"), ("looping", "bad.json")] {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::write(dir.path().join("good.json"), "[]").unwrap();
+            symlink(target, dir.path().join("bad.json")).unwrap();
+            let listed = list(&[format!("{}/*.json", dir.path().display())], None)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(listed.len(), 1, "{case}");
+            assert!(listed[0].path.ends_with("good.json"), "{case}");
         }
     }
 
