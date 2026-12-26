@@ -92,10 +92,10 @@ mod tests {
         assert_eq!(shipped().len(), SHIPPED.len());
     }
 
-    /// The units whose Elastic pipeline parses a JSON string field itself, and
-    /// fails or drops the field when it arrives as an object.
+    /// The units with a JSON string field that an Elastic pipeline parses, or a
+    /// Sigma or Elastic rule matches, as text.
     #[test]
-    fn a_unit_whose_pipeline_parses_a_json_string_ships_it_verbatim() {
+    fn a_unit_whose_json_strings_are_read_as_text_ships_them_verbatim() {
         let verbatim: Vec<String> = shipped()
             .iter()
             .flat_map(|(name, profile)| {
@@ -109,6 +109,8 @@ mod tests {
         assert_eq!(
             verbatim,
             [
+                "aws cloudtrail",
+                "aws guardduty",
                 "aws config",
                 "m365 audit_log.audit_azureactivedirectory",
                 "m365 audit_log.audit_exchange",

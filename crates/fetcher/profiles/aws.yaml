@@ -84,7 +84,7 @@ endpoints:
       StartTime: "{{ int(window.start) }}"
       EndTime: "{{ int(window.end) }}"
       MaxResults: 50
-    rows: { decoder: json_at, at: "/Events", builder: cloudtrail_event }
+    rows: { decoder: json_at, at: "/Events", builder: cloudtrail_event, content: json_verbatim }
     # LookupEvents allows 2 requests a second per account and region.
     rate: { requests_per_sec: 2 }
     # 200 pages of 50 is 10,000 events a window, because the default 50 pages
@@ -110,7 +110,7 @@ endpoints:
           path: "/detector/{{ key }}/findings/get"
           headers: { Content-Type: application/json }
           body: { findingIds: "{{ ids }}" }
-        rows: { decoder: json_at, at: "/findings" }
+        rows: { decoder: json_at, at: "/findings", content: json_verbatim }
   # Security Hub: every finding whose record changed in the window, whatever
   # its workflow status, because a resolution is an update and a NEW-only
   # filter never sees one. `workflow_status_filter` is the `WorkflowStatus`

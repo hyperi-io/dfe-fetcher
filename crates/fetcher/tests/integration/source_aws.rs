@@ -188,7 +188,8 @@ fn ids(rows: &[Landed], key: &str) -> Vec<String> {
 }
 
 /// The CloudTrail event a `LookupEvents` record carries, as CloudTrail
-/// delivers it to S3, with documentation addresses and a made-up account.
+/// delivers it to S3, with documentation addresses and a made-up account. The
+/// policy is JSON text, so every landed event shows it stays a string.
 fn cloudtrail_event(id: &str) -> Value {
     json!({
         "eventVersion": "1.08",
@@ -198,6 +199,7 @@ fn cloudtrail_event(id: &str) -> Value {
         "awsRegion": "ap-southeast-2",
         "sourceIPAddress": "203.0.113.7",
         "userIdentity": {"type": "IAMUser", "accountId": "123456789012"},
+        "requestParameters": {"policyDocument": "{\"Version\":\"2012-10-17\"}"},
         "eventID": id,
         "recipientAccountId": "123456789012"
     })
@@ -779,7 +781,8 @@ async fn test_aws_fetch_guardduty_chain() {
     Mock::given(method("POST"))
         .and(path("/detector/detector-1/findings/get"))
         .respond_with(ok(json!({"findings": [
-            {"id": "finding-1", "severity": 8.0, "type": "Recon:EC2/PortProbeUnprotectedPort"},
+            {"id": "finding-1", "severity": 8.0, "type": "Recon:EC2/PortProbeUnprotectedPort",
+             "service": {"additionalInfo": {"value": "{\"sample\":true}"}}},
             {"id": "finding-2", "severity": 5.0, "type": "UnauthorizedAccess:EC2/SSHBruteForce"}
         ]})))
         .mount(&server)
@@ -791,6 +794,10 @@ async fn test_aws_fetch_guardduty_chain() {
     for row in &rows {
         assert_eq!(enriched(row).source_fetcher, "aws.guardduty");
     }
+    assert_eq!(
+        rows[0].record["service"]["additionalInfo"]["value"], "{\"sample\":true}",
+        "JSON text stays text"
+    );
     let detectors = requests_to(&server, "/detector").await;
     assert_eq!(detectors.len(), 1);
     assert_signed(&detectors[0], ACCESS_KEY, "us-east-1", "guardduty");

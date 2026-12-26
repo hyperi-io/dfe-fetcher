@@ -21,6 +21,8 @@ A 429 or 5xx is retried with backoff (honouring `Retry-After`). A call the key h
 
 A CloudTrail row is the event itself (`eventName`, `eventTime`, `userIdentity` at the top), the format CloudTrail delivers to S3. `LookupEvents` wraps each event as a JSON string beside its lookup fields, and the fetcher lifts the event out of it. A record with a `CloudTrailEvent` that is not a JSON object lands as the lookup record with the reason under `_dfe_fetcher_parse_error`, so one bad record neither fails the tick nor is lost. A `filter` on this unit therefore names event fields (`eventName`), not lookup fields (`EventName`).
 
+A field AWS sends as JSON text in a CloudTrail, GuardDuty or Config row (`requestParameters.policyDocument`, `service.additionalInfo.value`, `InputParameters`) lands as that text whatever `unwrap_nested_json` says, because Sigma and Elastic rules match it as text or Elastic's pipeline parses it.
+
 ## Prerequisites
 
 - An AWS account with the services you intend to fetch enabled
