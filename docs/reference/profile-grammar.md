@@ -669,7 +669,7 @@ The `rows` block of an endpoint, a lookup or a manifest:
 ### Row content
 
 - `json_verbatim` leaves every string that holds JSON a string whatever `unwrap_nested_json` says, for a reader that wants the text. These use it: aws `cloudtrail`, `guardduty` and `config`, azure `activity_log`, `defender`, `entra_provisioning` and `log_analytics`, the gcp audit units and `cloud_logging`, `gcp_pubsub`, the `object_store` JSON units, `okta` and the `m365` audit units.
-- `binary` emits a row verbatim, never enriched, filtered, routed or unwrapped. A dump unit can't be binary. aws `cloudwatch_metrics` emits OTLP this way when a var asks for it.
+- `binary` emits a row verbatim, never filtered, routed or unwrapped. A row that is JSON is still stamped, or rejected, as any other is. A dump unit can't be binary. aws `cloudwatch_metrics` emits OTLP this way when a var asks for it.
 
 ### XML rows
 

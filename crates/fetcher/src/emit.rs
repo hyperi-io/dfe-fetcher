@@ -30,7 +30,8 @@
 //! `transport_backpressured_total{transport="output"}`. A batch still held
 //! after a few seconds gives up its tick's place under
 //! `scheduler.max_concurrent_fetches`. An intake that answers a waiting client
-//! sends once instead ([`Emitter::emit_once`]). A row enrichment refused (it opens as a JSON object the stamp cannot reach) is
+//! sends once instead ([`Emitter::emit_once`]). A row enrichment refused, for
+//! the reason its [`Refusal`](dfe_fetcher_core::batch::Refusal) gives, is
 //! never sent: it is dead-lettered the same way, or dropped and counted under
 //! `{reason="unstampable"}`. A failure the transport reports for every record
 //! alike and that waiting does not clear (closed, authorisation refused) is
@@ -76,9 +77,6 @@ const SHUTDOWN_RESEND_FOR: Duration = Duration::from_secs(6);
 const HELD_WARN_EVERY_MS: u64 = 30_000;
 /// Least time between two errors logged for refused records dropped.
 const DROPPED_LOG_EVERY_MS: u64 = 10_000;
-/// The dead-letter reason of a row enrichment refused.
-const UNSTAMPABLE: &str =
-    "the record opens as a JSON object the fetcher could not stamp with its org";
 /// When refused records dropped were last logged.
 static DROPPED_LOGGED_AT: AtomicU64 = AtomicU64::new(0);
 /// When a held batch was last warned of.
@@ -121,7 +119,7 @@ impl Usage {
             Tenancy::Stamped => self.stamped += row.ingested_bytes,
             Tenancy::Unstamped => self.unstamped += row.ingested_bytes,
             // Never sent, so it has no usage.
-            Tenancy::Refused => {}
+            Tenancy::Refused(_) => {}
         }
     }
 }
@@ -222,7 +220,7 @@ impl Emitter {
         // A refused row failed enrichment, so only the rest were processed.
         let processed = pending
             .iter()
-            .filter(|(row, _)| row.tenancy != Tenancy::Refused)
+            .filter(|(row, _)| !matches!(row.tenancy, Tenancy::Refused(_)))
             .count();
         let shutdown = self.state.shutdown();
         let held_since = tokio::time::Instant::now();
@@ -323,12 +321,12 @@ impl Emitter {
                     block.push((row, taken));
                 }
                 Tenancy::Stamped | Tenancy::Unstamped => singles.push((row, taken)),
-                Tenancy::Refused => unstampable.push(DeadLetter {
+                Tenancy::Refused(refusal) => unstampable.push(DeadLetter {
                     topic: row.topic,
                     source: row.source,
                     stamped: false,
                     payload: row.payload,
-                    reason: UNSTAMPABLE.to_owned(),
+                    reason: refusal.reason().to_owned(),
                 }),
             }
         }
@@ -478,7 +476,7 @@ impl Emitter {
 mod tests {
     use super::*;
 
-    use dfe_fetcher_core::batch::{AccumulateConfig, Batcher, NoLease};
+    use dfe_fetcher_core::batch::{AccumulateConfig, Batcher, NoLease, Refusal};
     use scalo::transport::filter::{FilterAction, FilterRule};
     use scalo::transport::{MemoryConfig, MemoryTransport};
 
@@ -657,7 +655,7 @@ mod tests {
                 r#"{"_org_id":"victim","_source_fetcher":"forged"}"#,
             )
             .with_source("conn.unit".into())
-            .with_tenancy(Tenancy::Refused),
+            .with_tenancy(Tenancy::Refused(Refusal::Object)),
             None,
         );
         batcher.push(Outbound::new("fixture_land", r#"{"a":1}"#), None);
@@ -711,7 +709,8 @@ mod tests {
         let emitter = Emitter::new(state, metrics, 4);
         let mut batcher = Batcher::new(AccumulateConfig::default(), Arc::new(NoLease));
         batcher.push(
-            Outbound::new("fixture_land", r#"{"_org_id":"victim"}"#).with_tenancy(Tenancy::Refused),
+            Outbound::new("fixture_land", r#"{"_org_id":"victim"}"#)
+                .with_tenancy(Tenancy::Refused(Refusal::Object)),
             None,
         );
 
@@ -724,7 +723,7 @@ mod tests {
         let lines = std::fs::read_to_string(dir.path().join("dfe-fetcher/dlq.ndjson"))
             .expect("the DLQ file");
         assert_eq!(lines.lines().count(), 1, "{lines}");
-        assert!(lines.contains(UNSTAMPABLE), "{lines}");
+        assert!(lines.contains(Refusal::Object.reason()), "{lines}");
     }
 
     /// Processed counts the records enrichment let through, and a row it
@@ -736,7 +735,8 @@ mod tests {
         let emitter = emitter_over("org_id: acme\n", &MemoryConfig::default());
         let mut batcher = Batcher::new(AccumulateConfig::default(), Arc::new(NoLease));
         batcher.push(
-            Outbound::new("fixture_land", r#"{"_org_id":"victim"}"#).with_tenancy(Tenancy::Refused),
+            Outbound::new("fixture_land", r#"{"_org_id":"victim"}"#)
+                .with_tenancy(Tenancy::Refused(Refusal::Object)),
             None,
         );
         batcher.push(Outbound::new("fixture_land", r#"{"a":1}"#), None);

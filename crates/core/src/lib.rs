@@ -323,14 +323,16 @@ pub struct TickCtx<'a> {
 /// What one tick of one unit produced, for telemetry and the cursor.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TickReport {
-    /// Rows emitted (after the filter), oversize stubs included.
+    /// Rows emitted (after the filter), stubs included.
     pub rows: u64,
     /// Payload bytes emitted.
     pub bytes: u64,
     /// Rows the filter dropped.
     pub filtered: u64,
-    /// Rows replaced by an oversize stub.
+    /// Rows over the size limit.
     pub oversize: u64,
+    /// Rows whose JSON could not be stamped, dead-lettered unsent.
+    pub refused: u64,
     /// Batches flushed to the transport.
     pub flushes: u64,
     /// Whether a unit left items of the window unread at its item cap, so the
@@ -345,6 +347,7 @@ impl TickReport {
         self.bytes += other.bytes;
         self.filtered += other.filtered;
         self.oversize += other.oversize;
+        self.refused += other.refused;
         self.flushes += other.flushes;
         self.capped |= other.capped;
     }
@@ -533,6 +536,7 @@ mod tests {
             bytes: 2,
             filtered: 3,
             oversize: 4,
+            refused: 6,
             flushes: 5,
             capped: true,
         });
@@ -541,6 +545,7 @@ mod tests {
             bytes: 20,
             filtered: 30,
             oversize: 40,
+            refused: 60,
             flushes: 50,
             capped: false,
         });
@@ -551,6 +556,7 @@ mod tests {
                 bytes: 22,
                 filtered: 33,
                 oversize: 44,
+                refused: 66,
                 flushes: 55,
                 capped: true,
             }

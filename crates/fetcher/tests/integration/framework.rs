@@ -314,6 +314,63 @@ async fn a_dump_lands_in_the_envelope_with_the_filter_applied_before_the_buffer(
     );
 }
 
+/// A dump row that can't be stamped is dead-lettered as it was fetched, and a
+/// stub takes its place in the snapshot, which still completes.
+#[tokio::test]
+async fn a_refused_dump_row_is_dead_lettered_as_fetched_and_the_snapshot_completes() {
+    let dlq_dir = tempfile::TempDir::new().unwrap();
+    let mut config = base_config();
+    config.dlq.enabled = true;
+    config.dlq.mode = scalo::dlq::DlqMode::FileOnly;
+    config.dlq.file.path = dlq_dir.path().to_path_buf();
+    config.dlq.flush_interval_ms = 10;
+    let h = harness(config, 100);
+    let unreadable = "{\"id\":\"b\",\n\"alive\":yes}";
+    let shape = Scripted {
+        units: vec![UnitSpec {
+            add_fields: vec![("added".into(), Value::from(1))],
+            ..UnitSpec::new("assets", UnitShape::Dump, "fixture-assets")
+        }],
+        rows: rows(&[r#"{"id":"a"}"#, unreadable, r#"{"id":"c"}"#]),
+        polled: Arc::default(),
+    };
+    let d = driver(
+        &h,
+        shape,
+        small(),
+        OversizePolicy::default(),
+        None,
+        None,
+        CancellationToken::new(),
+    );
+    let report = d.run_tick(None).await.expect("tick");
+    assert_eq!((report.rows, report.refused, report.oversize), (3, 1, 0));
+
+    let mut asm = Reassembler::default();
+    let mut id = None;
+    for (_, frame) in landed(&h.transport).await {
+        assert_eq!(frame["_source"], "fixture-assets", "{frame}");
+        asm.offer(serde_json::to_vec(&frame).unwrap().as_slice())
+            .unwrap();
+        id = Some(
+            serde_json::from_value::<Envelope>(frame)
+                .unwrap()
+                .head()
+                .snapshot_id,
+        );
+    }
+    let ids: Vec<Value> = asm
+        .complete(id.unwrap())
+        .expect("a complete snapshot")
+        .into_iter()
+        .map(|row| row["id"].clone())
+        .collect();
+    assert_eq!(ids, ["a", "c"]);
+    let entries = dlq_entries(dlq_dir.path());
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].payload, unreadable.as_bytes());
+}
+
 #[tokio::test]
 async fn an_oversize_row_becomes_a_stub_with_a_truncated_dlq_copy_and_the_metric() {
     let recorder = metrics_util::debugging::DebuggingRecorder::new();
@@ -602,7 +659,7 @@ async fn stringified_json_fields_are_unwrapped_per_the_deployment_setting() {
 
 /// A binary unit's rows land byte for byte: no enrichment spliced before
 /// the last `}` byte, no unwrap, no filter, no route, and the JSON path of
-/// the same tick is unchanged. The bytes are an OTLP export request whose
+/// the same tick is unchanged. One that is JSON is stamped. The bytes are an OTLP export request whose
 /// `{Count}` unit carries the `0x7D` the enricher splices on.
 #[tokio::test]
 async fn a_binary_unit_lands_byte_for_byte_and_a_json_unit_is_still_enriched() {
@@ -684,6 +741,10 @@ async fn a_binary_unit_lands_byte_for_byte_and_a_json_unit_is_still_enriched() {
                 ..UnitSpec::new("metrics", UnitShape::Incremental, "fixture-metrics")
             },
             UnitSpec::new("events", UnitShape::Incremental, "fixture-events"),
+            UnitSpec {
+                content: dfe_fetcher_core::RowContent::Binary,
+                ..UnitSpec::new("states", UnitShape::Incremental, "fixture-states")
+            },
         ],
         rows: vec![
             vec![Row::new(otlp.clone())],
@@ -691,6 +752,7 @@ async fn a_binary_unit_lands_byte_for_byte_and_a_json_unit_is_still_enriched() {
                 Row::new(r#"{"id":"a","alive":true}"#),
                 Row::new(r#"{"id":"b","alive":false}"#),
             ],
+            vec![Row::new("{\n\"id\":\"s\"}\n")],
         ],
     };
     let d = Driver::new(DriverParts {
@@ -706,7 +768,7 @@ async fn a_binary_unit_lands_byte_for_byte_and_a_json_unit_is_still_enriched() {
         shutdown: CancellationToken::new(),
     });
     let report = d.run_tick(None).await.expect("tick");
-    assert_eq!(report.rows, 2, "the protobuf and the kept JSON row");
+    assert_eq!(report.rows, 3, "the binary rows and the kept JSON row");
     assert_eq!(report.filtered, 1, "the JSON unit is still filtered");
 
     let batch = h.transport.recv(1000).await.expect("recv");
@@ -739,6 +801,16 @@ async fn a_binary_unit_lands_byte_for_byte_and_a_json_unit_is_still_enriched() {
         .filter(|(t, _)| t == "fixture-events_land")
         .map(|(_, p)| serde_json::from_slice(p).expect("the JSON unit still lands as JSON"))
         .collect();
+    let (_, state) = raw
+        .iter()
+        .find(|(t, _)| t == "fixture-states_land")
+        .expect("the JSON row of a binary unit lands");
+    assert!(!state.contains(&b'\n'), "on one line");
+    let state: Value = serde_json::from_slice(state).expect("as JSON");
+    assert_eq!(
+        (&state["id"], &state["_source"]),
+        (&"s".into(), &"fixture-states".into())
+    );
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["id"], "a");
     assert_eq!(events[0]["_source"], "fixture-events");

@@ -142,9 +142,13 @@ Every record leaves with five reserved fields:
 
 The per-source [CEL](https://cel.dev/) ([spec](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md)) filter runs before these are added, so it can't reference them. A payload that has one keeps its value under `<key>_original`, and the fetcher's value takes the name. The loader routes on `_source` and a record's org is its `_org_id`, so the fetcher's values must be the ones that survive. `<key>_original` is never overwritten: a second collision goes to `<key>_original_<n>`, counting from 2.
 
-A JSON array of objects goes out as one record per element, each stamped, because the loader splits arrays and an unstamped element would land in the default org. A body of several whitespace-separated objects is split the same way. `[]` goes out as nothing.
+A JSON array of objects goes out as one record per element, each stamped. So does a body of several objects, on one line or several, when every one parses. `[]` goes out as nothing.
 
-A payload that opens as a JSON object and can't be stamped is rejected, because sent as is it would keep its sender's `_org_id`. A binary row, a scalar or plain text goes out verbatim with no `_org_id`. The loader rejects it, and the archiver may keep it.
+A record goes out as one line. Line breaks between the parts of a pretty-printed object become spaces.
+
+Any other payload with JSON in it is rejected whole: an object that is cut short, an array or a body that mixes objects with anything else, or text with a line that starts with JSON. The dead letter holds the payload as fetched, up to `dlq.max_payload_bytes`. A single object on one line has only its quotes and braces checked, so the loader rejects one that doesn't parse.
+
+A scalar, plain text or a binary row that isn't JSON goes out verbatim with no `_org_id`, and the loader rejects it. A log line that opens with a bracketed level, time or pid is plain text.
 
 ## Scaling and failure
 

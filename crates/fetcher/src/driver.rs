@@ -59,7 +59,7 @@ use crate::emit::{EmitReport, Emitter};
 use crate::error::{Error, Result};
 use crate::json_unwrap::unwrap_nested_json;
 use crate::metrics::{DroppedDeadLetter, Metrics};
-use crate::pipeline::{DeadLetter, DeadLettered, Enriched, Stamp};
+use crate::pipeline::{DeadLetter, DeadLettered, Enriched, Stamp, holds_json};
 
 /// How long the driver waits between admission checks while held.
 const HOLD_POLL: Duration = Duration::from_millis(250);
@@ -654,7 +654,8 @@ impl Driver {
         oversize: &OversizePolicy,
         run: &mut UnitRun,
     ) -> Result<()> {
-        let nth = run.report.rows + run.report.filtered + run.report.oversize + 1;
+        let nth =
+            run.report.rows + run.report.filtered + run.report.oversize + run.report.refused + 1;
         run.report.oversize += 1;
         let letter = DeadLetter {
             topic: Arc::from(topic),
@@ -789,6 +790,7 @@ impl Driver {
             let Row { payload: raw, mark } = row;
             // Usage counts the row as the shape fetched it, the measure the receiver counts.
             let ingested = raw.len() as u64;
+            let fetched = raw.clone();
             if per_item {
                 let Some(Mark::Item { key, .. }) = &mark else {
                     return Err(Error::Framework(dfe_fetcher_core::Error::Source(format!(
@@ -843,13 +845,18 @@ impl Driver {
                 }
                 None => (raw, false),
             };
-            // A binary row is opaque bytes: the rules cannot read it and the
-            // enricher would splice JSON keys into it, so it goes out verbatim
-            // with no `_org_id`. A stub is the envelope's own frame, like the
-            // markers: it lands whatever the filter says of `record.*`, and the
+            // A binary row is opaque bytes the rules cannot read, so it goes out
+            // verbatim with no `_org_id`, unless it holds JSON, which is stamped
+            // or refused like any other. A stub is the envelope's own frame, like
+            // the markers: it lands whatever the filter says of `record.*`, and the
             // row it stands in for was dead-lettered, so it ingests nothing.
             let (enriched, ingested, route) = if binary {
-                (Enriched::One(payload, Tenancy::Unstamped), ingested, None)
+                let enriched = if holds_json(&payload) {
+                    self.enrich(payload, None, &stamps)
+                } else {
+                    Enriched::One(payload, Tenancy::Unstamped)
+                };
+                (enriched, ingested, None)
             } else if stub {
                 (self.enrich(payload, None, &stamps), 0, None)
             } else {
@@ -869,6 +876,32 @@ impl Driver {
                 };
                 let enriched = self.enrich(payload, route.as_ref(), &stamps);
                 (enriched, ingested, route.map(|r| r.destinations))
+            };
+            // A refused row is dead-lettered as fetched, and in a dump a stub
+            // takes its `seq`, so the snapshot still completes.
+            let refused = match enriched {
+                Enriched::One(_, tenancy @ Tenancy::Refused(_)) => Some(tenancy),
+                _ => None,
+            };
+            let (enriched, ingested, route) = match (refused, &mut snap) {
+                (None, _) => (enriched, ingested, route),
+                (Some(tenancy), None) => (Enriched::One(fetched, tenancy), ingested, route),
+                (Some(tenancy), Some(s)) => {
+                    s.retract();
+                    let key = unit.row_key.as_deref();
+                    let key = key.and_then(|p| row_key_at(&fetched, p));
+                    let stub = s.oversize(key.as_deref(), fetched.len());
+                    for out in Enriched::One(fetched, tenancy).into_rows(
+                        &topic,
+                        &stamps.source,
+                        ingested,
+                        None,
+                    ) {
+                        run.batch.push(out, None);
+                    }
+                    run.report.refused += 1;
+                    (self.enrich(stub, None, &stamps), 0, None)
+                }
             };
             let mut rows = enriched
                 .into_rows(&topic, &stamps.source, ingested, route)
@@ -891,8 +924,13 @@ impl Driver {
                 }
                 metrics::gauge!(metric_names::ACCUMULATE_PENDING_BYTES, "source" => source)
                     .set((run.batch.bytes() + out.payload.len()) as f64);
+                let refused = matches!(out.tenancy, Tenancy::Refused(_));
                 run.batch.push(out, last);
-                run.report.rows += 1;
+                if refused {
+                    run.report.refused += 1;
+                } else {
+                    run.report.rows += 1;
+                }
                 if snap.is_some() {
                     metrics::counter!(metric_names::SNAPSHOT_ROWS_TOTAL, "store" => store.clone())
                         .increment(1);
@@ -1005,6 +1043,7 @@ impl Driver {
                         rows = report.rows,
                         filtered = report.filtered,
                         oversize = report.oversize,
+                        refused = report.refused,
                         flushes = report.flushes,
                         "unit tick complete"
                     );

@@ -55,9 +55,8 @@ pub enum DroppedDeadLetter {
     TransportRefused,
     /// The row is over `max_record_bytes`, scalo's `too_large`.
     TooLarge,
-    /// The row opens as a JSON object the fetcher could not stamp with its
-    /// org: no closing brace, or a reserved key such as `_org_id` that did not
-    /// parse to be replaced.
+    /// The row holds JSON the fetcher could not stamp with its org, for the
+    /// reason its [`dfe_fetcher_core::batch::Refusal`] gives.
     Unstampable,
 }
 
