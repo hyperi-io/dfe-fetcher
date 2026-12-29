@@ -208,7 +208,7 @@ sources:
       - name: item_usages         # /api/v2/itemusages
       - name: audit_events        # /api/v2/auditevents
     topic: "onepassword"
-    # filter: 'category != "miss"'  # hot-reloaded, for a block that lists `signin_attempts` alone: item usages and audit events have no `category`, so it drops them all
+    # filter: 'category != "success"'  # hot-reloaded, for a block that lists `signin_attempts` alone: item usages and audit events have no `category`, so it drops them all
 
   crowdstrike:
     enabled: false

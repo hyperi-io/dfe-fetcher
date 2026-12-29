@@ -136,7 +136,7 @@ rather than a hostname one.
 
 ## dfe-fetcher Configuration
 
-The instance lives under `sources.rest` and is keyed by its connection id, which is the cursor key, the metric and log label, and the `_source_fetcher` prefix (`datadog.audit_events`). Both units are incremental, so their rows land on the instance's `topic` plus `output.topic_suffix` (`datadog_land` by default) and are told apart by `_source_fetcher`.
+The instance lives under `sources.rest` and is keyed by its connection id, which is the cursor key, the metric and log label and the `_source_fetcher` prefix (`datadog.audit_events`). Both units are incremental. Their rows land on the instance's `topic` plus `output.topic_suffix`, or `kafka.topic_suffix` when that's unset (`datadog_land` by default), and are told apart by `_source_fetcher`.
 
 ### Config File
 

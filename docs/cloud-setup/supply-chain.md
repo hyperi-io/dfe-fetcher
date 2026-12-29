@@ -52,7 +52,7 @@ The registries do, however, ask consumers to be polite:
 | crates.io | A descriptive User-Agent (required) and at most 1 request a second |
 | Go module proxy | None published |
 
-dfe-fetcher sends `dfe-fetcher (https://github.com/hyperi-io/dfe-fetcher)` to crates.io and `dfe-fetcher/<version>` to PyPI and the Go proxy. Leave a private module off the list so its path never reaches the public mirror.
+dfe-fetcher sends `dfe-fetcher (https://github.com/hyperi-io/dfe-fetcher)` to crates.io and `dfe-fetcher/<version>` to PyPI and the Go proxy. It sends no `ETag` conditions. Leave a private module off the list so its path never reaches the public mirror.
 
 ## Source-Side Setup
 
@@ -185,7 +185,7 @@ dfe-fetcher never writes. All three registries are public, serve metadata
 without credentials, and are not expected to have an additional charge.
 
 Be a good citizen to avoid being throttled or blocked: send a descriptive
-User-Agent (dfe-fetcher does this for crates.io automatically), respect each
+User-Agent (dfe-fetcher does this automatically), respect each
 registry's published usage policy, and choose a fetch interval that matches
 how quickly you need to detect a takeover rather than polling aggressively.
 For very large watch lists, consider an internal mirror via

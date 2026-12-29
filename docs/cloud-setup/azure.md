@@ -30,7 +30,7 @@ units that need it:
 
 The source is the shipped `azure` profile (`crates/fetcher/profiles/azure.yaml`) and the `sources.azure` block below maps onto an instance of it at load. The Resource Manager units page on `nextLink` and the Graph units on `@odata.nextLink`.
 
-A 429 or 5xx is retried with backoff (honouring `Retry-After`). A 401 or 403 is not retried inside the tick and holds back that service alone, with the API's `error.message` as the reason. It asks for the same window next tick while the others read on.
+A 429 or 5xx is retried with backoff (honouring `Retry-After`). A 401 or 403 isn't retried inside the tick and holds back that service alone, with the API's `error.message` as the reason. It tries again next tick while the others read on.
 
 `activity_log` and the three Entra feeds filter on the unit's window. `defender` and `sentinel` send no time filter. Every tick lists the subscription's alerts or incidents again from the first page (up to the profile's 10 pages).
 
@@ -214,8 +214,7 @@ name), and the fetcher injects the time window as the server-side
 `timespan`, so the KQL should NOT include a `where TimeGenerated ...`
 clause.
 
-A Log Analytics query that Azure answers in part fails its tick and is asked
-for again on the next one, so narrow a query that never completes.
+A Log Analytics query that Azure answers in part fails the whole `log_analytics` unit for that tick and the next tick asks again. Narrow a query that never completes.
 
 Pattern: `DFE_FETCHER_SOURCES__AZURE__<FIELD>` (double underscores).
 

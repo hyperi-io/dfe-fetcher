@@ -102,9 +102,11 @@ sources:
     # filter: 'type < 1500'   # optional, hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
-As environment variables, over a config file that lists the services (a source with none listed fetches nothing). This one replaces the file's list: `export DFE_FETCHER_SOURCES__BITWARDEN__SERVICES="[{name=events}]"`:
+As environment variables, over a config file that lists the services. A source with none listed fetches nothing.
 
 ```bash
+# Replaces the file's list:
+# export DFE_FETCHER_SOURCES__BITWARDEN__SERVICES="[{name=events}]"
 export DFE_FETCHER_SOURCES__BITWARDEN__ENABLED="true"
 export DFE_FETCHER_SOURCES__BITWARDEN__CLIENT_ID="organization.<uuid>"
 export DFE_FETCHER_SOURCES__BITWARDEN__CLIENT_SECRET="your-organization-api-client-secret"

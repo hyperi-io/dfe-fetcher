@@ -108,23 +108,23 @@ Validation binds every enabled profile, database and file instance. A bad field 
 
 Outside the profile grammar, a key inside one of the fetcher's sections of the named file that neither the fetcher nor the scalo runtime reads fails the load, named by its dotted path. A top-level key that no section is called only logs a warning. Keys inside a section only scalo reads aren't checked. A nested environment variable (one with `__` between levels) that nothing reads logs a warning with its name. With no file named, an unread key logs a warning at any level. The `accumulate`, `self_regulation`, `rest_client`, `odbc` and `oversize` sections, each `sources.object_store` backend, bucket and prefix, and each `sources.rest`, `sources.db` and `sources.file` instance reject a key they don't know from any layer. That fails the load.
 
-`kafka.tls` is stricter: a key or variable under it that nothing reads fails the load however it was set. So does a CA, client certificate or pin with `enabled` left out. An explicit `enabled: false` leaves TLS off and is allowed beside them.
+`kafka.tls` is stricter: a key or variable under it that nothing reads fails the load however it was set. A CA, client certificate or pin with `enabled` left out does too, unless `output.kafka` replaces `kafka`. An explicit `enabled: false` leaves TLS off and is allowed beside them.
 
 ## Credential specs
 
 A source's credential fields, the identity fields of the typed blocks (tenant, account, client id and the like), `ingest.auth_token` and a container extractor's `env` values take a spec: `vault:<mount>/<path>:<key>` (or its `bao:` and `openbao:` spellings), `env:NAME`, `file:<path>` or a literal. `credential_secret` and `private_key_secret` reject a literal.
 
-These are used as written: the Kafka SASL fields, a Pub/Sub subscription's `project_id` and `subscription_id`, everything in a service's `config` map, and under `sources.rest.<id>` the `vars` and the identifiers in `auth` (`client_id`, `username`, `key_id`, `private_key_id`, `scope`, `assume_role_arn`).
+These are used as written: the Kafka SASL fields, a Pub/Sub subscription's `project_id` and `subscription_id`, an `endpoint_override`, an object store backend's `region`, everything in a service's `config` map plus the `vars` and `auth` identifiers (`client_id`, `username`, `key_id`, `private_key_id`, `scope`, `assume_role_arn`) under `sources.rest.<id>`.
 
 An enabled source's identity fields resolve at startup. One that can't be resolved stops the process, and `config-check` reports it before a deploy. A provider secret resolves on first use and is held until its source is rebuilt or the process restarts. Rotating the secret alone triggers neither, so restart the fetcher.
 
-The fetcher is built without the AWS Secrets Manager resolver. An `aws:` spec in a source credential fails the load. In an identity field it stops startup. On a reload the running sources are kept.
+The fetcher is built without the AWS Secrets Manager resolver. An `aws:` spec fails the load in an enabled source's credential fields, in a container extractor's `env` and in any `credential_secret` or `private_key_secret`, enabled or not. In an enabled source's identity field or `ingest.auth_token` it stops startup. On a reload the running sources are kept.
 
 ## REST client TLS
 
 `rest_client.tls` is scalo's client TLS section, read by the clients of every REST source and every credential exchange (the AWS `AssumeRole` call to STS included). The URL's host is the name checked, so `server_name` is rejected. A change needs a restart.
 
-The default `profile` is `cnsa2`. While the client trusts only the stock OS roots and names no exception, it takes the `public-rest` exception (`signatures: public_pki`, `groups: x25519`), because public APIs serve RSA or P-256 chains and some offer only X25519 or P-256 key exchange. scalo logs the exception at startup. Neither `public-web` nor `cnsa2-strict` takes a default exception.
+The default `profile` is `cnsa2`. While the client trusts only the stock OS roots and names no exception, it takes the `public-rest` exception (`signatures: public_pki`, `groups: x25519`), because public APIs serve RSA or P-256 chains and some offer only X25519 key exchange. A server that offers only P-256 key exchange needs your own exception with `signatures: public_pki` and `groups: [x25519, secp256r1]`. scalo logs the exception at startup. Neither `public-web` nor `cnsa2-strict` takes a default exception.
 
 A private CA drops that default, because the client then reaches a private endpoint too. That is `ca_paths`, or `SSL_CERT_FILE` or `SSL_CERT_DIR` replacing the OS roots. A config whose sources still reach public APIs names the exception itself, as below. `trust: bundle` trusts the files alone, which breaks every public API the sources reach.
 
@@ -163,7 +163,7 @@ A named CA drops that default. Name an exception for what the server needs beyon
 | TLS 1.2 only, RSA chain | `versions: tls12`, `signatures: public_pki` |
 | TLS 1.2 only, P-256 chain | `versions: tls12`, `signatures: public_pki`, `groups: [secp256r1]` |
 
-`public_pki` doesn't cover a P-256 CA that signs with SHA-384. That chain still fails. Over TLS 1.2 a P-256 server also has to sign the handshake with SHA-256. An OpenSSL server needs its signature list set to `ECDSA+SHA256`.
+`public_pki` doesn't cover a P-256 CA that signs with SHA-384. That chain still fails. Over TLS 1.2 a P-256 server also has to sign the handshake with SHA-256. An OpenSSL server on its default signature list fails until the list is set to `ECDSA+SHA256`.
 
 ```yaml
 tls:
@@ -206,11 +206,11 @@ In production (`APP_ENV=production`) a `plaintext` or `sasl_plaintext` producer 
 
 The file is polled for a change every 5 s, or every `config_reload_secs` where that is longer. A reload that doesn't validate is rejected and the running config is kept.
 
-Each source reads its filter, the routes, the topic suffix, the org, `unwrap_nested_json`, its batch bounds, the oversize policy and the memory brake once per tick. A change to `accumulate.in_flight` rebuilds every running source, and `/ingest` with `ingest.acknowledgements` off keeps its old value until an `ingest` change or a restart. The scheduler re-reads the interval, the jitter and the `cursor` window settings. A reload that adds, removes or changes a source starts, stops or rebuilds that source as a restart would, its `env:` and `vault:` specs resolved first.
+Each source reads its filter, the routes, the topic suffix, the org, `unwrap_nested_json`, its batch bounds, the oversize policy and the memory brake once per tick. A change to `accumulate.in_flight` rebuilds every running source. `/ingest`, the Vector extractor and the container extractors keep the old `accumulate` values until a reload rebuilds them (below) or the process restarts. The scheduler re-reads the interval, the jitter and the `cursor` window settings. A reload that adds, removes or changes a source starts, stops or rebuilds that source as a restart would, its `env:` and `vault:` specs resolved first.
 
-A reload that changes `ingest` closes the listener and starts it again. One that adds, removes or changes a container extractor starts, stops or replaces that container. One that changes `extractors.vector` or the topic suffix rebuilds the Vector extractor. A listener that can't bind stops the process at startup. A reload to such settings goes back to the last working ones instead, unless it changed the listener's token, `allow_unauthenticated`, `allow_insecure_transport` or TLS ([Extractors](../extractors.md#shutdown-reload-and-timeouts)).
+A reload that changes `ingest` closes the listener and starts it again. One that adds, removes or changes a container extractor starts, stops or replaces that container. One that changes `extractors.vector` or the topic suffix rebuilds the Vector extractor. A listener that can't bind stops the process at startup. A reload to such settings goes back to the last working ones instead. The listener stays stopped and is retried every 30 s where it was off before, where the last settings fail too or where the reload changed `/ingest`'s token or `allow_unauthenticated` or Vector's `listen_tls` or `allow_insecure_transport` ([Extractors](../extractors.md#shutdown-reload-and-timeouts)).
 
-These are read once and need a restart: the outputs, the DLQ, the memory guard, the cursor store, `metrics`, `scaling`, `version_check`, `rest_client`, `scheduler.max_concurrent_fetches`, `config_reload_secs` and the instance id. On Kubernetes the chart rolls the pod for any config edit outside the deployment contract's `hot_paths` (`crates/fetcher/src/deployment.rs`), so there most edits restart the pod.
+These are read once and need a restart: the outputs (but not `output.routes` or the topic suffix), the DLQ, the memory guard, the cursor store, `metrics`, `scaling`, `version_check`, `rest_client`, `scheduler.max_concurrent_fetches`, `config_reload_secs` and the instance id. On Kubernetes the chart rolls the pod for any config edit outside the deployment contract's `hot_paths` (`crates/fetcher/src/deployment.rs`). Most edits there restart the pod.
 
 ## Memory
 

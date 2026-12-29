@@ -38,7 +38,7 @@ The highest `last_modified` (and key) a tick delivered is the prefix's checkpoin
 
 Delivery is at least once. A tick that fails partway or crashes before the commit commits nothing, so the next one reads its objects again. A consumer that counts records dedupes on every field except `_timestamp_fetcher` and `_timestamp_received`. Identical lines in one object then count once.
 
-A record the transport can never take is [dead-lettered or dropped](../delivery.md) and the checkpoint moves past it.
+The one exception is a record the transport can never take. It's [dead-lettered or dropped](../delivery.md) and the checkpoint moves past it.
 
 A first tick, with no checkpoint, starts at the start of the scheduler's window: `cursor.default_window_hours` back (one hour by default, or one fetch interval if that is longer), so objects already older than that are never read. A prefix that finds nothing keeps that start. A rejected listing (401 or 403) fails that prefix's tick and the other prefixes still run. An object that keeps failing is retried per the profile's policy and then fails the prefix's tick, so the checkpoint never advances past it.
 
@@ -300,7 +300,7 @@ The keys `AccessKeyId` / `SecretAccessKey` (AWS casing) are also accepted.
      --profile dfe-fetcher-s3-reader > /dev/null
    ```
 
-2. Start dfe-fetcher with the object_store source enabled and watch the logs. A working prefix logs `unit tick complete` with its `rows`, `filtered`, `oversize` and `flushes` counts on every tick. A rejected listing logs `unit tick failed` with the API's text.
+2. Start dfe-fetcher with the object_store source enabled and watch the logs. A working prefix logs `unit tick complete` with its `rows`, `filtered`, `oversize`, `refused` and `flushes` counts on every tick. A rejected listing logs `unit tick failed` with the API's text.
 
    An object key with a `.` or `..` path segment is never read, because its URL is another object's. Each prefix logs the first one. Each key counts in `dfe_fetcher_object_keys_refused_total` at every listing until the checkpoint passes it.
 

@@ -152,7 +152,7 @@ stateDiagram-v2
 
 *Figure 2. L4 Detail -- Container extractor lifecycle.* Up: [L4 Detail -- Extractors](extractors.md). Down: L4 Detail -- Container extractor stop, below.
 
-Only the restart limit or a stop ends a continuous container.
+Only the restart limit or a stop ends a continuous extractor.
 
 ```mermaid
 ---
@@ -178,10 +178,10 @@ config:
 stateDiagram-v2
     direction LR
     accTitle: L4 Detail -- Container extractor stop
-    accDescr: It stops for good when it exits more than max_restart_attempts times with no stable run between. Shutdown stops it from any state.
-    Running --> Stopped: limit, shutdown
-    Waiting --> Stopped: shutdown
-    Backoff --> Stopped: shutdown
+    accDescr: It stops for good when it exits more than max_restart_attempts times with no stable run between. Shutdown and a reload that changes or removes it stop it from any state.
+    Running --> Stopped: limit, shutdown, reload
+    Waiting --> Stopped: shutdown, reload
+    Backoff --> Stopped: shutdown, reload
 ```
 
 *Figure 3. L4 Detail -- Container extractor stop.* Up: L4 Detail -- Container extractor lifecycle, above.
@@ -202,7 +202,7 @@ The ingest server needs `ingest.auth_token`, and every `/ingest` call carries `A
 
 The ingest server checks the token and that the fetcher is ready, then reads the whole body into memory. `ingest.max_body_size` (10 MiB) bounds one body, so set it to your largest record and give the listener a token.
 
-A body of several JSON objects goes out as one record per object, and the memory for that is reserved before the split. A body that needs more than 5/8 of the fetcher's memory limit is answered `413`, so send fewer objects in one request. One that fits but has no room now is answered `503` with `Retry-After`. From a Vector push or a container's stdout, a record past the 5/8 goes to the DLQ whole and one with no room waits up to `self_regulation.max_hold_secs`.
+A body of several JSON objects goes out as one record per object, and the memory for that is reserved before the split. A body that needs more than 5/8 of the fetcher's memory limit is answered `413`, so send fewer objects in one request. One that fits but has no room now is answered `503` with `Retry-After`. From a Vector push or a container's stdout, a record past the 5/8 goes to the DLQ whole. One with no room waits up to `self_regulation.max_hold_secs` and is then split anyway. With `self_regulation.enabled: false` it doesn't wait.
 
 The Vector receiver speaks cleartext gRPC unless `extractors.vector.listen_tls` is set, so a proxy in front of it must speak h2c. The chart declares the published port `kubernetes.io/h2c` even with `listen_tls` on. In production (`APP_ENV=production`) a cleartext listener off loopback is rejected at load unless `extractors.vector.allow_insecure_transport` is `true`, for traffic a mesh or a TLS proxy already protects. Both keys cover every Vector listener.
 
@@ -226,9 +226,11 @@ At shutdown a held batch is re-sent for 6 s ([Emitter](delivery.md#how-it-works)
 
 A reload never stops the process. An intake that can't start on its new settings logs an error and goes back to its last working ones, and the sources and other intakes carry on. That covers opening its listeners. A container is pulled and run afterwards, so a failure there is retried on the new settings.
 
-Where the reload changed its token, `allow_unauthenticated`, `listen_tls` or `allow_insecure_transport` it doesn't go back, because that would serve what the reload replaced. There, and where the last working ones fail too or the intake was off before the reload, it stays stopped and is tried again every 30 s. While an `ingest.auth_token` doesn't resolve, a listener that has a token keeps it and one that ran without a token is stopped. It is tried again every 30 s and the other intakes take the reload.
+Where the reload changed its token, `allow_unauthenticated`, `listen_tls` or `allow_insecure_transport` it doesn't go back, because that would serve what the reload replaced. The intake then stays stopped and is tried again every 30 s. The same happens when its last working settings fail too or when it was off before the reload. While an `ingest.auth_token` doesn't resolve, a listener that has a token keeps it and one that ran without a token is stopped. It is tried again every 30 s and the other intakes take the reload.
 
-`timeout_secs` bounds how long a scheduled container runs once its image is pulled. A line the outputs can't take can hold the run open longer. At the timeout the container is killed, again each second for up to 5 minutes while the runtime rejects the kill. Its client has the rest of those 5 minutes to pass on what the container wrote while a line is held, then is killed too. After that the run fails with a warning that names the container it may leave. Stopping a container extractor has the same limit and a managed Vector container gets 15 s, so a hung client can't keep a reload from starting the replacement.
+`timeout_secs` bounds how long a scheduled container runs once its image is pulled. A line the outputs can't take can hold the run open longer. At the timeout the container is killed, again each second for up to 5 minutes while the runtime rejects the kill. Its client then has 10 s to pass on what the container wrote, longer while a line is held, before it's killed too and the run fails. A client still running at 5 minutes is killed with a warning that names the container it may leave.
+
+Stopping a container extractor has the same limit. A managed Vector container is killed after 12 s and given up on at 18 s. A hung client can't keep a reload from starting the replacement.
 
 ## Profile, container or Vector
 
@@ -325,7 +327,7 @@ flowchart LR
 
 *Figure 4. L4 Detail -- Choosing a mode for a source.* Up: [L4 Detail -- Extractors](extractors.md). Down: L4 Detail -- Choosing a mode for a source, anything else, below.
 
-A container is the choice only where Vector has no source for the system.
+A container suits a mature tool that does the job, one that needs isolation from the fetcher or a system Vector has no source for.
 
 ```mermaid
 ---
