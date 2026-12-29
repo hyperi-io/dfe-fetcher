@@ -86,15 +86,12 @@ DynamoDB, the Cosmos DB SQL API, Elasticsearch and OpenSearch are not `sources.d
 | MongoDB, Atlas, and the MongoDB wire (DocumentDB, Cosmos DB for MongoDB) | `mongodb://user:password@host:27017/?authSource=admin`, or `mongodb+srv://...` for Atlas | Change stream (the default): none, the server orders events, but the deployment must be a replica set. Keyset: `_id` | Change stream: the resume token of the last acknowledged event. Keyset: the `_id` of the last acknowledged document |
 | SAP HANA, HANA Cloud, HANA Express | `hdbsqls://user:password@host:443?use_mozillas_root_certificates` for HANA Cloud, `hdbsql://user:password@host:39017` plain. Percent-encode `@ : / ? # %` in the user name and password | NOT NULL columns. A plain name folds to UPPER case, `"Name"` keeps its case | Key tuple of the last acknowledged row |
 
-A tail key must also be unique across the query's result, as one column or several together (MongoDB's `_id` already is). The next page or tick starts strictly after the last key, so rows that share it and fall past the end of a page are skipped.
+A tail key must rise in commit order and be unique across the query's result, as one column or several together (MongoDB's `_id` is already unique). The next page or tick starts strictly after the last key.
 
 The driver name in a connection string is whatever `odbcinst -q -d` lists on
 the host. The names above are the packages' defaults.
 
-`read_timeout_secs` on an instance fails a read once the server has sent
-nothing for that many seconds. Unset, ClickHouse takes 600 and ODBC has no
-limit, because a driver may reject the setting. On ODBC it covers the wait for
-the query to answer. MongoDB and SAP HANA instances reject it.
+`read_timeout_secs` on an instance is how long ClickHouse may send nothing before a read fails (unset, 600). On ODBC it's the driver's limit on the wait for a query to answer, unset by default because a driver may reject the setting. MongoDB and SAP HANA instances reject it.
 
 ## Authentication
 
@@ -105,7 +102,7 @@ short-lived token minted per connection doesn't work, because nothing
 re-resolves the string between connects. Those are listed as unsupported below
 rather than left to fail at connect time.
 
-Two limits apply to every row. The string is a credential spec, so it may be
+Two limits apply to every engine. The string is a credential spec that may be
 `vault:`, `bao:`, `openbao:`, `env:` or `file:` and the plaintext never sits in
 config. An `aws:` prefix needs a secrets feature the fetcher doesn't build and
 is rejected at load naming the prefix rather than reaching the driver as literal
@@ -150,14 +147,14 @@ to be mounted into the image. The spec mechanism doesn't fetch it.
 - Key-pair JWT: `AUTHENTICATOR=SNOWFLAKE_JWT` with `PRIV_KEY_FILE`, plus `PRIV_KEY_FILE_PWD` for an encrypted key. Mount the key. The driver signs the assertion.
 - OAuth client credentials: `AUTHENTICATOR=oauth_client_credentials` with `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET` and `OAUTH_TOKEN_REQUEST_URL`. The driver performs the exchange.
 - Workload identity: `AUTHENTICATOR=workload_identity` with `WORKLOAD_IDENTITY_PROVIDER`. It needs no key file.
-- Programmatic access token: `AUTHENTICATOR=programmatic_access_token` with `token` in the driver's parameter list. The feature's guide puts it in the password.
-- An OAuth token minted elsewhere (`AUTHENTICATOR=oauth` with `token`) isn't possible.
+- Programmatic access token: `AUTHENTICATOR=programmatic_access_token`. Snowflake's driver parameter list takes the token as `token`, its feature guide as `PWD`.
+- An OAuth token minted elsewhere (`AUTHENTICATOR=oauth` with `token`) is [unsupported](#forms-that-need-a-token-minted-per-connection): nothing renews it.
 
 ### Databricks
 
 - Personal access token: `AuthMech=3`, `UID=token` and the token in `PWD`.
 - OAuth machine-to-machine: `AuthMech=11`, `Auth_Flow=1`, `Auth_Client_ID`, `Auth_Client_Secret` and `Auth_Scope=all-apis`. The driver performs the exchange.
-- Token pass-through (`Auth_Flow=0` with `Auth_AccessToken`) isn't possible.
+- Token pass-through (`Auth_Flow=0` with `Auth_AccessToken`) is [unsupported](#forms-that-need-a-token-minted-per-connection): nothing renews the token.
 
 ### BigQuery
 
@@ -170,7 +167,7 @@ to be mounted into the image. The spec mechanism doesn't fetch it.
 
 - IAM with explicit keys: `IAM=1` with `AccessKeyID`, `SecretAccessKey` and an optional `SessionToken`.
 - IAM with a shared profile (`Profile`, with its credentials file mounted) or the instance role (`InstanceProfile=1`). The driver calls STS itself.
-- The IdP token plugin isn't possible, because the calling application must generate the token.
+- The IdP token plugin is unsupported because the calling application must generate the token.
 
 ### SQLite
 
@@ -186,8 +183,8 @@ The driver takes no credential. Mount the database file.
 
 - SCRAM: `authMechanism=SCRAM-SHA-256` or `SCRAM-SHA-1`, with `authSource`. This is the on-premise form.
 - Workload identity: `authMechanism=MONGODB-OIDC` with `authMechanismProperties=ENVIRONMENT:k8s`, `azure` or `gcp`, the latter two with `TOKEN_RESOURCE`. The driver mints the token itself. Kubernetes mounts the service-account token of the `k8s` form.
-- `MONGODB-AWS` and `GSSAPI` are rejected, because this binary doesn't enable their driver features. So are `MONGODB-CR` and `MONGODB-OIDC` with no `ENVIRONMENT`, which needs a token callback, and `tlsInsecure`, `tlsAllowInvalidCertificates` or `tlsAllowInvalidHostnames` set to `true` (trust the CA with `tlsCAFile`). A literal connection string is rejected at load and a `vault:` or other spec at connect.
-- `MONGODB-X509` is unproven here. The driver documents it through a programmatic credential, not the URI.
+- `MONGODB-AWS`, `GSSAPI` and `MONGODB-CR` are rejected: this binary doesn't enable the first two and the driver deprecates the third. `MONGODB-OIDC` is rejected unless `ENVIRONMENT` is `k8s`, `azure` or `gcp`. So are `tlsInsecure`, `tlsAllowInvalidCertificates` and `tlsAllowInvalidHostnames` set to `true` (trust the CA with `tlsCAFile`). A literal connection string is checked at load and a `vault:` or other spec at connect.
+- `MONGODB-X509` in the URI passes those checks but is untested. The driver documents it only as a credential set in code.
 
 ### Forms that need a token minted per connection
 
@@ -239,8 +236,8 @@ and the unit tests there pin each of these:
   the tail reads its checkpoint value. Write a case-sensitive column
   delimited.
 - HANA timestamps. A `TIMESTAMP`, `SECONDDATE`, `DATE` or `TIME` lands as ISO text with no zone (`2026-11-20T01:02:03.1234567`), because HANA stores none. The checkpoint binds it back as `CAST(? AS TIMESTAMP)` with a space for the `T`.
-- HANA keys and large objects. A nullable key is rejected at the first tail. `SYS.AUDIT_LOG` has no NOT NULL column and no unique id, so `config.example.yaml` coalesces its keys and ends them in a hash. The key columns' types come from the query's own result metadata, and each bound value is parsed by the prepared statement's parameter descriptor, because the driver rejects an `INT` parameter given a `BIGINT`. A `DECIMAL` lands as a number when its text is a 64-bit integer or 15 digits hold it exactly, and as text otherwise, so a `DECIMAL` key that lands as text is better written as an integer or a string in the query. An NCLOB, CLOB or BLOB is read in full and held to `batch.max_text_bytes` or `batch.max_binary_bytes`.
-- HANA round trips. The driver fetches by rows. The first round trip fetches one row. Each later one is sized from the width of the recent rows to about `batch.max_bytes`, capped at `batch.max_rows` and at twice the round trip before. A second cap holds whatever the rows look like: `batch.max_bytes` over the widest row the declared column types allow, with a string held to `batch.max_text_bytes` and a binary to `batch.max_binary_bytes`. A table with a wide declared column therefore fetches few rows a round trip. The rows of a round trip sit outside the memory lease.
+- HANA keys and large objects. A nullable key is rejected at the first tail. `SYS.AUDIT_LOG` has no NOT NULL column or unique id: `config.example.yaml` coalesces its keys and ends them in a hash. The key columns' types come from the query's own result metadata. Each bound value is parsed by the prepared statement's parameter descriptor because the driver rejects an `INT` parameter given a `BIGINT`. A `DECIMAL` lands as a number when its text is a 64-bit integer or has at most 15 digits, else as text. A `DECIMAL` key that lands as text is better written as an integer or a string in the query. An NCLOB, CLOB or BLOB has its length checked against `batch.max_text_bytes` (BLOB: `batch.max_binary_bytes`) before it's read.
+- HANA round trips. The driver fetches by rows. The first round trip fetches one row. Each later one is sized from the width of the recent rows to about `batch.max_bytes`, capped at `batch.max_rows` and at twice the round trip before. A second cap holds whatever the rows look like: `batch.max_bytes` over the widest row the declared column types allow, with a string held to `batch.max_text_bytes` and a binary to twice `batch.max_binary_bytes`. A table with a wide declared column therefore fetches few rows a round trip. The rows of a round trip sit outside the memory lease.
 - Timestamps. Every other engine reports timestamps as RFC 3339 UTC (the session
   is pinned to UTC on PostgreSQL and MariaDB) and the checkpoint binds that
   text back. ClickHouse's parameter parser takes the ISO form without the
@@ -255,11 +252,10 @@ batch, under the cursor key `{instance}.{connection}.{unit}` in the cursor
 store. The next tick binds the committed values back: as the keyset
 predicate's parameters on a SQL engine, as `start_after` on a MongoDB change
 stream, as `_id > value` on a MongoDB keyset. A tick that fails commits
-nothing and re-fetches from the previous checkpoint, so no row with a unique key
-is lost, and one may be seen twice after an aborted tick.
+nothing and re-fetches from the previous checkpoint. A row may be seen twice
+after an aborted tick.
 
-A change stream sees every
-insert, update, replace and delete as an event. A delete has its `documentKey` and no document, and the others have the current document. A
+A change stream sees every insert, update, replace and delete as an event. An insert or replace carries the document it wrote. An update carries the document as looked up when the event is read, or none if it's gone by then. A delete carries only its `documentKey`. A
 keyset tail, on any engine, sees rows with a key that sorts after the checkpoint,
 which is inserts and nothing else unless the key starts with a change timestamp.
 
@@ -268,8 +264,7 @@ page before, and ends on the first short page or at `max_pages_per_tick`: a
 store that is behind catches up over several ticks instead of holding one
 open, and `dfe_fetcher_tail_pages_full_total` counts the pages that came back full.
 
-A change stream's first tick stores the token the stream opened at and takes no
-event. The next tick reads on from there.
+Where the server reports a resume token at open, a change stream's first tick stores it and takes no event. The next tick reads on from there.
 
 A change stream that saw no event still commits. The tick ends with the
 stream's post-batch resume token, so an idle collection doesn't leave the
@@ -285,6 +280,4 @@ The integration tests under `crates/fetcher/tests/integration/` run the dump and
 
 SQL Server and Oracle have the same proof, gated on their operator-supplied driver being registered with the host's driver manager: absent the driver the test skips saying so, in CI as well, because the driver is a click-through licence no shared runner has. The dialect each needs is pinned by unit test regardless. CI and the release gate run the PostgreSQL and MariaDB ODBC proofs, where a missing driver fails the test instead of skipping it.
 
-SAP HANA runs by hand, as the module comment of `crates/fetcher/tests/e2e/hana.rs` sets out. It has run against SAP HANA Cloud over TLS with a password login. It covers a probe and a rejected wrong password, a tail resumed past rows that tie on the first key, a LOB over its batch cap, a nullable key rejected and a coalesced one accepted, wide rows under a small byte budget, narrow rows followed by wide ones, and `SYS.AUDIT_LOG` paged one row at a time on a hashed key.
-
-The Cloud audit log held one row, so the multi-row resume is proven on the test table alone. Neither CI nor the release gate runs the suite. The tail statement, the type mapping and the URL decoding are unit tests.
+SAP HANA runs by hand against HANA Cloud or a HANA Express container, as the module comment of `crates/fetcher/tests/e2e/hana.rs` sets out. It covers a probe and a rejected wrong password, a tail resumed past rows that tie on the first key, a LOB over its batch cap, a nullable key rejected and a coalesced one accepted, wide rows under a small byte budget, narrow rows followed by wide ones and `SYS.AUDIT_LOG` paged one row at a time on a hashed key, which needs an entry in the log. Neither CI nor the release gate runs the suite. The tail statement, the type mapping and the URL decoding are unit tests.

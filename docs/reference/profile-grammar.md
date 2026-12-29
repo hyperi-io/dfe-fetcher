@@ -541,8 +541,8 @@ A credential is minted once per instance, and once per scope a unit names, so
 `jwt_bearer` or `client_assertion` claim render against the INSTANCE's context
 -- not per unit and not per request. They may read `vars`,
 `base_url` and the `auth.*` the authenticator exposes. One that reads `unit`,
-`window`, `page`, `key` or `item`, or that renders differently under a unit's
-`vars` or `base_url`, is rejected when the instance binds: a claim deciding
+`window`, `page`, `key`, `item` or `checkpoint`, or that renders differently
+under a unit's `vars` or `base_url`, is rejected when the instance binds: a claim deciding
 the identity the token acts as (a domain-wide-delegation `sub`) must not be able
 to vary by unit.
 
@@ -637,10 +637,10 @@ opts out of the defaults'.
 | `row_key` | JSON pointer to the row's identity, for the oversize stub and logs |
 | `paginate` | Pagination ([Pagination](#pagination)) |
 | `fail_when` | CEL over a 2xx body. True fails the unit with the text at `error.at` |
-| `max_pages` | Page ceiling per key per window step, and pulls per tick on a queue unit. A unit that reads the window, a dump and a lister fail when pages remain past it, so nothing is committed past rows never read (a windowed unit is read again in narrower halves). A lookup unit, or a manifest without `resume`, that reads no window fails once the rest is read. Any other unit that reads no window is cut short with a warning |
+| `max_pages` | Page ceiling per key per window step (default 50). On a queue unit it's the pulls per tick. A unit that reads the window, a dump and a lister fail when pages remain past it: nothing is committed past rows never read (a windowed unit is read again in narrower halves). A lookup unit, or a manifest without `resume`, that reads no window fails once the rest is read. A queue unit just stops pulling until the next tick. Any other unit that reads no window is cut short with a warning |
 | `rate` | The provider's rate limit for this unit's requests (`requests_per_sec`, a fraction for a limit slower than one a second), held to across its pages, window steps and ticks. The defaults' when unset, one pace for all the units that take it, and unpaced when neither sets one |
 | `timeout_secs` | Total bound on one request of this endpoint, its body included. Rejected on a unit with a streaming decoder: a streamed store takes as long as it takes and the client's idle read timeout bounds each read instead |
-| `max_page_bytes` | Bytes a page-bounded decoder may buffer. A lookup or manifest unit's listing page is read whole under it whatever its decoder, because its body would sit unread while the items are fetched |
+| `max_page_bytes` | Bytes a page-bounded decoder may buffer (default 16 MiB). A lookup or manifest unit's listing page is read whole under it whatever its decoder, because its body would sit unread while the items are fetched |
 | `add_fields` | Fields added to every row: a template, or a JSON object or array with templates as its string leaves. One that reads `key` renders per key of the unit's keyset |
 | `fold` | A folding row builder: the rows of one key become the one row it builds |
 | `lister` | A listing protocol standing in for the page fetch |
@@ -661,7 +661,7 @@ The `rows` block of an endpoint, a lookup or a manifest:
 | `rows.at` | JSON pointer to the row array (for `json_at`). A pointer that leads nowhere fails the unit with a decode error and the checkpoint doesn't move, unless `rows.when_absent` is `empty`. `null` there is an empty page |
 | `rows.when_absent` | What an `at` pointer that leads nowhere means (for `json_at`): `fail` (default) or `empty`, an empty page. Set `empty` where the provider documents omitting the key, nowhere else, when there is nothing to list: shipped for `google_workspace`, `gcp` (`entries`, `scc`) and `gcp_pubsub` |
 | `rows.gzip` | The body is a gzip member sequence to inflate before framing (a `Content-Encoding: gzip` response is inflated by the client regardless) |
-| `rows.header` | The first CSV record names the columns |
+| `rows.header` | The first CSV record names the columns (default `true`) |
 | `rows.xml` | Settings for the `xml` decoder, every key optional ([below](#xml-rows)) |
 | `rows.quoted` | Each framed row is a JSON string holding the row. It is unquoted first |
 | `rows.builder` | A row builder applied to each framed row: `columnar_table`, `cloudwatch_logs`, `cloudwatch_metrics`, `wrap_non_object`, `pubsub_message`, `cloudtrail_event`, `config_rule`, `config_evaluation`, `event_time`. The folding builder `go_module_aggregate` is set under `fold`, never here |
@@ -669,7 +669,7 @@ The `rows` block of an endpoint, a lookup or a manifest:
 
 ### Row content
 
-- `json_verbatim` turns off the `unwrap_nested_json` pass for the unit, for a reader that wants JSON held in a string left as text. A `builder` still runs first, so aws `cloudtrail` lands the event inside `CloudTrailEvent`. These use it: aws `cloudtrail`, `guardduty` and `config`, azure `activity_log`, `defender`, `entra_provisioning` and `log_analytics`, the gcp audit units and `cloud_logging`, `gcp_pubsub`, the `object_store` JSON units, `okta` and the `m365` audit units.
+- `json_verbatim` turns off the `unwrap_nested_json` pass for the unit, for a reader that wants JSON held in a string left as text. A `builder` still runs first: aws `cloudtrail` lands the event taken out of `CloudTrailEvent`. These use it: aws `cloudtrail`, `guardduty` and `config`, azure `activity_log`, `defender`, `entra_provisioning` and `log_analytics`, the gcp audit units and `cloud_logging`, `gcp_pubsub`, the `object_store` JSON units, `okta` and the `m365` audit units.
 - `binary` emits a row verbatim, never filtered, routed or unwrapped. A row that is JSON is still stamped, or rejected, as any other is. A dump unit can't be binary. aws `cloudwatch_metrics` emits OTLP this way when a var asks for it.
 
 ### XML rows
@@ -722,7 +722,7 @@ when it renders one, with its host held to the rule under
 | Construct | Fields | Context |
 | --- | --- | --- |
 | `construct.keyset` | `from` (a template rendering the list of keys) or `request` plus `keys_at` (the keys come from one request the unit sends first). Exactly one. One page sequence per key | `{{ key }}` in the unit's templates and `add_fields` |
-| `construct.lookup` | `id_at` (pointer into each first-stage row to its id. Unset when the row is the id), `batch`, `request`, `rows`, `paginate`, `max_pages`, `skip_refused`. A second request per batch of ids ([below](#lookup-units)) | `{{ ids }}` in the batch request |
+| `construct.lookup` | `id_at` (pointer into each first-stage row to its id. Unset when the row is the id), `batch` (default 1000), `request`, `rows`, `paginate`, `max_pages`, `skip_refused`. A second request per batch of ids ([below](#lookup-units)) | `{{ ids }}` in the batch request |
 | `construct.manifest` | `item_request`, `rows`, `key` and `position` (templates of the item's identity and RFC 3339 position, set together), `resume`, `max_items` (items per key per tick), `add_fields` (rendered per item). The pages' rows are pointers and the unit's rows are what each item answers ([below](#manifest-units)) | `{{ item }}` in the item request and fields |
 | `construct.queue` | `ack_at` (pointer into each framed row to its ack id), `ack_request` (POST by default), `ack_batch` (ids per acknowledgement). The ack request is sent for each batch of ids the driver hands back after the batch is delivered | `{{ ids }}` in the ack request |
 | `prelude` | A list of `LookupRequest`s sent once per tick before the unit's first page, rendered from the unit's vars alone (never the window, a key or an item) | -- |
@@ -741,7 +741,7 @@ when it renders one, with its host held to the rule under
 What happens at `max_items` depends on the unit:
 
 - A lister with `key` and `position`, or a manifest with `resume`, ends its tick at the cap and lists the rest on the next one from its committed item checkpoint. The unit's window stays where it was, so a lost checkpoint repeats items and skips none. The listing must answer oldest first by `position`, then `key`: the checkpoint keeps the greatest pair, so a newest-first listing cut at the cap skips the rest.
-- Any other unit that reads the window or is a dump fails.
+- A dump fails. Any other unit that reads the window is read again in halves and fails if it can't be halved further.
 - Any other unit that reads no window stops paging at the cap. It logs a warning with the count of items left on that page and the first 20 ids, and adds the count to `dfe_fetcher_manifest_items_skipped_total`. Later pages aren't counted.
 
 ## Probe
@@ -845,7 +845,7 @@ place of the instance's), `query` and `headers` (merged over the endpoint's),
 
 - It runs on a REST unit's `lines` and `ndjson` rows, a file tail's lines and an NDJSON dump's lines.
 - It never runs on a unit's listing pages when the unit has a `lookup` or `manifest` (those rows are ids or items), on a `queue` message (it holds the ack id) or on a `quoted` row.
-- A JSON line under a text decoder stays `{"line": ...}` unless `candidates` names `gelf`.
+- A JSON line under a text decoder stays `{"line": ...}` unless it's GELF and `candidates` names `gelf`.
 - A syslog line carrying CEF is reported as `syslog`, with the CEF fields nested under `cef`.
 - The plan is built once per source when its config loads or reloads.
 - `dfe_fetcher_autoparse_hits_total{source,format}` and `dfe_fetcher_autoparse_misses_total{source}` count the lines. The format is a metric label, never a row field.
@@ -862,7 +862,7 @@ The load names the first of these by its field path and counts the rest:
 - a filter or template that doesn't compile
 - a `base_url` that is a literal
 - an `allow_hosts` entry that is a literal or a wildcard
-- a pointer that doesn't start with `/`
+- a pointer that doesn't start with `/` (an empty `session_login.token_at` reads the whole body)
 - an `offset` pager without `page_size` or `total_at`
 - a keyset with both or neither of `from` and `request`
 - `key` in `add_fields` without a keyset
@@ -871,4 +871,4 @@ The load names the first of these by its field path and counts the rest:
 - an `expose` entry naming a credential
 - a malformed or unmatched credential placement ([More than one credential on a request](#more-than-one-credential-on-a-request))
 
-A value that fails when it is rendered means the source can't be built. At startup that stops the process, and on a reload the running set keeps its previous state, such as for an `allow_hosts` entry that renders no absolute URL.
+A value that fails when it is rendered, such as an `allow_hosts` entry that renders something other than an absolute URL, means the source can't be built. At startup that stops the process. On a reload that source keeps its previous state and the others take their changes.
