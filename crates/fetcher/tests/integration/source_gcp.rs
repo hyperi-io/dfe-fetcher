@@ -637,27 +637,52 @@ async fn a_service_account_key_is_exchanged_for_the_bearer() {
     );
 }
 
-/// The key JSON itself, as a Secret set as an env var hands it to
-/// `service_account_key`, is exchanged for the bearer just as its file is.
+/// The key JSON itself, or a credential spec that resolves to it, is exchanged
+/// for the bearer just as its file is.
 #[tokio::test]
-async fn the_key_json_in_place_of_its_file_is_exchanged_for_the_bearer() {
+async fn the_key_json_or_a_spec_of_it_is_exchanged_for_the_bearer() {
     let server = MockServer::start().await;
     let sa = service_account(&server).await;
     mount_entries(&server, vec![entry("e")]).await;
     let key_json = std::fs::read_to_string(&sa.key_path).expect("read key");
-    let mut cfg = project_config(&server, &["admin_activity"]);
-    cfg.credential_secret = None;
-    cfg.service_account_key = Some(key_json.into());
+    for (made, (form, key)) in [
+        ("literal", key_json),
+        ("file spec", format!("file:{}", sa.key_path)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut cfg = project_config(&server, &["admin_activity"]);
+        cfg.credential_secret = None;
+        cfg.service_account_key = Some(key.into());
 
-    let (outcome, rows) = run(config(cfg), None).await;
-    outcome.expect("fetch");
-    assert_eq!(rows.len(), 1);
-    let claims = sa.claims.lock().unwrap().clone();
-    assert_eq!(claims.len(), 1, "one exchange for the tick");
-    assert_eq!(claims[0]["iss"], CLIENT_EMAIL);
+        let (outcome, rows) = run(config(cfg), None).await;
+        outcome.unwrap_or_else(|e| panic!("{form}: {e}"));
+        assert_eq!(rows.len(), 1, "{form}");
+        let claims = sa.claims.lock().unwrap().clone();
+        assert_eq!(claims.len(), made + 1, "{form}: one exchange for the tick");
+        assert_eq!(claims[made]["iss"], CLIENT_EMAIL, "{form}");
+    }
     for request in requests_to(&server, ENTRIES).await {
         assert_eq!(header(&request, "authorization"), Some("Bearer sa-token"));
     }
+}
+
+/// A `service_account_key` spec that resolves to neither a key nor a readable
+/// file fails without printing what it resolved to.
+#[tokio::test]
+async fn a_service_account_key_that_is_no_key_is_refused_without_its_value() {
+    const HELD: &str = "MIIEsecretkeymaterial";
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = dir.path().join("held");
+    std::fs::write(&store, HELD).expect("write");
+    let mut cfg = project_config(&server, &["admin_activity"]);
+    cfg.credential_secret = None;
+    cfg.service_account_key = Some(format!("file:{}", store.display()).into());
+    let err = run(config(cfg), None).await.0.expect_err("no key");
+    assert!(err.contains("service account key"), "{err}");
+    assert!(!err.contains(HELD), "{err}");
 }
 
 /// No token and no key: the workload's token comes from the GCE metadata

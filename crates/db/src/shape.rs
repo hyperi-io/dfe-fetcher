@@ -206,15 +206,18 @@ fn build_store(
             let dialect = instance
                 .dialect()
                 .ok_or_else(|| Error::Config("dialect: is required for the odbc engine".into()))?;
-            Ok(StoreKind::Odbc(Box::new(crate::odbc::OdbcStore::new(
-                &spec.unit,
-                Arc::clone(secret),
-                dialect,
-                spec.query.clone(),
-                spec.key.clone(),
-                instance.batch,
-                Arc::clone(lease),
-            ))))
+            Ok(StoreKind::Odbc(Box::new(
+                crate::odbc::OdbcStore::new(
+                    &spec.unit,
+                    Arc::clone(secret),
+                    dialect,
+                    spec.query.clone(),
+                    spec.key.clone(),
+                    instance.batch,
+                    Arc::clone(lease),
+                )
+                .with_query_timeout(instance.read_timeout_secs),
+            )))
         }
         #[cfg(not(feature = "odbc"))]
         Engine::Odbc => Err(not_built(Engine::Odbc)),
@@ -228,7 +231,8 @@ fn build_store(
                 spec.query.clone(),
                 spec.key.clone(),
                 Arc::clone(lease),
-            ),
+            )
+            .with_read_timeout(instance.read_timeout_secs),
         ))),
         #[cfg(not(feature = "clickhouse"))]
         Engine::Clickhouse => Err(not_built(Engine::Clickhouse)),
@@ -372,6 +376,10 @@ impl RowSource for DbShape {
 
     fn units(&self) -> &[UnitSpec] {
         &self.units
+    }
+
+    fn reads_window(&self, _: &UnitSpec) -> bool {
+        false
     }
 
     fn rows<'a>(&'a self, tick: TickCtx<'a>) -> RowStream<'a> {

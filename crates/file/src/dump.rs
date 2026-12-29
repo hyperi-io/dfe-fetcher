@@ -23,7 +23,8 @@
 //! a file published by write-to-temp-then-rename keeps its old `mtime` but
 //! gets a fresh `ctime` at the rename, so it is never older than a file
 //! already read. A file rewritten in place gets a new `ctime` too and is read
-//! again as a new snapshot.
+//! again as a new snapshot. A folder renamed into place restamps none of the
+//! files in it.
 
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
@@ -125,9 +126,13 @@ pub struct DumpSpec {
     /// Globs of the files to read. A symbolic link that leads to nothing or out
     /// of the directory a glob starts in is skipped, and `**` enters no linked
     /// folder. A `lost+found` at the root of a volume is skipped while it can't
-    /// be read. Anything else a glob reaches and can't read fails the tick. A
-    /// file is missed only when it lands after the listing with the change time
-    /// of the last file read and a path that sorts before it.
+    /// be read. Anything else a glob reaches and can't read fails the tick, and
+    /// so does an absent folder a glob starts in. A tick reads only files
+    /// changed before its listing started, by this host's clock. Move files
+    /// into these folders one at a time: a folder moved in keeps its files'
+    /// change times, so those older than the last file read are never read.
+    /// A file that lands after the listing started is missed when it has the
+    /// change time of the last file read and a path that sorts before it.
     pub paths: Vec<String>,
     /// How each file is framed.
     pub decoder: DumpDecoder,
@@ -169,8 +174,7 @@ impl DumpSpec {
             ));
         }
         for pattern in &self.paths {
-            glob::Pattern::new(pattern)
-                .map_err(|e| Error::Config(format!("file dump `paths` entry `{pattern}`: {e}")))?;
+            components(pattern)?;
         }
         if self.chunk_bytes == 0 {
             return Err(Error::Config("file dump `chunk_bytes` must be > 0".into()));
@@ -523,6 +527,7 @@ const LEADS_OUT: &str = "leads out of the watched directory and is not read";
 struct Listing<'a> {
     watched: Arc<Path>,
     marker: Option<&'a (DateTime<Utc>, String)>,
+    horizon: DateTime<Utc>,
     found: &'a mut Vec<Candidate>,
     outside: PassedOver,
     unread: PassedOver,
@@ -552,7 +557,8 @@ impl Listing<'_> {
             path,
             watched: Arc::clone(&self.watched),
         };
-        if !past_marker(&candidate, self.marker) {
+        // A later file in the walk could carry the marker past one that lands behind it.
+        if candidate.changed_at >= self.horizon || !past_marker(&candidate, self.marker) {
             return Ok(());
         }
         // A link planted in the directory must not name a file outside it.
@@ -599,8 +605,9 @@ impl Listing<'_> {
     }
 }
 
-/// The files `patterns` match right now in `(change time, key)` order, without
-/// the ones at or before `marker` in that same order.
+/// The files `patterns` match in `(change time, key)` order, without the ones
+/// at or before `marker` in that same order and the ones changed once the walk
+/// had started.
 ///
 /// The ordering and the exclusion read the one key [`Candidate::key`] defines,
 /// so the marker folded from a tick is the last file that tick listed. A link
@@ -610,25 +617,28 @@ impl Listing<'_> {
 /// # Errors
 ///
 /// Returns [`Error::Config`] for a glob that does not parse and
-/// [`Error::Source`] for a file, link or folder of the watched directory that
-/// is there and cannot be read.
+/// [`Error::Source`] for a folder a glob starts in that is absent, and for a
+/// file, link or folder of the watched directory that is there and cannot be
+/// read.
 pub fn list(
     patterns: &[String],
     marker: Option<&(DateTime<Utc>, String)>,
 ) -> Result<Vec<Candidate>> {
-    list_by(patterns, marker, is_volume_root)
+    list_by(patterns, marker, is_volume_root, &mut |_| {})
 }
 
 fn list_by(
     patterns: &[String],
     marker: Option<&(DateTime<Utc>, String)>,
     volume_root: fn(&Path) -> bool,
+    matched: &mut dyn FnMut(&Path),
 ) -> Result<Vec<Candidate>> {
+    let horizon = Utc::now();
     let mut found = Vec::new();
     for pattern in patterns {
         let watched: Arc<Path> = match watched_dir(pattern) {
             Ok(watched) => watched.into(),
-            Err(e) if is_absent(&glob_base(pattern), &e) => continue,
+            // Skipping an absent folder would move the marker past the files it brings.
             Err(e) => {
                 return Err(Error::Source(format!(
                     "file dump: cannot read the directory of `{pattern}`: {e}"
@@ -638,6 +648,7 @@ fn list_by(
         let mut listing = Listing {
             watched,
             marker,
+            horizon,
             found: &mut found,
             outside: PassedOver::default(),
             unread: PassedOver::default(),
@@ -645,7 +656,12 @@ fn list_by(
         };
         let (at, parts) = components(pattern)?;
         Walk {
-            visit: &mut |found| listing.take(found),
+            visit: &mut |found| {
+                if let Found::Match(path) = &found {
+                    matched(path);
+                }
+                listing.take(found)
+            },
             volume_root,
         }
         .walk(&at, &parts)?;
@@ -999,8 +1015,14 @@ mod tests {
         let unbounded: DumpSpec =
             serde_json::from_str(r#"{"paths": ["x"], "max_row_bytes": 0}"#).unwrap();
         assert!(unbounded.validate().is_err());
-        let bad: DumpSpec = serde_json::from_str(r#"{"paths": ["/data/[.jsonl"]}"#).unwrap();
-        assert!(bad.validate().unwrap_err().to_string().contains("[.jsonl"));
+        for refused in ["/data/[.jsonl", "/data/[a/b]/*.jsonl"] {
+            let bad = DumpSpec {
+                paths: vec!["/data/*.jsonl".to_owned(), refused.to_owned()],
+                ..DumpSpec::default()
+            };
+            let error = bad.validate().unwrap_err().to_string();
+            assert!(error.contains(refused), "{error}");
+        }
         assert!(
             serde_json::from_str::<DumpSpec>(r#"{"path": "x"}"#).is_err(),
             "unknown key"
@@ -1450,7 +1472,12 @@ mod tests {
                 }
                 set_mode(&at(real), mode);
                 let pattern = format!("{}/{pattern}", dir.path().display());
-                let found = list_by(std::slice::from_ref(&pattern), None, volume_root);
+                let found = list_by(
+                    std::slice::from_ref(&pattern),
+                    None,
+                    volume_root,
+                    &mut |_| {},
+                );
                 set_mode(&at(real), 0o755);
                 let found = found.ok().map(|found| found.len());
                 assert_eq!(found, listed, "{pattern}, {folder} at {mode:o}, {linked}");
@@ -1514,6 +1541,7 @@ mod tests {
             let mut listing = Listing {
                 watched: at("w").canonicalize().unwrap().into(),
                 marker: None,
+                horizon: Utc::now(),
                 found: &mut found,
                 outside: PassedOver::default(),
                 unread: PassedOver::default(),
@@ -1706,6 +1734,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_file_landing_in_a_folder_already_walked_waits_for_the_next_tick() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |file: &str| std::fs::write(dir.path().join(file), "{}\n").unwrap();
+        for folder in ["a", "b", "c"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+        }
+        write("a/first.jsonl");
+        write("b/second.jsonl");
+        let patterns: Vec<String> = ["a", "b", "c"]
+            .map(|folder| format!("{}/{folder}/*.jsonl", dir.path().display()))
+            .to_vec();
+        let names = |listed: &[Candidate]| -> Vec<String> {
+            listed
+                .iter()
+                .filter_map(|c| c.path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect()
+        };
+        // Longer than a tick of the kernel's coarse clock, which stamps files.
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let listed = list_by(&patterns, None, is_volume_root, &mut |matched| {
+            if matched.ends_with("b/second.jsonl") {
+                pause();
+                write("a/late.jsonl");
+                pause();
+                write("c/later.jsonl");
+            }
+        })
+        .unwrap();
+        assert_eq!(names(&listed), ["first.jsonl", "second.jsonl"]);
+
+        let last = listed.last().unwrap();
+        let marker = (last.changed_at, last.key().into_owned());
+        let next = list(&patterns, Some(&marker)).unwrap();
+        assert_eq!(names(&next), ["late.jsonl", "later.jsonl"]);
+    }
+
     #[tokio::test]
     async fn files_stream_oldest_change_first_and_a_file_appearing_mid_tick_waits_for_the_next() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1869,6 +1936,35 @@ mod tests {
         assert_eq!(counting.current.load(Ordering::SeqCst), 0, "all released");
         let peak = counting.peak.load(Ordering::SeqCst);
         assert!(peak > 0 && peak <= 200, "one chunk at a time, peak {peak}");
+    }
+
+    #[test]
+    fn a_pattern_whose_folder_is_absent_fails_the_listing_until_it_appears() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for folder in ["staged", "present"] {
+            std::fs::create_dir(at(folder)).unwrap();
+        }
+        std::fs::write(at("staged/older.jsonl"), "{}\n").unwrap();
+        // Longer than a tick of the kernel's coarse clock, which stamps files.
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+        pause();
+        std::fs::write(at("present/newer.jsonl"), "{}\n").unwrap();
+        pause();
+        let patterns: Vec<String> = ["present", "late"]
+            .map(|folder| format!("{}/{folder}/*.jsonl", dir.path().display()))
+            .to_vec();
+
+        let error = list(&patterns, None).unwrap_err().to_string();
+        assert!(error.contains(&patterns[1]), "{error}");
+
+        std::fs::rename(at("staged"), at("late")).unwrap();
+        let names: Vec<_> = list(&patterns, None)
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.path.file_name().map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(names, ["older.jsonl", "newer.jsonl"]);
     }
 
     #[tokio::test]

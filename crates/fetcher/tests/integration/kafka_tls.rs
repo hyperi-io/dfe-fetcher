@@ -58,17 +58,14 @@ async fn the_kafka_output_trusts_a_named_ca_and_one_from_ssl_cert_file() {
     };
     let admin = KafkaAdmin::new(&reader("", "")).expect("admin client over TLS");
 
-    let bundle = scalo::tls_config::ClientTlsConfig {
-        trust: scalo::tls_config::TrustChoice::Bundle,
+    let bundle = scalo::tls::ClientTlsConfig {
+        trust: scalo::tls::TrustChoice::Bundle,
         ca_paths: vec![ca.clone().into()],
         ..Default::default()
     };
     for (case, client) in [
         ("named", bundle),
-        (
-            "ssl-cert-file",
-            scalo::tls_config::ClientTlsConfig::default(),
-        ),
+        ("ssl-cert-file", scalo::tls::ClientTlsConfig::default()),
     ] {
         if client.ca_paths.is_empty() {
             // nextest runs one process per test, so the variable leaks nowhere.
@@ -85,7 +82,7 @@ async fn the_kafka_output_trusts_a_named_ca_and_one_from_ssl_cert_file() {
         let legacy = KafkaConfig {
             brokers: vec![broker.tls.clone()],
             tls: KafkaTlsConfig {
-                enabled: true,
+                enabled: Some(true),
                 client,
             },
             ..KafkaConfig::default()

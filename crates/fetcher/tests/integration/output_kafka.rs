@@ -136,7 +136,12 @@ async fn test_output_kafka_pipeline_enrichment_roundtrip() {
     let raw = Bytes::from(r#"{"eventName":"CreateUser","severity":"high"}"#);
 
     dfe_fetcher::extractor::ExtractorSink::new(state, metrics)
-        .deliver(&topic, "aws.cloudtrail", &topic, raw)
+        .deliver([dfe_fetcher::extractor::Arrival {
+            source: &topic,
+            fetcher_source: "aws.cloudtrail",
+            topic: &topic,
+            payload: raw,
+        }])
         .await
         .unwrap_or_else(|e| panic!("pipeline deliver to {topic} on {}: {e}", kf.brokers));
 

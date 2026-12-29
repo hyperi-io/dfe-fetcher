@@ -18,6 +18,7 @@
 use std::fmt::Write as _;
 
 use scalo::expression::Expression;
+use scalo::grippo::path::{Path, PathStep};
 use serde_json::{Map, Value};
 
 use dfe_fetcher_core::error::{Error, Result};
@@ -53,8 +54,8 @@ struct Expr {
     source: String,
     /// Boxed, so a template part or a pager is not sized to a compiled expression.
     expression: Box<Expression>,
-    /// The top-level variables the expression reads.
-    roots: Vec<String>,
+    /// The field paths the expression reads, each from its top-level variable.
+    fields: Vec<Path>,
 }
 
 impl Expr {
@@ -69,16 +70,13 @@ impl Expr {
             Error::Config(format!("template expression `{source}` rejected: {e}"))
         };
         let expression = scalo::expression::compile(source).map_err(|e| rejected(&e))?;
-        let roots = scalo::grippo::expr::names(source)
+        let fields = scalo::grippo::expr::names(source)
             .map_err(|e| rejected(&e))?
-            .fields
-            .iter()
-            .map(|path| root(&path.to_string()).to_owned())
-            .collect();
+            .fields;
         Ok(Self {
             source: source.to_owned(),
             expression: Box::new(expression),
-            roots,
+            fields,
         })
     }
 
@@ -92,13 +90,12 @@ impl Expr {
     }
 
     fn references(&self, var: &str) -> bool {
-        self.roots.iter().any(|root| root == var)
+        self.fields.iter().any(|field| {
+            field
+                .to_steps()
+                .is_some_and(|steps| steps.first() == Some(&PathStep::Key(var)))
+        })
     }
-}
-
-/// The top-level name a field path starts with, as grippo writes the path.
-fn root(path: &str) -> &str {
-    path.split(['.', '[']).next().unwrap_or(path)
 }
 
 #[derive(Debug)]
@@ -111,6 +108,8 @@ enum Part {
 #[derive(Debug)]
 pub struct Template {
     parts: Vec<Part>,
+    /// Write a capital a hole renders as `!` and its small letter.
+    escape_case: bool,
 }
 
 impl Template {
@@ -139,7 +138,17 @@ impl Template {
         if !rest.is_empty() || parts.is_empty() {
             parts.push(Part::Literal(rest.to_owned()));
         }
-        Ok(Self { parts })
+        Ok(Self {
+            parts,
+            escape_case: false,
+        })
+    }
+
+    /// Render the holes case-escaped, `A` as `!a`, when `escape` is set.
+    #[must_use]
+    pub fn case_escaped(mut self, escape: bool) -> Self {
+        self.escape_case = escape;
+        self
     }
 
     /// Whether the template has no holes.
@@ -168,6 +177,11 @@ impl Template {
         for part in &self.parts {
             match part {
                 Part::Literal(s) => out.push_str(s),
+                Part::Expr(e) if self.escape_case => {
+                    let mut value = String::new();
+                    write_value(&mut value, &e.eval(ctx)?);
+                    escape_case(&mut out, &value);
+                }
                 Part::Expr(e) => write_value(&mut out, &e.eval(ctx)?),
             }
         }
@@ -187,6 +201,16 @@ impl Template {
             [Part::Expr(e)] => e.eval(ctx),
             _ => self.render(ctx).map(Value::String),
         }
+    }
+}
+
+/// Append `text` with each capital as `!` and its small letter.
+fn escape_case(out: &mut String, text: &str) {
+    for c in text.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('!');
+        }
+        out.push(c.to_ascii_lowercase());
     }
 }
 
@@ -237,6 +261,11 @@ impl Predicate {
     #[must_use]
     pub fn references(&self, var: &str) -> bool {
         self.expr.references(var)
+    }
+
+    /// The field paths the predicate reads, each from its top-level variable.
+    pub(crate) fn fields(&self) -> &[Path] {
+        &self.expr.fields
     }
 
     /// Evaluate to a boolean.

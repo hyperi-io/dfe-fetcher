@@ -38,6 +38,7 @@ REPO = Path(__file__).resolve().parent.parent
 ALWAYS_ALLOWED = (
     "crates/fetcher/tests/",
     "crates/rest/tests/",
+    "crates/rest/src/decode/pick_equivalence.rs",
     "crates/fetcher/src/bin/pgo_driver.rs",
     "crates/fetcher/src/profiles/mod.rs",
     "crates/fetcher/profiles/",
@@ -85,7 +86,7 @@ GATES = (
     ),
     Gate(
         "pagination token names",
-        r"nextToken|nextPageToken|pageToken|continuationToken|next_cursor|NextPageUri|nextLink|nextRecordsUrl|next_offset|total_pages|next_key",
+        r"nextToken|nextPageToken|pageToken|continuationToken|next_cursor|NextPageUri|nextLink|nextRecordsUrl|next_offset|total_pages|next_key\b",
         allowed=("crates/rest/src/page.rs", "crates/rest/src/profile/mod.rs"),
         glob="*.rs",
         expect="only the pager and its grammar; the names live in profiles/*.yaml",

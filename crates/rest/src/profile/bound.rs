@@ -697,7 +697,8 @@ fn bind_endpoint(
         }
         (None, Some(spec)) => {
             let mat = |f: &str| at(&format!("construct.manifest.{f}"));
-            let request = bind_request(&mat("item_request"), &spec.item_request, Method::Get)?;
+            let mut request = bind_request(&mat("item_request"), &spec.item_request, Method::Get)?;
+            request.path = request.path.case_escaped(endpoint.escape_path_case);
             let item_mark = match (&spec.key, &spec.position) {
                 (Some(key), Some(position)) => Some(ItemMark {
                     key: Template::compile(key)
@@ -764,7 +765,8 @@ fn bind_endpoint(
     let request = BoundRequest {
         method: profile.method_of(endpoint),
         path: Template::compile(profile.path_of(endpoint))
-            .map_err(|e| Error::Config(format!("{}: {e}", at("path"))))?,
+            .map_err(|e| Error::Config(format!("{}: {e}", at("path"))))?
+            .case_escaped(endpoint.escape_path_case),
         query,
         headers,
         body: profile

@@ -46,8 +46,10 @@ The `.env` file and `.tmp/gcp-sa-key.json` are gitignored.
 
 ```bash
 cd ../..
-cargo nextest run -p dfe-fetcher --test e2e --run-ignored only aws_ azure_ m365_ gcp_health_check gcp_fetch_
+cargo nextest run -p dfe-fetcher --test e2e --run-ignored only aws_health_check aws_fetch_cloudtrail aws_fetch_cloudwatch azure_ m365_ gcp_health_check gcp_fetch_
 ```
+
+The other AWS tests need permissions this IAM user lacks. `aws_fetch_cloudwatch_logs` reads `AWS_CLOUDWATCH_LOG_GROUP` (`vpc_flow_logs` by default), a log group nothing here creates.
 
 ## Teardown
 

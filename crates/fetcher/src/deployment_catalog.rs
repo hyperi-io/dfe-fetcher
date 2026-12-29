@@ -265,10 +265,6 @@ pub(crate) fn m365() -> Capability {
             FieldSpec::string("client_id").description("Client (application) ID."),
             FieldSpec::secret("client_secret").description("Client secret."),
             credential_secret(),
-            FieldSpec::string("publisher_identifier").description(
-                "PublisherIdentifier on every Management Activity call, keying this \
-                 deployment's OMAP rate budget; the shared default unless set.",
-            ),
         ])
         .children(vec![
             service(
@@ -456,10 +452,9 @@ pub(crate) fn slack() -> Capability {
                     FieldSpec::string("action")
                         .description("Filter by action name (e.g. user_login)."),
                 )
-                .field(
-                    FieldSpec::string("entity")
-                        .description("Filter by entity type (user/workspace/...)."),
-                )
+                .field(FieldSpec::string("entity").description(
+                    "Filter by the ID of the entity acted on (a user, channel, file or workspace).",
+                ))
                 .field(int_knob("limit", "Page size (default 200, max 1000).")),
         )
 }
@@ -953,7 +948,7 @@ mod tests {
 
     /// The services the example config lists for a profile-backed block map
     /// onto units its shipped profile declares, so the catalog, the example
-    /// and the profile agree on the names.
+    /// and the profile agree on the names. No two of them read one feed.
     #[test]
     fn profile_backed_services_are_units_of_their_profile() {
         let shipped = crate::profiles::shipped();
@@ -961,15 +956,30 @@ mod tests {
         for backed in profile_backed(&example_config()) {
             let name = backed.name;
             let profile = &shipped[name];
+            let mut feeds = Vec::new();
             for unit in backed.units {
                 checked += 1;
-                assert!(
-                    profile.endpoints.iter().any(|e| e.unit == unit),
-                    "{name} unit `{unit}` is not a unit of the {name} profile"
-                );
+                let endpoint = profile.endpoints.iter().find(|e| e.unit == unit);
+                let endpoint = endpoint.unwrap_or_else(|| {
+                    panic!("{name} unit `{unit}` is not a unit of the {name} profile")
+                });
+                if let Some(feed) = endpoint.vars.get("content_type") {
+                    assert!(!feeds.contains(&feed), "{name} reads {feed} twice");
+                    feeds.push(feed);
+                }
             }
         }
         assert!(checked > 0, "the example lists no profile-backed service");
+    }
+
+    /// A form built from the catalog writes an M365 connection that loads.
+    #[test]
+    fn every_m365_field_is_a_key_of_a_connection() {
+        let schema = schemars::schema_for!(crate::config::M365Connection);
+        for field in m365().fields {
+            let known = schema.pointer(&format!("/properties/{}", field.name));
+            assert!(known.is_some(), "{}", field.name);
+        }
     }
 
     /// The other direction: every service the catalog describes is a unit its

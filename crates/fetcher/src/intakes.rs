@@ -142,6 +142,7 @@ impl Intakes {
             fingerprint(&(&c.listen_tls, c.allow_insecure_transport)).ok()
         };
         let back = match self.last_vector.clone() {
+            Some(last) if !last.enabled => Err(anyhow::anyhow!("it was off")),
             Some(last) if access(&last) == access(config) => self.apply_vector(&last).await,
             Some(_) => Err(anyhow::anyhow!("the reload changed its TLS")),
             None => Err(anyhow::anyhow!("it has not run yet")),
@@ -182,6 +183,7 @@ impl Intakes {
             (token, c.allow_unauthenticated)
         };
         let back = match self.last_ingest.clone() {
+            Some(last) if !last.enabled => Err(anyhow::anyhow!("it was off")),
             Some(last) if access(&last) == access(&config) => self.apply_ingest(&last).await,
             Some(_) => Err(anyhow::anyhow!("the reload changed who may send")),
             None => Err(anyhow::anyhow!("it has not run yet")),
@@ -1078,6 +1080,37 @@ exit 0
         assert!(post_status(&address, "none").contains("401"));
         shutdown.cancel();
         intakes.close().await.unwrap();
+    }
+
+    /// An intake a reload turned on that can't open has nothing to go back to,
+    /// so it is not serving and each retry tries it until it opens.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_intake_turned_on_by_a_reload_is_tried_until_it_opens() {
+        for case in ["ingest", "vector"] {
+            let mut config = Config::default();
+            let (mut intakes, shutdown) = intakes(&config);
+            intakes.apply(&config).await.unwrap();
+
+            let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let held = holder.local_addr().unwrap().to_string();
+            if case == "ingest" {
+                config.ingest.enabled = true;
+                config.ingest.allow_unauthenticated = true;
+                config.ingest.bind_address.clone_from(&held);
+            } else {
+                config.extractors.vector.enabled = true;
+                config.extractors.vector.grpc_bind_address.clone_from(&held);
+            }
+            for attempt in ["reload", "retry"] {
+                assert!(!intakes.reload(&config).await, "{case}: {attempt}");
+            }
+
+            drop(holder);
+            assert!(intakes.reload(&config).await, "{case}: the port is free");
+            assert!(listening(&held), "{case}");
+            shutdown.cancel();
+            intakes.close().await.unwrap();
+        }
     }
 
     /// While one intake waits to be tried again, the other stays up on the

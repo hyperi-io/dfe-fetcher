@@ -81,6 +81,24 @@ const MAX_DESCRIBE_BYTES: usize = 1024 * 1024;
 const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long a server may send nothing when `read_timeout_secs` is unset.
+const READ_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// `read`, failing when it is still waiting after `limit`.
+async fn within<T>(
+    limit: Duration,
+    tls: Option<&ProfileSettings>,
+    read: impl Future<Output = clickhouse::error::Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(limit, read).await {
+        Ok(answer) => answer.map_err(|e| ch_error(e, tls)),
+        Err(_) => Err(Error::Source(format!(
+            "clickhouse sent nothing for {} seconds (read_timeout_secs)",
+            limit.as_secs()
+        ))),
+    }
+}
+
 /// Why a handshake failed, in scalo's words, which the log masker leaves whole.
 fn handshake_reason(
     error: &(dyn std::error::Error + 'static),
@@ -250,6 +268,7 @@ struct Chunks {
     cursor: BytesCursor,
     tls: Option<ProfileSettings>,
     lease: Arc<dyn Lease>,
+    read_timeout: Duration,
     done: bool,
 }
 
@@ -258,7 +277,7 @@ impl Chunks {
         if self.done {
             return None;
         }
-        match self.cursor.next().await {
+        match within(self.read_timeout, self.tls.as_ref(), self.cursor.next()).await {
             Ok(Some(chunk)) => Some(Ok(LeasedBlock::new(chunk, Arc::clone(&self.lease)))),
             Ok(None) => {
                 self.done = true;
@@ -266,7 +285,7 @@ impl Chunks {
             }
             Err(e) => {
                 self.done = true;
-                Some(Err(ch_error(e, self.tls.as_ref())))
+                Some(Err(e))
             }
         }
     }
@@ -381,6 +400,7 @@ pub struct ChStore {
     key_types: OnceCell<Vec<String>>,
     lease: Arc<dyn Lease>,
     unit: Arc<str>,
+    read_timeout: Duration,
 }
 
 impl ChStore {
@@ -412,7 +432,18 @@ impl ChStore {
             key_types: OnceCell::new(),
             lease,
             unit: Arc::from(unit),
+            read_timeout: READ_TIMEOUT,
         }
+    }
+
+    /// Fail a read once the server has sent nothing for `secs`; `None` keeps
+    /// the default.
+    #[must_use]
+    pub fn with_read_timeout(mut self, secs: Option<u64>) -> Self {
+        if let Some(secs) = secs {
+            self.read_timeout = Duration::from_secs(secs);
+        }
+        self
     }
 
     async fn connection(&self) -> Result<&Connection> {
@@ -436,13 +467,14 @@ impl ChStore {
         self.key_types
             .get_or_try_init(|| async {
                 let Connection { client, tls } = self.connection().await?;
-                let failed = |e| ch_error(e, tls.as_ref());
                 let mut cursor = client
                     .query_raw(&format!("DESCRIBE ({})", self.query))
                     .fetch_bytes("JSONEachRow")
-                    .map_err(failed)?;
+                    .map_err(|e| ch_error(e, tls.as_ref()))?;
                 let mut body = Vec::new();
-                while let Some(chunk) = cursor.next().await.map_err(failed)? {
+                while let Some(chunk) =
+                    within(self.read_timeout, tls.as_ref(), cursor.next()).await?
+                {
                     if body.len() + chunk.len() > MAX_DESCRIBE_BYTES {
                         return Err(Error::Decode(format!(
                             "DESCRIBE answer passed {MAX_DESCRIBE_BYTES} bytes"
@@ -490,6 +522,7 @@ impl ChStore {
                 cursor,
                 tls: tls.clone(),
                 lease: Arc::clone(&self.lease),
+                read_timeout: self.read_timeout,
                 done: false,
             };
             Ok::<_, Error>(
@@ -531,7 +564,7 @@ impl Store for ChStore {
     fn probe(&self) -> BoxFuture<'_, Result<()>> {
         async move {
             let Connection { client, tls } = self.connection().await?;
-            client.ping().await.map_err(|e| ch_error(e, tls.as_ref()))
+            within(self.read_timeout, tls.as_ref(), client.ping()).await
         }
         .boxed()
     }

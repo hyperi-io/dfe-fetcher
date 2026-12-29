@@ -14,15 +14,13 @@ is one `begin` frame, the store's rows, and one `end` frame carrying the row
 count, all on the same topic and all stamped with the same `snapshot_id` and
 `snapshot_at`. A dump that aborts emits no `end`, which is the consumer-side
 incompleteness signal. The writer and a reference reassembler live in
-`crates/core/src/envelope.rs`. The driver applies the envelope to every unit
-with `shape: dump` (a REST profile dump, a `sources.db` dump store, a
-`sources.file` dump unit).
+`crates/core/src/envelope.rs`. The driver applies the envelope to every dump unit: `shape: dump` on a REST profile unit or a `sources.db` store, a `dump:` block on a `sources.file` unit.
 
 ## Frames
 
 | `kind` | When | Has |
 | --- | --- | --- |
-| `begin` | First frame of a dump, buffered before the first row is polled | Nothing beyond the common fields |
+| `begin` | First frame of a dump. When it opens depends on the source ([Scope and topics](#scope-and-topics)) | `total`, optional |
 | `row` | One provider record | `record`, the row |
 | `oversize` | A record that exceeded the transport limit or whose JSON was rejected, replaced by a stub | `bytes`, the size of the record not sent. `row_key`, its identity per the unit's `row_key` when it had one |
 | `end` | Last frame of a dump | `row_count`, rows and stubs emitted. `completed_at`, when the dump finished |
@@ -40,8 +38,8 @@ Every frame has the head. The kind-specific fields follow it.
 | `store` | yes | `<connection>.<unit>` |
 | `seq` | yes | 0-based position: the row's position for `row` and `oversize`, 0 for `begin`, the row count for `end` |
 | `total` | `begin`, optional | reserved for the store's count. No shipped connector sets it |
-| `record` | `row` | the row under one key, so its fields can't collide with the envelope's. It has any row builder's output, any nested JSON `unwrap_nested_json` parsed and the `add_fields` that read `key` or `item`. The other `add_fields` sit beside it |
-| `bytes`, `row_key` | `oversize` | the size of the record that was not sent, and its identity per the unit's `row_key` (absent when the unit names none or the row had none) |
+| `record` | `row` | the row under one key, so its fields can't collide with the envelope's. It has any row builder's output, the fields [autoparse](profile-grammar.md#autoparse) read from the line, any nested JSON `unwrap_nested_json` parsed, every manifest `add_fields` and the unit `add_fields` that read `key`. The unit's other `add_fields` sit beside it |
+| `bytes`, `row_key` | `oversize` | the size of the record that was not sent, and its identity per the unit's `row_key` (absent unless that pointer finds a string, number or boolean in a row that parses as JSON) |
 | `row_count`, `completed_at` | `end` | rows and oversize stubs emitted -- what a consumer must count -- and when the dump finished |
 
 The pipeline's enrichment adds `_timestamp_fetcher`, `_timestamp_received`,
@@ -67,7 +65,7 @@ What one `snapshot_id` covers, by source:
 | `sources.db` dump store | one tick of one store | before the first row, likewise |
 | `sources.file` dump unit | one file | at the file's first row. Closed -- `end`, flush, checkpoint -- when the next file starts, so an idle tick publishes nothing and a bad file leaves the files before it complete and committed |
 
-By default a dump unit lands on `<topic>-<unit>` plus the deployment's topic suffix (`_land` unless set). Incremental units land on `<topic>` plus the suffix.
+By default a dump unit lands on `<topic>-<unit>` plus the deployment's topic suffix (`_land` unless set). Incremental units land on `<topic>` plus the suffix. `<topic>` is the unit's own `topic` where it sets one, else the instance's.
 
 An instance that sets `topic_per_dump_unit: false` lands its dump units on `<topic>` as well, for a consumer that keeps one table per instance. dfe-engine compiles every `rest`, `db` and `file` instance that way. `_source_fetcher` (`<connection>.<unit>`) and `store` still tell the units apart, and they tell apart two instances sharing a `topic`.
 
@@ -78,20 +76,11 @@ snapshot that reassembles.
 
 ## Oversize rows
 
-A row longer than `oversize.max_record_bytes` (the deployment's
-`oversize:` block in `config.example.yaml`) becomes an `oversize` stub that
-takes the next `seq`, so the count still reconciles, and a copy cut at
-`oversize.max_dlq_bytes` goes to the dead-letter queue with the reason. An
-oversize row of an incremental unit (no envelope) goes to the DLQ and is
-skipped. With no DLQ configured the row can never be sent, and holding the
-checkpoint for it would stall the unit for ever, so it is dropped: counted in
-`pipeline_dead_letters_dropped_total{reason="too_large"}` and logged as an
-error naming the row (at most one line every 10 seconds a connection). The tick's `oversize`
-count includes it.
+A row longer than `oversize.max_record_bytes` (the deployment's `oversize:` block in `config.example.yaml`) becomes an `oversize` stub that takes the next `seq`, so the count still reconciles, and the row goes to the dead-letter queue as fetched, with the reason. Only Kafka's copy is cut ([delivery.md](../delivery.md#how-it-works), step 4). An oversize row of an incremental unit (no envelope) goes to the DLQ and is skipped. With no DLQ configured the row can never be sent, and holding the checkpoint for it would stall the unit for ever, so it is dropped: counted in `pipeline_dead_letters_dropped_total{reason="too_large"}` and logged as an error naming the row (at most one line every 10 seconds a connection). The tick's `oversize` count includes it.
 
 ## Rejected rows
 
-A row whose JSON can't be stamped ([delivery.md](../delivery.md#interfaces)) goes to the dead-letter queue as fetched, and an `oversize` stub takes its `seq`. The tick's `refused` count includes it, and its `oversize` count doesn't.
+A row whose JSON can't be stamped ([delivery.md](../delivery.md#interfaces)) goes to the dead-letter queue as fetched, and an `oversize` stub takes its `seq`. The tick's `refused` count includes it, and its `oversize` count doesn't. With no DLQ configured the row is dropped and counted in `pipeline_dead_letters_dropped_total{reason="unstampable"}`.
 
 ## Consuming a snapshot
 

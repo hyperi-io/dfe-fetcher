@@ -263,6 +263,8 @@ echo "pgo-workload: config: $CONFIG_FILE"
 # PGO profiles go here by default with cargo-pgo.
 export LLVM_PROFILE_FILE="${LLVM_PROFILE_FILE:-$PROJECT_ROOT/target/pgo-profiles/pgo-%p_%m.profraw}"
 mkdir -p "$(dirname "$LLVM_PROFILE_FILE")"
+# The gcp block's bearer token, which the mock never checks.
+export PGO_GCP_TOKEN="pgo-mock-token"
 
 "$FETCHER_BIN" --config "$CONFIG_FILE" \
     >"$CONFIG_DIR/fetcher.log" 2>&1 &

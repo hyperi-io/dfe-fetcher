@@ -101,7 +101,7 @@ const FRAMEWORK_METRICS: &[(&str, Kind, &str)] = &[
     (
         fw::PAGES_TRUNCATED_TOTAL,
         Kind::Counter,
-        "Page sequences cut at max_pages with more to fetch, by source and unit",
+        "Reads cut at max_pages or max_items with more to fetch, by source and unit",
     ),
     (
         fw::MANIFEST_ITEMS_SKIPPED_TOTAL,
@@ -121,7 +121,7 @@ const FRAMEWORK_METRICS: &[(&str, Kind, &str)] = &[
     (
         fw::WINDOWS_NARROWED_TOTAL,
         Kind::Counter,
-        "Event windows split in two because a unit hit max_pages inside them, by source and unit",
+        "Event windows split in two because a unit hit max_pages or max_items inside them, by source and unit",
     ),
     (
         fw::WINDOW_EXPIRED_SECONDS,
@@ -279,6 +279,10 @@ impl Metrics {
             "Extractor runs by name and status (success or error)"
         );
         metrics::describe_counter!(
+            "dfe_fetcher_extractor_forced_kills_total",
+            "Container clients killed before they exited, by name"
+        );
+        metrics::describe_counter!(
             "dfe_fetcher_extractor_records_total",
             "Total records from extractors"
         );
@@ -301,7 +305,7 @@ impl Metrics {
         );
         metrics::describe_counter!(
             "dfe_fetcher_cursor_read_failures_total",
-            "Ticks whose cursor read failed, by source"
+            "Failed reads of a cursor or a unit checkpoint, by source"
         );
         metrics::describe_counter!(
             "dfe_fetcher_extractor_records_failed_total",
@@ -497,6 +501,13 @@ impl Metrics {
         .increment(1);
     }
 
+    /// Count one container client killed before it exited.
+    #[inline]
+    pub fn inc_extractor_forced_kill(&self, name: &str) {
+        metrics::counter!("dfe_fetcher_extractor_forced_kills_total", "name" => name.to_string())
+            .increment(1);
+    }
+
     // ==========================================================================
     // Ingest metrics
     // ==========================================================================
@@ -582,7 +593,7 @@ impl Metrics {
         .increment(1);
     }
 
-    /// Count a tick whose cursor read failed.
+    /// Count a failed read of a source's cursor or of a unit's checkpoint.
     ///
     /// Emits `dfe_fetcher_cursor_read_failures_total{source}`: the store
     /// failed while the process runs, so unlike a cold start it is a fault.

@@ -27,7 +27,7 @@
 //! tick with no rows publishes nothing and an item that fails leaves the ones
 //! before it complete and committed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,9 +43,7 @@ use tracing::{debug, error, info, warn};
 
 use chrono::{DateTime, Utc};
 use dfe_fetcher_core::batch::{AccumulateConfig, Batcher, Lease, Tenancy, Trigger};
-use dfe_fetcher_core::checkpoint::{
-    CHECKPOINT_CURSOR_VERSION, Checkpoint, CheckpointValue, CursorStore,
-};
+use dfe_fetcher_core::checkpoint::{Checkpoint, CheckpointValue, CursorStore};
 use dfe_fetcher_core::envelope::{OversizePolicy, Snapshot};
 use dfe_fetcher_core::metric_names;
 use dfe_fetcher_core::rules::{Routed, RowRules, Verdict};
@@ -62,7 +60,7 @@ use crate::metrics::{DroppedDeadLetter, Metrics};
 use crate::pipeline::{DeadLetter, DeadLettered, Enriched, Stamp, holds_json};
 
 /// How long the driver waits between admission checks while held.
-const HOLD_POLL: Duration = Duration::from_millis(250);
+pub(crate) const HOLD_POLL: Duration = Duration::from_millis(250);
 
 /// Least time between two warnings of a window halved under a page ceiling.
 const NARROWED_WARN_EVERY_MS: u64 = 10_000;
@@ -154,6 +152,20 @@ fn gate_over(source: &'static str, pressure: Arc<UnifiedPressure>) -> InboundGat
     InboundGate::new(pressure, actuator)
 }
 
+/// `id` as a `'static` label, one copy for each distinct id however often its
+/// driver is rebuilt.
+fn interned(id: &str) -> &'static str {
+    static IDS: parking_lot::Mutex<BTreeSet<&'static str>> =
+        parking_lot::Mutex::new(BTreeSet::new());
+    let mut ids = IDS.lock();
+    if let Some(known) = ids.get(id) {
+        return known;
+    }
+    let label: &'static str = Box::leak(Box::from(id));
+    ids.insert(label);
+    label
+}
+
 /// Everything a driver is built from.
 pub struct DriverParts {
     /// The shape.
@@ -209,6 +221,8 @@ struct TickSettings {
     accumulate: AccumulateConfig,
     /// When a row is replaced by an oversize stub.
     oversize: OversizePolicy,
+    /// The longest a flush is held with no record of it taken, `None` for no limit.
+    hold_for: Option<Duration>,
 }
 
 /// The state of one unit's tick that every step of the loop touches: the
@@ -299,7 +313,7 @@ impl Driver {
     /// metric label and [`Driver::name`] can be `'static`.
     #[must_use]
     pub fn new(parts: DriverParts) -> Self {
-        let name: &'static str = Box::leak(parts.connection_id.clone().into_boxed_str());
+        let name: &'static str = interned(&parts.connection_id);
         let band = parts
             .shared_config
             .with(|c| c.self_regulation.hysteresis().ok().flatten())
@@ -354,6 +368,18 @@ impl Driver {
         self.shape.window_delay()
     }
 
+    /// Whether `unit` reads the window it is given.
+    #[must_use]
+    pub fn reads_window(&self, unit: &UnitSpec) -> bool {
+        self.shape.reads_window(unit)
+    }
+
+    /// The oldest time the last read of `unit` can have left a record behind.
+    #[must_use]
+    pub fn held_from(&self, unit: &UnitSpec) -> Option<DateTime<Utc>> {
+        self.shape.held_from(unit)
+    }
+
     /// How far back a window of `unit` may start, or `None` where the provider
     /// sets no limit. The overlap read before every window counts against it.
     #[must_use]
@@ -372,8 +398,14 @@ impl Driver {
     pub async fn stop(&self) {
         let mut committed = HashMap::new();
         for unit in self.shape.units() {
-            if let Some(checkpoint) = self.load_checkpoint(unit).await {
-                committed.insert(unit.name.to_string(), checkpoint);
+            match self.load_checkpoint(unit).await {
+                Ok(Some(checkpoint)) => {
+                    committed.insert(unit.name.to_string(), checkpoint);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(source = self.name, unit = %unit.name, error = %e, "checkpoint read failed; the unit stops without its last tick in it");
+                }
             }
         }
         self.shape.stop(&committed).await;
@@ -438,25 +470,24 @@ impl Driver {
         crate::cursor::unit_cursor_key(&self.instance_id, &self.connection_id, &unit.name)
     }
 
-    async fn load_checkpoint(&self, unit: &UnitSpec) -> Option<CheckpointValue> {
-        let store = self.checkpoints.as_ref()?;
-        match store.get(&self.unit_key(unit)).await {
-            Ok(Some(cursor)) => {
-                let checkpoint = cursor.checkpoint();
-                if checkpoint.is_none()
-                    && cursor.version >= CHECKPOINT_CURSOR_VERSION
-                    && cursor.api_cursor.is_some()
-                {
-                    warn!(source = self.name, unit = %unit.name, "checkpoint unreadable; starting the unit over");
-                }
-                checkpoint
-            }
-            Ok(None) => None,
-            Err(e) => {
-                warn!(source = self.name, unit = %unit.name, error = %e, "checkpoint read failed; starting the unit over");
-                None
-            }
-        }
+    /// The unit's committed checkpoint, or `None` when it never stored one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error, or the decoder's, counted in
+    /// `dfe_fetcher_cursor_read_failures_total`.
+    async fn load_checkpoint(&self, unit: &UnitSpec) -> Result<Option<CheckpointValue>> {
+        let Some(store) = &self.checkpoints else {
+            return Ok(None);
+        };
+        store
+            .get(&self.unit_key(unit))
+            .await
+            .and_then(|cursor| cursor.map_or(Ok(None), |cursor| cursor.checkpoint()))
+            .map_err(|e| {
+                self.metrics.inc_cursor_read_failure(&self.connection_id);
+                Error::Framework(e)
+            })
     }
 
     /// Wait until the admission gate opens, flushing what is buffered first so
@@ -633,8 +664,8 @@ impl Driver {
         Ok(())
     }
 
-    /// Count an oversize row and put its truncated copy on the dead-letter
-    /// queue; the caller decides what, if anything, stands in for the row.
+    /// Count an oversize row and put it on the dead-letter queue; the caller
+    /// decides what, if anything, stands in for the row.
     ///
     /// With no queue the row is gone for good: it can never be sent, and
     /// holding the checkpoint for it would stall the unit for ever. That loss
@@ -661,7 +692,7 @@ impl Driver {
             topic: Arc::from(topic),
             source: Arc::from(unit.store(&self.connection_id)),
             stamped: false,
-            payload: oversize.truncate(raw),
+            payload: raw.clone(),
             reason: format!(
                 "row exceeds max_record_bytes ({} > {})",
                 raw.len(),
@@ -728,7 +759,11 @@ impl Driver {
             pending: Checkpoint::new(self.unit_key(unit)),
             report: TickReport::default(),
             org: Arc::clone(&settings.org),
-            emitter: self.emitter.with_in_flight(settings.accumulate.in_flight),
+            emitter: self.emitter.for_source(
+                settings.accumulate.in_flight,
+                self.shutdown.clone(),
+                settings.hold_for,
+            ),
         };
         let source = self.name;
         let mut snap = (unit.is_dump() && !per_item)
@@ -775,6 +810,17 @@ impl Driver {
                     {
                         self.close_snapshot(open, unit, &mut run, &stamps, &topic)
                             .await?;
+                    }
+                    // A lookup's ceiling comes after its last row, and the next tick starts it over.
+                    let ceiling = matches!(
+                        e,
+                        dfe_fetcher_core::Error::PageCeiling {
+                            windowed: false,
+                            ..
+                        }
+                    );
+                    if ceiling && snap.is_none() && !run.batch.holds_marks() {
+                        self.flush(unit, &mut run, Trigger::End).await?;
                     }
                     return Err(e.into());
                 }
@@ -990,7 +1036,7 @@ impl Driver {
     /// The first unit's error, once the rest have run, or [`Error::Shutdown`]
     /// at once.
     pub async fn run_tick(&self, window: Option<&FetchWindow>) -> Result<TickReport> {
-        let outcome = self.run_units(|_| window.cloned()).await;
+        let outcome = self.run_units(|_| window.cloned(), None).await;
         match outcome.error {
             Some(e) => Err(e),
             None => Ok(outcome.report),
@@ -1002,8 +1048,10 @@ impl Driver {
     /// tick. A dump unit is given none.
     ///
     /// Every unit is attempted, and each failed unit is counted once in
-    /// `dfe_fetcher_api_errors_total`. A shutdown ends the tick at once.
-    pub async fn run_units<F>(&self, window_of: F) -> TickOutcome
+    /// `dfe_fetcher_api_errors_total`. A shutdown ends the tick at once. Where
+    /// there is more than one unit, one whose rows no output takes for
+    /// `interval` fails, so the next gets its turn.
+    pub async fn run_units<F>(&self, window_of: F, interval: Option<Duration>) -> TickOutcome
     where
         F: Fn(&UnitSpec) -> Option<FetchWindow>,
     {
@@ -1029,6 +1077,7 @@ impl Driver {
                 .accumulate_for_source(&self.connection_id)
                 .unwrap_or(config.accumulate),
             oversize: config.oversize,
+            hold_for: interval.filter(|_| self.units().len() > 1),
         };
         for unit in self.shape.units() {
             let window = (!unit.is_dump()).then(|| window_of(unit)).flatten();
@@ -1096,9 +1145,14 @@ impl Driver {
         // page ceiling tiles the widened window and never adds it again.
         let overlap = chrono::Duration::from_std(self.shape.window_overlap())
             .unwrap_or_else(|_| chrono::Duration::zero());
-        let mut spans = vec![window.map(|w| FetchWindow {
-            start: w.start - overlap,
-            end: w.end,
+        let mut spans = vec![window.map(|w| {
+            FetchWindow {
+                start: w
+                    .start
+                    .checked_sub_signed(overlap)
+                    .unwrap_or(DateTime::<Utc>::MIN_UTC),
+                end: w.end,
+            }
         })];
         let mut total = TickReport::default();
         let mut halved = false;
@@ -1109,7 +1163,7 @@ impl Driver {
                     continue;
                 }
             }
-            let checkpoint = self.load_checkpoint(unit).await;
+            let checkpoint = self.load_checkpoint(unit).await?;
             let tick = TickCtx {
                 window: span.as_ref(),
                 connection_id: &self.connection_id,
@@ -1150,6 +1204,10 @@ impl Driver {
                 }
             };
             total.absorb(report);
+            // The item checkpoint a later span commits would pass the items left at the cap.
+            if total.capped {
+                break;
+            }
         }
         Ok(total)
     }
@@ -1217,6 +1275,31 @@ mod tests {
         }
         fn rows<'a>(&'a self, _tick: TickCtx<'a>) -> RowStream<'a> {
             futures::stream::iter(self.rows.clone().into_iter().map(Ok)).boxed()
+        }
+        fn probe(&self) -> BoxFuture<'_, dfe_fetcher_core::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A shape whose one unit yields these rows and errors once.
+    struct CutShort {
+        units: Vec<UnitSpec>,
+        rows: parking_lot::Mutex<Vec<dfe_fetcher_core::Result<Row>>>,
+    }
+
+    impl RowSource for CutShort {
+        fn name(&self) -> &'static str {
+            "cut-short"
+        }
+        fn maturity(&self) -> SourceMaturity {
+            SourceMaturity::Alpha
+        }
+        fn units(&self) -> &[UnitSpec] {
+            &self.units
+        }
+        fn rows<'a>(&'a self, _tick: TickCtx<'a>) -> RowStream<'a> {
+            let rows = std::mem::take(&mut *self.rows.lock());
+            futures::stream::iter(rows).boxed()
         }
         fn probe(&self) -> BoxFuture<'_, dfe_fetcher_core::Result<()>> {
             Box::pin(async { Ok(()) })
@@ -1351,6 +1434,25 @@ mod tests {
             metrics,
             shutdown: CancellationToken::new(),
         })
+    }
+
+    /// A reload rebuilds a driver, and the rebuilt one reuses the label.
+    #[tokio::test]
+    async fn a_rebuilt_driver_keeps_no_other_copy_of_its_connection_id() {
+        let (_default_rx, default) = listener().await;
+        let (_inventory_rx, inventory) = listener().await;
+        let build = || {
+            let config = routed_config(
+                "",
+                &default,
+                &[("inventory", &inventory)],
+                "inventory".into(),
+            );
+            Box::pin(driver_over(config, Vec::new()))
+        };
+        let (first, rebuilt) = (build().await, build().await);
+        assert_eq!(first.name(), "conn");
+        assert!(std::ptr::eq(first.name(), rebuilt.name()));
     }
 
     /// A route naming one destination sends its record there stamped as that
@@ -1888,6 +1990,108 @@ mod tests {
         let logged = errors.last();
         assert!(logged.contains("row=logs/big1.json"), "{logged}");
         assert!(!logged.contains("xxxx"), "{logged}");
+    }
+
+    /// A unit whose stored checkpoint cannot be read fails, naming why, and the
+    /// checkpoint is left as it was. A unit that never stored one runs.
+    #[tokio::test]
+    async fn an_unreadable_checkpoint_fails_its_unit_alone() {
+        let damaged_value = serde_json::json!({
+            "cursor_key": "inst.conn.damaged",
+            "last_fetch_end": "2026-01-01T00:00:00Z",
+            "last_fetch_records": 1,
+            "updated_at": "2026-01-01T00:00:00Z",
+            "api_cursor": "{\"kind\":\"item\"}",
+            "version": 2,
+        })
+        .to_string();
+        for stored in ["{", damaged_value.as_str()] {
+            let recorder = Recorder::new();
+            let _recording = recorder.install();
+            let dir = tempfile::TempDir::new().unwrap();
+            let file = dir.path().join("inst.conn.damaged.cursor.json");
+            std::fs::write(&file, stored).unwrap();
+            let store = crate::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap());
+            let (_rx, endpoint) = listener().await;
+            let (mut config, _) = Config::parse_yaml("{}\n", "fetcher.yaml").unwrap();
+            config.dlq.enabled = false;
+            config.output.output_type = OutputType::Grpc;
+            config.output.grpc = Some(GrpcConfig::client(&endpoint));
+            let mut d = Box::pin(driver_over(config, vec![])).await;
+            let item = Row::mark_only(Mark::Item {
+                key: "k".into(),
+                position: Utc::now(),
+            });
+            d.checkpoints = Some(Arc::new(store));
+            d.shape = Box::new(Fixed {
+                units: ["damaged", "new"]
+                    .map(|name| UnitSpec::new(name, UnitShape::Incremental, "t"))
+                    .to_vec(),
+                rows: vec![item],
+            });
+
+            let outcome = d.run_units(|_| None, None).await;
+
+            assert_eq!(outcome.failed, [Arc::from("damaged")], "{stored}");
+            assert_eq!(outcome.read, [Arc::from("new")], "{stored}");
+            let error = outcome.error.unwrap().to_string();
+            assert!(error.contains("inst.conn.damaged"), "{error}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), stored);
+            assert!(dir.path().join("inst.conn.new.cursor.json").exists());
+            assert_eq!(
+                recorder.counter(
+                    "dfe_fetcher_cursor_read_failures_total",
+                    &[("source", "conn")]
+                ),
+                Some(1)
+            );
+        }
+    }
+
+    /// A lookup that hit its page ceiling fails after its last row, so the rows
+    /// still buffered go out first. Any other failure is read again next tick
+    /// and drops them. None of them moves the checkpoint.
+    #[tokio::test]
+    async fn a_lookup_over_its_page_ceiling_lands_its_rows_before_it_fails() {
+        let ceiling = |windowed| dfe_fetcher_core::Error::PageCeiling {
+            unit: "events".into(),
+            ceiling: "max_pages",
+            limit: 1,
+            windowed,
+        };
+        let row = || Row::new(r#"{"id":"a"}"#);
+        let mut marked = row();
+        marked.mark = Some(Mark::Item {
+            key: "k".into(),
+            position: Utc::now(),
+        });
+        let decode = dfe_fetcher_core::Error::Decode("bad page".into());
+        for (case, shape, last, problem, landed) in [
+            ("lookup", UnitShape::Incremental, row(), ceiling(false), 1),
+            ("window", UnitShape::Incremental, row(), ceiling(true), 0),
+            ("marked", UnitShape::Incremental, marked, ceiling(false), 0),
+            ("dump", UnitShape::Dump, row(), ceiling(false), 0),
+            ("decode", UnitShape::Incremental, row(), decode, 0),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let store = crate::cursor::file::FileCursorStore::new(dir.path().to_str().unwrap());
+            let (rx, endpoint) = listener().await;
+            let (mut config, _) = Config::parse_yaml("{}\n", "fetcher.yaml").unwrap();
+            config.dlq.enabled = false;
+            config.output.output_type = OutputType::Grpc;
+            config.output.grpc = Some(GrpcConfig::client(&endpoint));
+            let mut d = Box::pin(driver_over(config, vec![])).await;
+            d.checkpoints = Some(Arc::new(store));
+            d.shape = Box::new(CutShort {
+                units: vec![UnitSpec::new("events", shape, "s")],
+                rows: parking_lot::Mutex::new(vec![Ok(last), Err(problem)]),
+            });
+
+            d.run_tick(None).await.expect_err(case);
+
+            assert_eq!(received(&rx).await.len(), landed, "{case}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "{case}");
+        }
     }
 
     /// A failed unit's error can quote the provider at any length, so the line

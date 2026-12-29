@@ -118,10 +118,12 @@ flowchart LR
 
 1. A flush's records go out `accumulate.in_flight` at a time: as one block when every default output is Kafka, else as concurrent sends. A routed record goes out as its own send.
 2. Every record ends sent, dead-lettered or backpressured.
-3. The backpressured ones are held and sent again to the outputs that haven't taken them, until shutdown. The wait doubles from 200 ms to 5 s and resets when a pass delivers any. A timed-out delivery, a lost broker or a missing topic is backpressure too. The batch keeps its memory lease meanwhile. With acknowledgements on, ingest answers `503` instead and a Vector push is held for up to about 25 s, then answered `UNAVAILABLE` ([extractors](extractors.md#scaling-and-failure)).
-4. A record the transport rejects, and would reject again, goes to the DLQ. By default only Kafka's copy of its payload is cut, to fit `message.max.bytes`. A set `dlq.max_payload_bytes` cuts it on every backend.
+3. The backpressured ones are held and sent again to the outputs that haven't taken them, until they take them or the source stops. The wait doubles from 200 ms to 5 s and resets when a pass delivers any. A timed-out delivery, a lost broker or a missing topic is backpressure too. The batch keeps its memory lease meanwhile. With acknowledgements on, ingest answers `503` instead and a Vector push is held for up to about 25 s, then answered `UNAVAILABLE` ([extractors](extractors.md#scaling-and-failure)).
+4. A record the transport rejects, and would reject again, goes to the DLQ. By default only Kafka's copy of its payload is cut, to 512 KiB or lower to fit `message.max.bytes`. A set `dlq.max_payload_bytes` cuts it on every backend.
 
-After the shutdown signal a held batch is still sent for up to 6 s. Then the tick ends with no checkpoint and restart fetches the rows again.
+After the shutdown signal, or a reload that stops the source, a held batch is re-sent for 6 s more once the send in flight returns. A scheduled source then ends its tick with no checkpoint and the next start fetches the rows again. A container's stdout line, or a record answered before delivery, is dropped and counted.
+
+In a source with several units, a unit gives the next one its turn once no output has taken a record of its batch for one interval. It fails for that tick, its position stays where it was and the next tick fetches the rows again.
 
 A transport failure that waiting won't clear (the transport closed, authorisation rejected) is not a dead letter. The tick aborts and the rows are fetched again.
 
@@ -152,15 +154,17 @@ A scalar, plain text or a binary row that isn't JSON goes out verbatim with no `
 
 ## Scaling and failure
 
-A dead letter counts once the DLQ confirms a backend holds it: on disk for the file backend, acked by the broker for Kafka. A DLQ write that is rejected or unconfirmed aborts the tick like a transport failure, so the checkpoint never passes a record nothing holds. In the default `cascade` mode a dead letter goes to the `dfe_fetcher_dlq` topic. It goes to the file spool when the output has no Kafka or the broker doesn't take it. A `dlq:` block without `kafka` sends each to `{topic}.dlq` instead.
+A dead letter counts once the DLQ confirms a backend holds it: on disk for the file backend, acked by the broker for Kafka. A DLQ write that is rejected or unconfirmed aborts the tick like a transport failure, so the checkpoint never passes a record nothing holds. In the default `cascade` mode a dead letter goes to the `dfe_fetcher_dlq` topic. It goes to the file spool when the output has no Kafka or the broker doesn't take it. A `dlq:` block that names no topic, routing or path keeps the fetcher's own, so dead letters still go to `dfe_fetcher_dlq`. `config-check` refuses a DLQ with no backend to write to.
 
 On Kubernetes the spool is an `emptyDir`, so its dead letters go when the pod does. Mount a volume at `dlq.file.path` to keep them.
 
+The spool's files take 1 GiB in all, or twice `dlq.file.max_bytes` where that is more. The oldest rotated files are deleted first, and any older than 30 days. `dlq.file.max_total_bytes`, or `max_files` together with `max_bytes`, sets another limit.
+
 A dead-letter file that can't open stops the start when it is the only backend. So does a DLQ config that doesn't parse.
 
-With no DLQ, a rejected record is dropped, because fetching it again would hold the source for ever. `pipeline_dead_letters_dropped_total{reason}` counts each: `transport_refused`, `too_large` for an oversize row and `unstampable` for a row enrichment rejected. An error line (one in 10 s) names the source, the topic and the record by its key or fetch time where it has one, never the content. A dead letter too big for any DLQ backend is dropped the same way. With `dlq.max_payload_bytes` unset, an entry for Kafka is cut to fit `message.max.bytes`.
+With no DLQ, a rejected record is dropped, because fetching it again would hold the source for ever. `pipeline_dead_letters_dropped_total{reason}` counts each: `transport_refused`, `too_large` for an oversize row and `unstampable` for a row enrichment rejected. An error line (one in 10 s) names the source, the topic and the record by its key or fetch time where it has one, never the content. A dead letter too big for any DLQ backend is dropped too, counted as `too_large` and logged at most every 5 s. With `dlq.max_payload_bytes` unset, an entry for Kafka is cut to 512 KiB or lower to fit `message.max.bytes`.
 
-Each intake reports its guarantee in `pipeline_delivery_guarantee{listener,guarantee,reason}`. A scheduled source and the ingest listener hold their cursor or answer until delivery, so over Kafka or gRPC they are `at_least_once`. A container's stdout is `best_effort`.
+Each intake reports its guarantee in `pipeline_delivery_guarantee{listener,guarantee,reason}`. A scheduled source holds its cursor until delivery, and the ingest and Vector listeners hold their answer unless their `acknowledgements.enabled` is `false`. A source or listener that holds is `at_least_once` over Kafka or gRPC. A listener that doesn't is `best_effort` (`reason="acks_disabled"`), as is a container's stdout.
 
 ## Key metrics
 

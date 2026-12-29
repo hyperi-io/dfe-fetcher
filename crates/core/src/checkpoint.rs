@@ -25,7 +25,7 @@ use futures_core::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use crate::Mark;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// Value stored for each cursor key.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -60,17 +60,27 @@ pub struct CursorValue {
 pub const CHECKPOINT_CURSOR_VERSION: u32 = 2;
 
 impl CursorValue {
-    /// The unit checkpoint this cursor carries, if it is a version-2 cursor with
-    /// a readable `api_cursor`. An unreadable value reads as no checkpoint: the
-    /// unit then starts over, which is the at-least-once side of the contract.
-    #[must_use]
-    pub fn checkpoint(&self) -> Option<CheckpointValue> {
+    /// The unit checkpoint this cursor carries, or `None` below version 2.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Cursor`], naming the key, when the stored checkpoint does
+    /// not decode.
+    pub fn checkpoint(&self) -> Result<Option<CheckpointValue>> {
         if self.version < CHECKPOINT_CURSOR_VERSION {
-            return None;
+            return Ok(None);
         }
         self.api_cursor
             .as_deref()
-            .and_then(|raw| serde_json::from_str(raw).ok())
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| {
+                Error::Cursor(format!(
+                    "the checkpoint of '{}' cannot be read: {e}. Put a good copy of its cursor \
+                     back, or delete it to start the unit over",
+                    self.cursor_key
+                ))
+            })
     }
 }
 
@@ -270,7 +280,7 @@ mod tests {
         let back: CursorValue = serde_json::from_str(&json).unwrap();
         assert_eq!(back, value);
         assert!(
-            back.checkpoint().is_none(),
+            back.checkpoint().unwrap().is_none(),
             "a v1 cursor carries no unit checkpoint"
         );
     }
@@ -383,7 +393,7 @@ mod tests {
         let raw: serde_json::Value = serde_json::from_str(api_cursor).unwrap();
         assert_eq!(raw["kind"], "keyset");
         assert_eq!(
-            cursor.checkpoint(),
+            cursor.checkpoint().unwrap(),
             Some(CheckpointValue::Keyset(vec![json!(7), json!("z")]))
         );
     }
@@ -403,7 +413,7 @@ mod tests {
         });
         let first = cp.cursor(at(101), 1).expect("the first item");
         assert!(
-            matches!(first.checkpoint(), Some(CheckpointValue::Item { ref key, .. }) if key == "first.jsonl")
+            matches!(first.checkpoint().unwrap(), Some(CheckpointValue::Item { ref key, .. }) if key == "first.jsonl")
         );
         cp.fold(Mark::Item {
             key: "second.jsonl".into(),
@@ -411,15 +421,15 @@ mod tests {
         });
         let second = cp.cursor(at(201), 2).expect("the second item");
         assert!(
-            matches!(second.checkpoint(), Some(CheckpointValue::Item { ref key, position }) if key == "second.jsonl" && position == at(200))
+            matches!(second.checkpoint().unwrap(), Some(CheckpointValue::Item { ref key, position }) if key == "second.jsonl" && position == at(200))
         );
         assert_eq!(second.last_fetch_records, 2);
     }
 
     #[test]
-    fn a_v2_cursor_with_unreadable_api_cursor_decodes_to_none_not_a_panic() {
+    fn a_v2_cursor_with_unreadable_api_cursor_is_an_error_naming_its_key() {
         let cursor = CursorValue {
-            cursor_key: "k".into(),
+            cursor_key: "inst.rest.dump".into(),
             last_fetch_end: at(1),
             last_fetch_records: 0,
             updated_at: at(1),
@@ -427,7 +437,8 @@ mod tests {
             units: std::collections::BTreeMap::new(),
             version: 2,
         };
-        assert!(cursor.checkpoint().is_none());
+        let refused = cursor.checkpoint().unwrap_err().to_string();
+        assert!(refused.contains("inst.rest.dump"), "{refused}");
     }
 
     #[test]

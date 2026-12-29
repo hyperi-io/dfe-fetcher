@@ -233,7 +233,7 @@ resource "azuread_application_password" "m365_fetcher_test" {
 }
 
 # =============================================================================
-# GCP -- Service account with Logs Viewer role
+# GCP -- Service account with Private Logs Viewer role
 # =============================================================================
 # Cost: Free (service accounts and Cloud Logging reads are free)
 
@@ -245,7 +245,7 @@ resource "google_service_account" "fetcher_test" {
 
 resource "google_project_iam_member" "logs_viewer" {
   project = var.gcp_project_id
-  role    = "roles/logging.viewer"
+  role    = "roles/logging.privateLogViewer"
   member  = "serviceAccount:${google_service_account.fetcher_test.email}"
 }
 

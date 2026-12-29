@@ -117,6 +117,8 @@ endpoints:
       query: "{{ key.kql }}"
       timespan: "{{ window.start }}/{{ window.end }}"
     rows: { decoder: json_at, at: "/tables", builder: columnar_table, content: json_verbatim }
+    # A query that ran in part answers 200 with some rows and an `error`.
+    fail_when: "has(body.error)"
     paginate: { strategy: none }
     construct:
       keyset: { from: "{{ vars.log_analytics_queries }}" }

@@ -1409,6 +1409,28 @@ async fn a_probe_fails_on_the_body_predicate_it_declares() {
     assert_eq!(fx.requests_to("/probe/status").len(), 2);
 }
 
+/// A page that `fail_when` refuses is reported with the text at `error.at`,
+/// else with the whole body, the members no predicate reads among them.
+#[tokio::test]
+async fn a_refused_page_is_reported_with_its_error_text_or_its_whole_body() {
+    let fx = common::start().await;
+    for (error, reported) in [
+        ("error: { at: /error }", r#"page: "invalid_auth""#),
+        (
+            "error: { at: /missing }",
+            r#"{"ok":false,"error":"invalid_auth"}"#,
+        ),
+        ("error: {}", r#"{"ok":false,"error":"invalid_auth"}"#),
+    ] {
+        let p = format!(
+            "{PLAIN}{error}\nendpoints:\n  - {{ unit: items, path: /probe/status, query: {{ fail: \"1\" }}, rows: {{ decoder: document }}, fail_when: \"body.ok == false\" }}\n"
+        );
+        let s = shape(&fx, &p, BEARER_INSTANCE);
+        let err = fetch(&s, "items", None).await.unwrap_err().to_string();
+        assert!(err.contains(reported), "{error}: {err}");
+    }
+}
+
 #[tokio::test]
 async fn a_disabled_unit_is_not_bound_and_an_unknown_one_is_refused_at_bind() {
     let fx = common::start().await;
@@ -3028,6 +3050,64 @@ async fn an_allow_hosts_entry_widens_the_unit_to_the_host_it_names() {
     }
 }
 
+/// A unit reads the window when a request names it, or when it lists objects
+/// and keeps no checkpoint to list from.
+#[tokio::test]
+async fn a_unit_reads_the_window_when_a_request_names_it_or_it_lists_without_a_checkpoint() {
+    let fx = common::start().await;
+    let p = r#"
+profile: s3
+base_url: "{{ vars.base_url }}/s3"
+auth:
+  accepts: [sigv4]
+  sigv4: { service: s3, region: ap-southeast-2 }
+window: { lookback: 1d, format: epoch_secs }
+endpoints:
+  - unit: windowed
+    path: events
+    query: { since: "{{ window.start }}" }
+  - unit: state
+    path: state
+  - unit: listed
+    lister: s3
+    path: logs
+    query: { list-type: 2 }
+    construct:
+      manifest:
+        item_request: { path: "logs/{{ item.path }}" }
+        rows: { decoder: ndjson }
+  - unit: marked
+    lister: s3
+    path: logs
+    query: { list-type: 2 }
+    construct:
+      manifest:
+        item_request: { path: "logs/{{ item.path }}" }
+        rows: { decoder: ndjson }
+        key: "{{ item.key }}"
+        position: "{{ item.last_modified }}"
+"#;
+    let s = shape(
+        &fx,
+        p,
+        "profile: x\ntopic: t\nauth: { mode: sigv4, access_key_id: AKIATEST, secret_access_key: sekrit }\n",
+    );
+    let reads: Vec<(&str, bool)> = s
+        .units()
+        .iter()
+        .map(|unit| (&*unit.name, s.reads_window(unit)))
+        .collect();
+    assert_eq!(
+        reads,
+        [
+            ("windowed", true),
+            ("state", false),
+            ("listed", true),
+            ("marked", false)
+        ]
+    );
+}
+
 /// The lister's listing path is rendered the same way, and the gate sits in
 /// front of the signer, so a bucket var that renders a whole URL on another
 /// host is refused before a SigV4 signature exists to send.
@@ -3197,6 +3277,9 @@ async fn lister_tick(
     (read, fold.value().cloned().or(checkpoint))
 }
 
+/// A lister unit over the fixture's multipart buckets.
+const MULTIPART_PROFILE: &str = "profile: s3\nbase_url: \"{{ vars.base_url }}/s3mp\"\nauth:\n  accepts: [sigv4]\n  sigv4: { service: s3, region: ap-southeast-2 }\nwindow: { lookback: 3650d }\nvars: { settle_secs: 60 }\nendpoints:\n  - unit: objects\n    lister: s3\n    path: \"{{ vars.bucket }}\"\n    query: { list-type: 2 }\n    construct:\n      manifest:\n        item_request: { path: \"{{ vars.bucket }}/{{ item.path }}\" }\n        rows: { decoder: ndjson }\n        key: \"{{ item.key }}\"\n        position: \"{{ item.last_modified }}\"\n";
+
 /// A multipart upload begun before a newer object and completed after it is
 /// listed with its start as `LastModified`, which sorts before a checkpoint
 /// the newer object moved past. The lister reads nothing at or after the
@@ -3206,7 +3289,6 @@ async fn lister_tick(
 #[tokio::test]
 async fn an_object_from_a_multipart_upload_is_read_not_skipped() {
     let fx = common::start().await;
-    let p = "profile: s3\nbase_url: \"{{ vars.base_url }}/s3mp\"\nauth:\n  accepts: [sigv4]\n  sigv4: { service: s3, region: ap-southeast-2 }\nwindow: { lookback: 3650d }\nvars: { settle_secs: 60 }\nendpoints:\n  - unit: objects\n    lister: s3\n    path: \"{{ vars.bucket }}\"\n    query: { list-type: 2 }\n    construct:\n      manifest:\n        item_request: { path: \"{{ vars.bucket }}/{{ item.path }}\" }\n        rows: { decoder: ndjson }\n        key: \"{{ item.key }}\"\n        position: \"{{ item.last_modified }}\"\n";
     for (bucket, ticks) in [
         ("held", vec![vec![], vec!["old.jsonl", "newer.jsonl"]]),
         (
@@ -3217,9 +3299,9 @@ async fn an_object_from_a_multipart_upload_is_read_not_skipped() {
         ("blank", vec![vec![], vec![], vec!["newer.jsonl"]]),
     ] {
         let p = if bucket == "blank" {
-            format!("{p}        max_items: 1\n")
+            format!("{MULTIPART_PROFILE}        max_items: 1\n")
         } else {
-            p.to_owned()
+            MULTIPART_PROFILE.to_owned()
         };
         let i = format!(
             "profile: x\ntopic: t\nauth: {{ mode: sigv4, access_key_id: AKIATEST, secret_access_key: sekrit }}\nvars: {{ bucket: {bucket} }}\n"
@@ -3237,6 +3319,10 @@ async fn an_object_from_a_multipart_upload_is_read_not_skipped() {
             let window = FetchWindow { start, end: now };
             let (read, next) = lister_tick(&s, Some(&window), checkpoint).await;
             assert_eq!(&read, want, "{bucket}: tick {n}");
+            if (bucket, n) == ("held", 0) {
+                let begun = "2026-05-21T10:00:00Z".parse().unwrap();
+                assert_eq!(s.held_from(&s.units()[0]), Some(begun));
+            }
             checkpoint = next;
         }
         assert_eq!(
@@ -3245,4 +3331,23 @@ async fn an_object_from_a_multipart_upload_is_read_not_skipped() {
             "{bucket}: the uploads are asked for before every listing"
         );
     }
+}
+
+/// A `settle_secs` that reaches past the earliest time stops there, and the
+/// tick completes.
+#[tokio::test]
+async fn a_settle_window_past_the_earliest_time_stops_there() {
+    let fx = common::start().await;
+    let i = format!(
+        "profile: x\ntopic: t\nauth: {{ mode: sigv4, access_key_id: AKIATEST, secret_access_key: sekrit }}\nvars: {{ bucket: refused, settle_secs: {} }}\n",
+        u64::MAX
+    );
+    let s = shape(&fx, MULTIPART_PROFILE, &i);
+    let now = chrono::Utc::now();
+    let window = FetchWindow {
+        start: now - chrono::Duration::days(3650),
+        end: now,
+    };
+    let (read, _) = lister_tick(&s, Some(&window), None).await;
+    assert_eq!(read, Vec::<String>::new());
 }

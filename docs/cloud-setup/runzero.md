@@ -138,7 +138,7 @@ sources:
       enabled: true
       topic: "runzero"                  # stores land on runzero-assets, runzero-services, ...
       interval_secs: 3600
-      # filter: 'record.alive == true'  # CEL over the enveloped row; hot-reloaded
+      # filter: 'record.alive == true'  # CEL over the enveloped row; hot-reloaded. A filtered record is gone, and so is one without the field
       auth:
         mode: bearer
         token: "vault:kv/data/runzero/self_hosted:export_token"   # the organisation's export token
@@ -179,9 +179,9 @@ Scalar fields follow the `DFE_FETCHER_SOURCES__REST__<ID>__<FIELD>` pattern
 (double underscores, nested keys joined the same way):
 
 ```bash
-DFE_FETCHER_SOURCES__REST__RUNZERO_SELF_HOSTED__ENABLED="true"
-DFE_FETCHER_SOURCES__REST__RUNZERO_SELF_HOSTED__AUTH__TOKEN="env:RUNZERO_EXPORT_TOKEN"
-DFE_FETCHER_SOURCES__REST__RUNZERO_SELF_HOSTED__VARS__BASE_URL="https://runzero.example.internal/api/v1.0"
+export DFE_FETCHER_SOURCES__REST__RUNZERO_SELF_HOSTED__ENABLED="true"
+export DFE_FETCHER_SOURCES__REST__RUNZERO_SELF_HOSTED__AUTH__TOKEN="env:RUNZERO_EXPORT_TOKEN"
+export DFE_FETCHER_SOURCES__REST__RUNZERO_SELF_HOSTED__VARS__BASE_URL="https://runzero.example.internal/api/v1.0"
 ```
 
 Define the instance in the config file and inject only the credential through

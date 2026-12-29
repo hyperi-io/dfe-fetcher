@@ -311,7 +311,7 @@ async fn a_mongodb_change_stream_tail_resumes_from_the_committed_token_across_a_
         .unwrap()
         .expect("an idle tick commits the stream's post-batch token");
     assert!(
-        matches!(idle.checkpoint(), Some(CheckpointValue::Keyset(ref t)) if t.len() == 1),
+        matches!(idle.checkpoint().unwrap(), Some(CheckpointValue::Keyset(ref t)) if t.len() == 1),
         "{idle:?}"
     );
 
@@ -357,7 +357,7 @@ async fn a_mongodb_change_stream_tail_resumes_from_the_committed_token_across_a_
         .await
         .unwrap()
         .expect("committed after the acks");
-    let Some(CheckpointValue::Keyset(token)) = cursor.checkpoint() else {
+    let Some(CheckpointValue::Keyset(token)) = cursor.checkpoint().unwrap() else {
         panic!("a keyset checkpoint holding the resume token");
     };
     assert_eq!(token.len(), 1);
@@ -457,6 +457,71 @@ async fn a_mongodb_change_stream_tail_resumes_from_the_committed_token_across_a_
     );
 }
 
+/// The first tick of a change stream stores where the stream opened and takes
+/// no event, so every write from then on arrives at the ticks after it.
+#[tokio::test]
+async fn a_first_change_stream_tick_stores_its_token_before_it_reads_an_event() {
+    let Some(db) = common::acquire_mongo("db-mongo-first-token", true).await else {
+        return;
+    };
+    let uri = common::mongo_uri(&db, true);
+    let database = common::mongo_database("db-mongo-first-token");
+    let yaml = instance_yaml(
+        &uri,
+        &database,
+        "  - { unit: changes, shape: tail, limit: 20, max_pages_per_tick: 1, mongodb: { database: inventory, collection: hosts } }\n",
+    );
+    let h = harness(&yaml);
+    let instance: DbInstance =
+        scalo::yaml::from_str(&yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
+    let (_dir, store) = file_store();
+    let shape = DbShape::from_instance(&instance, "inv", &Counting::new().as_lease()).unwrap();
+    let tail = driver(&h, shape, Some(Arc::clone(&store)));
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let coll = collection(&uri, &database).await;
+    coll.insert_one(doc! { "probe": 0 }).await.expect("insert");
+    let writer = tokio::spawn({
+        let stop = Arc::clone(&stop);
+        async move {
+            let mut last = 0_u32;
+            while !stop.load(Ordering::SeqCst) {
+                last += 1;
+                coll.insert_one(doc! { "probe": last })
+                    .await
+                    .expect("probe insert");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            last
+        }
+    });
+    let first = tail.run_tick(None).await.expect("first tick").rows;
+    let stored = store.get("inst.inv.changes").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    stop.store(true, Ordering::SeqCst);
+    let last = writer.await.unwrap();
+    assert_eq!(first, 0, "no event is read before the token is stored");
+    assert!(
+        stored.is_some_and(
+            |c| matches!(c.checkpoint(), Ok(Some(CheckpointValue::Keyset(t))) if t.len() == 1)
+        ),
+        "the first tick stores the stream's token"
+    );
+
+    while tail.run_tick(None).await.expect("later tick").rows > 0 {}
+    let probes: Vec<u64> = landed(&h.transport)
+        .await
+        .iter()
+        .map(|(_, v)| v["fullDocument"]["probe"].as_u64().expect("a probe"))
+        .collect();
+    let from = *probes.first().expect("the writes after the open arrive");
+    assert_eq!(
+        probes,
+        (from..=u64::from(last)).collect::<Vec<_>>(),
+        "every write after the open arrives once"
+    );
+}
+
 /// An idle tick commits the stream's post-batch resume token, so a write made
 /// while no stream was open is seen by the next tick.
 ///
@@ -489,7 +554,7 @@ async fn an_idle_change_stream_tick_commits_a_token_that_still_sees_later_writes
         .await
         .unwrap()
         .expect("an idle tick commits the post-batch token");
-    let Some(CheckpointValue::Keyset(token)) = idle.checkpoint() else {
+    let Some(CheckpointValue::Keyset(token)) = idle.checkpoint().unwrap() else {
         panic!("a keyset checkpoint holding the resume token");
     };
     assert_eq!(token.len(), 1);
@@ -566,7 +631,7 @@ async fn a_mongodb_keyset_tail_follows_id_on_a_standalone_server_across_a_restar
         .await
         .unwrap()
         .expect("committed after the acks");
-    let Some(CheckpointValue::Keyset(id)) = cursor.checkpoint() else {
+    let Some(CheckpointValue::Keyset(id)) = cursor.checkpoint().unwrap() else {
         panic!("a keyset checkpoint holding the `_id`");
     };
     assert!(

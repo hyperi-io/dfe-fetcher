@@ -75,7 +75,8 @@ If the predefined logging roles are too broad, a custom role needs at least:
 ```text
 logging.logEntries.list
 logging.logs.list
-logging.views.access      # required to read Data Access (private) logs
+logging.privateLogEntries.list   # Data Access (private) logs
+logging.views.access
 ```
 
 ## Source-Side Setup
@@ -84,8 +85,8 @@ logging.views.access      # required to read Data Access (private) logs
 
 The test infrastructure lives in
 [`infra/test/main.tf`](../../infra/test/main.tf) (GCP section). It creates a
-service account, binds `roles/logging.viewer` on the project, and emits a JSON
-key.
+service account, binds `roles/logging.privateLogViewer` on the project, and emits
+a JSON key.
 
 ```bash
 cd infra/test
@@ -97,17 +98,7 @@ tofu apply
 tofu output -json | python3 gen-env.py > ../../.env
 ```
 
-The provided module grants `roles/logging.viewer` and nothing else. To read Data Access
-logs, raise the binding to `roles/logging.privateLogViewer`:
-
-```hcl
-resource "google_project_iam_member" "private_logs_viewer" {
-  project = var.gcp_project_id
-  role    = "roles/logging.privateLogViewer"
-  member  = "serviceAccount:${google_service_account.fetcher_test.email}"
-}
-```
-
+The module's one role covers every logging-backed service, Data Access logs included.
 For SCC, add an organisation-level binding:
 
 ```hcl
@@ -208,7 +199,7 @@ sources:
         config:
           organization_id: "123456789"
     topic: "gcp"
-    # filter: 'severity != "INFO"'   # CEL, hot-reloaded
+    # filter: 'severity != "INFO"'   # CEL, hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
 Recognised top-level fields: `enabled`, `project_id`, `service_account_key`,
@@ -223,9 +214,9 @@ Logging and the Security Command Center hosts at one URL.
 Pattern: `DFE_FETCHER_SOURCES__GCP__<FIELD>` (double underscores).
 
 ```bash
-DFE_FETCHER_SOURCES__GCP__ENABLED="true"
-DFE_FETCHER_SOURCES__GCP__PROJECT_ID="your-project-id"
-DFE_FETCHER_SOURCES__GCP__SERVICE_ACCOUNT_KEY="/etc/gcp/sa-key.json"
+export DFE_FETCHER_SOURCES__GCP__ENABLED="true"
+export DFE_FETCHER_SOURCES__GCP__PROJECT_ID="your-project-id"
+export DFE_FETCHER_SOURCES__GCP__SERVICE_ACCOUNT_KEY="/etc/gcp/sa-key.json"
 ```
 
 `service_account_key` takes the key JSON itself as well as the path of its file: a value that opens with `{` is the key. So a Kubernetes Secret entry holding the contents of `sa-key.json`, set as `DFE_FETCHER_SOURCES__GCP__SERVICE_ACCOUNT_KEY` through the chart's `extraEnv`, works without a mounted file. The chart side is under [Credentials in Kubernetes](README.md#credentials-in-kubernetes).

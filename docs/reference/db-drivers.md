@@ -10,13 +10,7 @@
 
 Status: stable. What each engine is tested against, and what is not, is under [What is proven where](#what-is-proven-where).
 
-A `sources.db` instance names an engine, and the engine decides what has to
-be in the image: `odbc` speaks to any SQL engine through unixODBC and that
-engine's ODBC driver, `clickhouse`, `mongodb` and `hana` are pure Rust clients
-with nothing to install. [The matrix](#the-matrix) has each engine's driver, its licence
-and whether the image ships it. [Connecting and tailing](#connecting-and-tailing) has the
-connection form, the tail key and what the tail commits. The grammar every row shares (`stores`, `batch`, `filter`, `accumulate`) is
-annotated in `config.example.yaml`. The code is `crates/db/src/`.
+A `sources.db` instance names an engine, and the engine decides what has to be in the image: `odbc` speaks to any SQL engine through unixODBC and that engine's ODBC driver, `clickhouse`, `mongodb` and `hana` are pure Rust clients with nothing to install. [The matrix](#the-matrix) has each engine's driver, its licence and whether the image ships it. [Connecting and tailing](#connecting-and-tailing) has the connection form, the tail key and what the tail commits. The grammar every row shares (`stores`, `batch`, `filter`, `accumulate`) is annotated in `config.example.yaml`. The code is `crates/db/src/`.
 
 ## What the image ships
 
@@ -92,8 +86,15 @@ DynamoDB, the Cosmos DB SQL API, Elasticsearch and OpenSearch are not `sources.d
 | MongoDB, Atlas, and the MongoDB wire (DocumentDB, Cosmos DB for MongoDB) | `mongodb://user:password@host:27017/?authSource=admin`, or `mongodb+srv://...` for Atlas | Change stream (the default): none, the server orders events, but the deployment must be a replica set. Keyset: `_id` | Change stream: the resume token of the last acknowledged event. Keyset: the `_id` of the last acknowledged document |
 | SAP HANA, HANA Cloud, HANA Express | `hdbsqls://user:password@host:443?use_mozillas_root_certificates` for HANA Cloud, `hdbsql://user:password@host:39017` plain. Percent-encode `@ : / ? # %` in the user name and password | NOT NULL columns. A plain name folds to UPPER case, `"Name"` keeps its case | Key tuple of the last acknowledged row |
 
+A tail key must also be unique across the query's result, as one column or several together (MongoDB's `_id` already is). The next page or tick starts strictly after the last key, so rows that share it and fall past the end of a page are skipped.
+
 The driver name in a connection string is whatever `odbcinst -q -d` lists on
 the host. The names above are the packages' defaults.
+
+`read_timeout_secs` on an instance fails a read once the server has sent
+nothing for that many seconds. Unset, ClickHouse takes 600 and ODBC has no
+limit, because a driver may reject the setting. On ODBC it covers the wait for
+the query to answer. MongoDB and SAP HANA instances reject it.
 
 ## Authentication
 
@@ -178,14 +179,14 @@ The driver takes no credential. Mount the database file.
 ### SAP HANA
 
 - User and password go in the URL. The driver authenticates with SCRAM-SHA-256 or SCRAM-PBKDF2-SHA256.
-- TLS is `hdbsqls://` with `use_mozillas_root_certificates` (HANA Cloud), `tls_certificate_dir=<dir>` or `tls_certificate_env=<variable>`. Mount the CA certificates for the last two.
+- TLS is `hdbsqls://` with `use_mozillas_root_certificates` (HANA Cloud), `tls_certificate_dir=<dir>` or `tls_certificate_env=<variable>`. Mount the CA certificates for the last two. `insecure_omit_server_certificate_check` is rejected.
 - SAML, JWT, X.509 client certificates and Kerberos aren't possible, because the driver has no method for them.
 
 ### MongoDB
 
 - SCRAM: `authMechanism=SCRAM-SHA-256` or `SCRAM-SHA-1`, with `authSource`. This is the on-premise form.
 - Workload identity: `authMechanism=MONGODB-OIDC` with `authMechanismProperties=ENVIRONMENT:k8s`, `azure` or `gcp`, the latter two with `TOKEN_RESOURCE`. The driver mints the token itself. Kubernetes mounts the service-account token of the `k8s` form.
-- `MONGODB-AWS` and `GSSAPI` are rejected, because this binary doesn't enable their driver features. So is `MONGODB-OIDC` with no `ENVIRONMENT`, which needs a token callback. A literal connection string is rejected at load and a `vault:` or other spec at connect.
+- `MONGODB-AWS` and `GSSAPI` are rejected, because this binary doesn't enable their driver features. So are `MONGODB-CR` and `MONGODB-OIDC` with no `ENVIRONMENT`, which needs a token callback, and `tlsInsecure`, `tlsAllowInvalidCertificates` or `tlsAllowInvalidHostnames` set to `true` (trust the CA with `tlsCAFile`). A literal connection string is rejected at load and a `vault:` or other spec at connect.
 - `MONGODB-X509` is unproven here. The driver documents it through a programmatic credential, not the URI.
 
 ### Forms that need a token minted per connection
@@ -233,30 +234,13 @@ and the unit tests there pin each of these:
   key the operator delimited is written as given, and its bare name
   is what the row JSON is read under.
 - Case. A plain (undelimited) key is written as given and the engine folds
-  it: PostgreSQL to lower case, Oracle and Snowflake to upper, the rest keep
+  it: PostgreSQL to lower case, Oracle, Snowflake and HANA to upper, the rest keep
   it. The row JSON has the column under the folded name, which is where
   the tail reads its checkpoint value. Write a case-sensitive column
   delimited.
-- HANA timestamps. A `TIMESTAMP`, `SECONDDATE`, `DATE` or `TIME` lands as ISO text
-  with no zone (`2026-11-20T01:02:03.1234567`), because HANA stores none. The
-  checkpoint binds it back as `CAST(? AS TIMESTAMP)` with a space for the `T`.
-- HANA keys and large objects. A nullable key is rejected at the first tail.
-  `SYS.AUDIT_LOG` has no NOT NULL column and no unique id, so
-  `config.example.yaml` coalesces its keys and ends them in a hash. The key columns' types come from the query's own result metadata, and each
-  bound value is parsed by the prepared statement's parameter descriptor,
-  because the driver rejects an `INT` parameter given a `BIGINT`. `DECIMAL`
-  lands as a number when 15 digits hold it exactly and as text otherwise, so a
-  `DECIMAL` key beyond that is better written as an integer or a string in the
-  query. An NCLOB, CLOB or BLOB is read in full and held to `batch.max_text_bytes`
-  or `batch.max_binary_bytes`.
-- HANA round trips. The driver fetches by rows. The first round trip
-  fetches one row. Each later one is sized from the width of the recent rows to
-  about `batch.max_bytes`, capped at `batch.max_rows` and at twice the round
-  trip before. A second cap holds whatever the rows look like: `batch.max_bytes`
-  over the widest row the declared column types allow, with a string held to
-  `batch.max_text_bytes` and a binary to `batch.max_binary_bytes`. A table with a
-  wide declared column therefore fetches few rows a round trip. The rows of a
-  round trip sit outside the memory lease.
+- HANA timestamps. A `TIMESTAMP`, `SECONDDATE`, `DATE` or `TIME` lands as ISO text with no zone (`2026-11-20T01:02:03.1234567`), because HANA stores none. The checkpoint binds it back as `CAST(? AS TIMESTAMP)` with a space for the `T`.
+- HANA keys and large objects. A nullable key is rejected at the first tail. `SYS.AUDIT_LOG` has no NOT NULL column and no unique id, so `config.example.yaml` coalesces its keys and ends them in a hash. The key columns' types come from the query's own result metadata, and each bound value is parsed by the prepared statement's parameter descriptor, because the driver rejects an `INT` parameter given a `BIGINT`. A `DECIMAL` lands as a number when its text is a 64-bit integer or 15 digits hold it exactly, and as text otherwise, so a `DECIMAL` key that lands as text is better written as an integer or a string in the query. An NCLOB, CLOB or BLOB is read in full and held to `batch.max_text_bytes` or `batch.max_binary_bytes`.
+- HANA round trips. The driver fetches by rows. The first round trip fetches one row. Each later one is sized from the width of the recent rows to about `batch.max_bytes`, capped at `batch.max_rows` and at twice the round trip before. A second cap holds whatever the rows look like: `batch.max_bytes` over the widest row the declared column types allow, with a string held to `batch.max_text_bytes` and a binary to `batch.max_binary_bytes`. A table with a wide declared column therefore fetches few rows a round trip. The rows of a round trip sit outside the memory lease.
 - Timestamps. Every other engine reports timestamps as RFC 3339 UTC (the session
   is pinned to UTC on PostgreSQL and MariaDB) and the checkpoint binds that
   text back. ClickHouse's parameter parser takes the ISO form without the
@@ -271,18 +255,21 @@ batch, under the cursor key `{instance}.{connection}.{unit}` in the cursor
 store. The next tick binds the committed values back: as the keyset
 predicate's parameters on a SQL engine, as `start_after` on a MongoDB change
 stream, as `_id > value` on a MongoDB keyset. A tick that fails commits
-nothing and re-fetches from the previous checkpoint, so a row is never lost
-and may be seen twice after an aborted tick.
+nothing and re-fetches from the previous checkpoint, so no row with a unique key
+is lost, and one may be seen twice after an aborted tick.
 
 A change stream sees every
-insert, update, replace and delete as an event with the current document. A
+insert, update, replace and delete as an event. A delete has its `documentKey` and no document, and the others have the current document. A
 keyset tail, on any engine, sees rows with a key that sorts after the checkpoint,
-which is inserts and nothing else unless the key is a change timestamp.
+which is inserts and nothing else unless the key starts with a change timestamp.
 
 One tick reads pages of `limit` rows, each resuming past the last row of the
 page before, and ends on the first short page or at `max_pages_per_tick`: a
 store that is behind catches up over several ticks instead of holding one
 open, and `dfe_fetcher_tail_pages_full_total` counts the pages that came back full.
+
+A change stream's first tick stores the token the stream opened at and takes no
+event. The next tick reads on from there.
 
 A change stream that saw no event still commits. The tick ends with the
 stream's post-batch resume token, so an idle collection doesn't leave the

@@ -1,6 +1,6 @@
 // Project:   dfe-fetcher
 // File:      crates/core/src/lib.rs
-// Purpose:   I/O-free core of the source framework
+// Purpose:   Shared core of the source framework
 // Language:  Rust
 //
 // License:   BUSL-1.1
@@ -9,11 +9,12 @@
 //! Core of the dfe-fetcher source framework.
 //!
 //! Every source is a shape that turns a tick into a lazily pulled stream of
-//! [`Row`]s. This crate holds what every shape and the driver share and nothing
-//! that does I/O: the row and checkpoint types, the [`RowSource`] trait, the
-//! [`batch::Batcher`], the compiled per-row [`rules::RowRules`], the snapshot
-//! [`envelope`] and the [`checkpoint`] contract. HTTP, databases, files and
-//! transports live in the sibling crates; the app crate wires them together.
+//! [`Row`]s. This crate holds what every shape and the driver share: the row and
+//! checkpoint types, the [`RowSource`] trait, the [`batch::Batcher`], the
+//! compiled per-row [`rules::RowRules`], the snapshot [`envelope`] and the
+//! [`checkpoint`] contract. Its one I/O is a [`secret::Secret`] read from a file
+//! or a vault. HTTP, databases, files and transports live in the sibling crates;
+//! the app crate wires them together.
 //!
 //! The crate depends on tokio for its clock types (the batcher window is
 //! testable under `tokio::time::pause`) and its once-cell, and never spawns
@@ -361,9 +362,10 @@ impl TickReport {
 ///
 /// # Errors
 ///
-/// `rows` yields `Err` for a page, decode or provider failure; the driver then
-/// aborts the tick without a checkpoint. `probe` returns `Err` when credentials
-/// cannot be resolved or the provider is unreachable.
+/// `rows` yields `Err` for a page, decode or provider failure, which fails the
+/// unit: an item already acknowledged keeps its checkpoint, and the tick goes on
+/// to the next unit. `probe` returns `Err` when credentials cannot be resolved or
+/// the provider is unreachable.
 pub trait RowSource: Send + Sync {
     /// Source name for logs and the maturity warning.
     fn name(&self) -> &str;
@@ -386,6 +388,20 @@ pub trait RowSource: Send + Sync {
     /// driver widens the window once, before any split under a page ceiling.
     fn window_overlap(&self) -> std::time::Duration {
         std::time::Duration::ZERO
+    }
+
+    /// Whether `unit` reads the scheduler's window. One that does not reads the
+    /// provider's current state, or from a checkpoint of its own.
+    fn reads_window(&self, unit: &UnitSpec) -> bool {
+        let _ = unit;
+        true
+    }
+
+    /// The oldest time the last read of `unit` can have left a record behind,
+    /// for a listing that stops short of an upload in progress.
+    fn held_from(&self, unit: &UnitSpec) -> Option<DateTime<Utc>> {
+        let _ = unit;
+        None
     }
 
     /// How far back the provider still serves the records of `unit`, when it

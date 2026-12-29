@@ -147,11 +147,22 @@ async fn each_module_is_one_row_folding_its_versions_info_documents() {
     mount_info(&server, "golang.org/x/text", "v0.4.0").await;
     mount_list(&server, "github.com/hyperi-io/dfe", &["v1.0.0"]).await;
     mount_info(&server, "github.com/hyperi-io/dfe", "v1.0.0").await;
+    // The proxy case-encodes the paths it serves and nothing in its answers.
+    mount_list(&server, "github.com/!burnt!sushi/toml", &["v1.0.0-RC1"]).await;
+    Mock::given(method("GET"))
+        .and(path("/github.com/!burnt!sushi/toml/@v/v1.0.0-!r!c1.info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(info("v1.0.0-RC1")))
+        .mount(&server)
+        .await;
 
     let (outcome, rows) = run(
         config(modules_config(
             &server,
-            &["golang.org/x/text", "github.com/hyperi-io/dfe"],
+            &[
+                "golang.org/x/text",
+                "github.com/hyperi-io/dfe",
+                "github.com/BurntSushi/toml",
+            ],
         )),
         None,
     )
@@ -166,6 +177,8 @@ async fn each_module_is_one_row_folding_its_versions_info_documents() {
             "/golang.org/x/text/@v/v0.4.0.info",
             "/github.com/hyperi-io/dfe/@v/list",
             "/github.com/hyperi-io/dfe/@v/v1.0.0.info",
+            "/github.com/!burnt!sushi/toml/@v/list",
+            "/github.com/!burnt!sushi/toml/@v/v1.0.0-!r!c1.info",
         ],
         "each module's list, then its versions in list order, then the next module"
     );
@@ -177,10 +190,11 @@ async fn each_module_is_one_row_folding_its_versions_info_documents() {
         );
     }
 
-    assert_eq!(rows.len(), 2, "one row per module: {rows:?}");
+    assert_eq!(rows.len(), 3, "one row per module: {rows:?}");
     for (row, expected) in rows.iter().zip([
         module_row("golang.org/x/text", &["v0.3.0", "v0.4.0"]),
         module_row("github.com/hyperi-io/dfe", &["v1.0.0"]),
+        module_row("github.com/BurntSushi/toml", &["v1.0.0-RC1"]),
     ]) {
         assert_eq!(row.topic, "go_modules_land");
         let e = enriched(row);

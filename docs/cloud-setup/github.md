@@ -45,7 +45,7 @@ ends the tick, and a tick that fails doesn't advance the fetch window.
 - A note on token types: the classic PAT path (`read:audit_log`) is the
   reliable, documented path for both endpoints. Fine-grained PAT and
   GitHub App support for the audit-log list endpoint exists but has been
-  inconsistent in practice - prefer a classic PAT unless your org policy
+  inconsistent - prefer a classic PAT unless your org policy
   blocks them. Fine-grained PATs are NOT supported for the audit-log
   streaming endpoints (dfe-fetcher doesn't use those. It uses the list
   endpoint).
@@ -129,16 +129,16 @@ sources:
         config:
           include: "all"            # all | web | git
     topic: "github"
-    # filter: 'action != "git.clone"'   # CEL, hot-reloaded
+    # filter: 'action != "git.clone"'   # CEL, hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
 Pattern is `DFE_FETCHER_SOURCES__GITHUB__<FIELD>` (double underscores).
 
 ```bash
-DFE_FETCHER_SOURCES__GITHUB__ENABLED="true"
-DFE_FETCHER_SOURCES__GITHUB__ORG="your-github-org"
-# or: DFE_FETCHER_SOURCES__GITHUB__ENTERPRISE="your-enterprise-slug"
-DFE_FETCHER_SOURCES__GITHUB__TOKEN="ghp_your_token_here"
+export DFE_FETCHER_SOURCES__GITHUB__ENABLED="true"
+export DFE_FETCHER_SOURCES__GITHUB__ORG="your-github-org"
+# or: export DFE_FETCHER_SOURCES__GITHUB__ENTERPRISE="your-enterprise-slug"
+export DFE_FETCHER_SOURCES__GITHUB__TOKEN="ghp_your_token_here"
 ```
 
 Keep the token out of the config file with `credential_secret`, which

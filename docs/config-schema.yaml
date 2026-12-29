@@ -10,6 +10,8 @@ description: |-
   refused and the running config kept, and an intake that cannot start on its
   new settings goes back to its last working ones, or stays stopped when its
   token, `allow_unauthenticated`, `allow_insecure_transport` or TLS changed.
+  While a reloaded `ingest.auth_token` does not resolve, a listener that had a
+  token keeps running on it and one that had none is stopped.
   Not every setting takes effect without a restart.
 
   **Hot-reloaded:**
@@ -43,6 +45,8 @@ description: |-
   - `config_reload_secs` -- the reloader's own intervals are set at startup
   - `rest_client.*` -- the REST client and credential exchange client are
     built at startup
+  - `scaling.*` -- scaling pressure is built at startup
+  - `version_check.*` -- the check is set up at startup
 type: object
 properties:
   scheduler:
@@ -211,7 +215,7 @@ properties:
       topic_suffix: _land
       sasl: null
       tls:
-        enabled: false
+        enabled: null
         profile: cnsa2
         exception: null
         trust: native
@@ -342,13 +346,10 @@ properties:
       window_ms: 1000
       in_flight: 1000
   oversize:
-    description: |-
-      When a framework row is too large to send, and how much of it the
-      dead-letter copy keeps.
+    description: When a framework row is too large to send.
     $ref: "#/$defs/OversizePolicy"
     default:
       max_record_bytes: 921600
-      max_dlq_bytes: 65536
   self_regulation:
     description: |-
       The memory-pressure brake on framework sources: when the memory guard
@@ -4352,7 +4353,7 @@ $defs:
         minimum: 0
         default: null
       rate:
-        description: Rate limit of every endpoint that sets none.
+        description: One rate limit shared by every endpoint that sets none.
         anyOf:
         - $ref: "#/$defs/RateSpec"
         - type: "null"
@@ -4480,9 +4481,10 @@ $defs:
           What the rows are made of, `json`, `json_verbatim` (its string fields
           are never unwrapped) or `binary`, as a template rendered
           once when the unit is bound (so a builder whose output a var decides
-          can say `{{ vars.output_format == 'otlp' ? 'binary' : 'json' }}`); a
-          binary row is emitted verbatim, never enriched, filtered, routed or
-          unwrapped, and a dump unit cannot be binary.
+          can say `{{ vars.output_format == 'otlp' ? 'binary' : 'json' }}`). A
+          binary row is never filtered, routed or unwrapped, and is emitted
+          verbatim unless it holds JSON, which is enriched or refused as a `json`
+          row is. A dump unit cannot be binary.
         type: string
         default: json
     additionalProperties: false
@@ -4967,13 +4969,13 @@ $defs:
       type: string
       const: request_path
   RateSpec:
-    description: The provider's documented rate limit for one unit's requests.
+    description: The provider's documented rate limit.
     type: object
     properties:
       requests_per_sec:
         description: |-
-          Requests a second this unit may send; a fraction expresses a limit
-          slower than one a second.
+          Requests a second, shared by the units on the one rate; a fraction
+          expresses a limit slower than one a second.
         type: number
         format: double
     additionalProperties: false
@@ -5227,7 +5229,7 @@ $defs:
     type: object
     properties:
       status:
-        description: The status the refusal carries.
+        description: The 4xx or 5xx status the refusal carries.
         type: integer
         format: uint16
         minimum: 0
@@ -5456,6 +5458,13 @@ $defs:
         description: Path template appended to `base_url`; the defaults' when unset.
         type: string
         default: ""
+      escape_path_case:
+        description: |-
+          Write each capital letter a template renders into `path`, or into a
+          manifest's `item_request.path`, as `!` and the small letter, the form
+          a Go module proxy takes.
+        type: boolean
+        default: false
       query:
         description: Query parameter templates; an empty rendering is omitted.
         type: object
@@ -5508,8 +5517,8 @@ $defs:
       rate:
         description: |-
           The provider's rate limit for this unit's requests, held to across
-          its pages, window steps and ticks; the defaults' when unset, and
-          unpaced when neither sets one.
+          its pages, window steps and ticks. When unset the unit shares the
+          defaults' rate, and is unpaced when neither sets one.
         anyOf:
         - $ref: "#/$defs/RateSpec"
         - type: "null"
@@ -5980,6 +5989,18 @@ $defs:
           and the rows would cross the network in the clear.
         type: boolean
         default: false
+      read_timeout_secs:
+        description: |-
+          `clickhouse` and `odbc` only: how many seconds a server may send nothing
+          before the read fails. Unset, `clickhouse` waits 600 seconds and `odbc`
+          without limit. `odbc` sets it as the driver's query timeout, which some
+          drivers don't support.
+        type:
+        - integer
+        - "null"
+        format: uint64
+        minimum: 0
+        default: null
       interval_secs:
         description: Fetch interval; the scheduler default when unset.
         type:
@@ -6538,9 +6559,13 @@ $defs:
           Globs of the files to read. A symbolic link that leads to nothing or out
           of the directory a glob starts in is skipped, and `**` enters no linked
           folder. A `lost+found` at the root of a volume is skipped while it can't
-          be read. Anything else a glob reaches and can't read fails the tick. A
-          file is missed only when it lands after the listing with the change time
-          of the last file read and a path that sorts before it.
+          be read. Anything else a glob reaches and can't read fails the tick, and
+          so does an absent folder a glob starts in. A tick reads only files
+          changed before its listing started, by this host's clock. Move files
+          into these folders one at a time: a folder moved in keeps its files'
+          change times, so those older than the last file read are never read.
+          A file that lands after the listing started is missed when it has the
+          change time of the last file read and a path that sorts before it.
         type: array
         items:
           type: string
@@ -6941,7 +6966,8 @@ $defs:
           TLS for every listener of this section, as every scalo listener reads
           it. `client_auth: required` is the one way a listener checks who is
           pushing. Unset, the listeners serve plaintext, which production refuses
-          off loopback without `allow_insecure_transport`.
+          off loopback without `allow_insecure_transport`. This build reads
+          `vault:`, `env:` and `file:` specs here and refuses `aws:` ones.
         anyOf:
         - $ref: "#/$defs/ServerTlsConfig"
         - type: "null"
@@ -7259,7 +7285,7 @@ $defs:
         description: TLS configuration.
         $ref: "#/$defs/KafkaTlsConfig"
         default:
-          enabled: false
+          enabled: null
           profile: cnsa2
           exception: null
           trust: native
@@ -7346,9 +7372,13 @@ $defs:
     type: object
     properties:
       enabled:
-        description: Enable TLS for Kafka.
-        type: boolean
-        default: false
+        description: |-
+          Enable TLS for Kafka. Off when unset, which a CA, client certificate or
+          pin beside it does not allow.
+        type:
+        - boolean
+        - "null"
+        default: null
       profile:
         description: |-
           `cnsa2` (default), `cnsa2-strict`, or `public-web` for an HTTP client
@@ -9023,7 +9053,7 @@ $defs:
         description: |-
           The widest span one tick fetches, in hours, and the lookback when no
           cursor exists -- a source further behind than this drains a span per
-          tick, floored at the time from one tick to the next.
+          tick, floored at the time from one tick to the next. At most 876000.
         type: integer
         format: uint64
         minimum: 0
@@ -9095,7 +9125,7 @@ $defs:
         type: boolean
         default: false
   OversizePolicy:
-    description: When a row is too large to send, and how much of it the dead-letter copy keeps.
+    description: When a row is too large to send.
     type: object
     properties:
       max_record_bytes:
@@ -9106,12 +9136,6 @@ $defs:
         format: uint
         minimum: 0
         default: 921600
-      max_dlq_bytes:
-        description: How many leading bytes of an oversize row the dead-letter copy keeps.
-        type: integer
-        format: uint
-        minimum: 0
-        default: 65536
     additionalProperties: false
   SelfRegulationConfig:
     description: |-
@@ -9137,11 +9161,12 @@ $defs:
         default: 0.65
       max_hold_secs:
         description: |-
-          Longest one pause lasts: memory the pause itself cannot release (a
-          pumped cursor, a file chunk, an open row) may hold the ratio above
-          `resume_below` for ever, so after this many seconds the source flushes
-          what it holds and polls on; `self_regulation_inbound_paused` is the
-          signal an alert watches for a pause that keeps recurring.
+          Longest one pause lasts, above 0 while `enabled`: the source flushes
+          what it holds, waits up to this many seconds for the ratio to fall, then
+          polls on, because memory the pause itself cannot release (a pumped
+          cursor, a file chunk, an open row) may hold it above `resume_below` for
+          ever. `self_regulation_inbound_paused` is the signal an alert watches for
+          a pause that keeps recurring.
         type: integer
         format: uint64
         minimum: 0

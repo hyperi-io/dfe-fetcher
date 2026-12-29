@@ -114,7 +114,7 @@ sources:
           filter: 'eventType eq "user.session.start"'   # optional SCIM filter expression
           limit: 100                                    # per-page, max 1000
     topic: "okta"
-    # filter: 'eventType != "user.session.access_token"'   # CEL, hot-reloaded
+    # filter: 'eventType != "user.session.access_token"'   # CEL, hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
 For an access token someone else mints, set `use_ssws_header: false` and supply it as `token` (preferably via `credential_secret`). The fetcher reads that token once and holds it for the life of the source. An expired token isn't replaced until the block's settings change or the fetcher restarts. The service app below renews its token itself.
@@ -153,10 +153,10 @@ the old public key from the app.
 Pattern is `DFE_FETCHER_SOURCES__OKTA__<FIELD>` (double underscores).
 
 ```bash
-DFE_FETCHER_SOURCES__OKTA__ENABLED="true"
-DFE_FETCHER_SOURCES__OKTA__TENANT_URL="https://your-tenant.okta.com"
-DFE_FETCHER_SOURCES__OKTA__TOKEN="00your_ssws_token_here"
-DFE_FETCHER_SOURCES__OKTA__USE_SSWS_HEADER="true"
+export DFE_FETCHER_SOURCES__OKTA__ENABLED="true"
+export DFE_FETCHER_SOURCES__OKTA__TENANT_URL="https://your-tenant.okta.com"
+export DFE_FETCHER_SOURCES__OKTA__TOKEN="00your_ssws_token_here"
+export DFE_FETCHER_SOURCES__OKTA__USE_SSWS_HEADER="true"
 ```
 
 Keep the token out of the config file with `credential_secret`, which

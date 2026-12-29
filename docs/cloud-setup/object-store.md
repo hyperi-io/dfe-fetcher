@@ -108,10 +108,7 @@ prefix at it.
 2. Note the exact key prefix each producer writes under. The prefix is
    what dfe-fetcher polls, and getting it wrong yields zero records.
 
-3. Note the object format. WAF logs and GuardDuty exports are gzipped JSON
-   lines -> use `json_gz`. VPC Flow Logs are gzipped text, one flow a line with
-   a header line naming the fields -> use `text_gz`. Parquet flow logs aren't
-   read.
+3. Note the object format. WAF logs and GuardDuty exports are gzipped JSON lines -> use `json_gz`. VPC Flow Logs are gzipped text, one flow a line with a header line naming the fields -> use `text_gz`. Parquet flow logs aren't read.
 
 4. Create the read-only IAM identity (see S3 manual setup below) and
    confirm it can list and read the prefix.
@@ -133,7 +130,13 @@ prefix at it.
        {
          "Sid": "ListLogBucket",
          "Effect": "Allow",
-         "Action": ["s3:ListBucket", "s3:ListBucketMultipartUploads"],
+         "Action": ["s3:ListBucket"],
+         "Resource": ["arn:aws:s3:::aws-waf-logs-example"]
+       },
+       {
+         "Sid": "ListLogBucketUploads",
+         "Effect": "Allow",
+         "Action": ["s3:ListBucketMultipartUploads"],
          "Resource": ["arn:aws:s3:::aws-waf-logs-example"]
        },
        {
@@ -155,8 +158,10 @@ prefix at it.
 
    To restrict to a single prefix, narrow the `GetObject` resource to
    `arn:aws:s3:::aws-waf-logs-example/AWSLogs/123456789012/vpcflowlogs/*` and add
-   an `s3:prefix` condition to the `ListBucket` statement. For objects encrypted
-   with your KMS key, add a statement allowing `kms:Decrypt` on the key's ARN.
+   an `s3:prefix` condition to the `ListLogBucket` statement alone. AWS has no
+   such condition for `s3:ListBucketMultipartUploads`, so on that statement it
+   would deny the call. For objects encrypted with your KMS key, add a statement
+   allowing `kms:Decrypt` on the key's ARN.
 
 3. Generate an access key:
 
@@ -177,7 +182,7 @@ sources:
   object_store:
     enabled: true
     topic: "object_store"
-    # filter: '_dfe_fetcher_object.bucket == "aws-waf-logs-example"'  # hot-reloaded
+    # filter: '_dfe_fetcher_object.bucket == "aws-waf-logs-example"'  # hot-reloaded. A filtered record is gone, and so is one without the field
     backends:
       - provider: s3
         region: "ap-southeast-2"
@@ -220,8 +225,8 @@ Top-level source fields follow the
 `DFE_FETCHER_SOURCES__OBJECT_STORE__<FIELD>` pattern (double underscores):
 
 ```bash
-DFE_FETCHER_SOURCES__OBJECT_STORE__ENABLED="true"
-DFE_FETCHER_SOURCES__OBJECT_STORE__TOPIC="object_store"
+export DFE_FETCHER_SOURCES__OBJECT_STORE__ENABLED="true"
+export DFE_FETCHER_SOURCES__OBJECT_STORE__TOPIC="object_store"
 ```
 
 The `backends` list (with its nested buckets and prefixes) is awkward to
@@ -239,8 +244,8 @@ backends:
 ```
 
 ```bash
-AWS_ACCESS_KEY_ID="AKIA..."
-AWS_SECRET_ACCESS_KEY="wJalrXUtnFEMI..."
+export AWS_ACCESS_KEY_ID="AKIA..."
+export AWS_SECRET_ACCESS_KEY="wJalrXUtnFEMI..."
 ```
 
 ### Secrets Manager
@@ -282,33 +287,26 @@ The keys `AccessKeyId` / `SecretAccessKey` (AWS casing) are also accepted.
 1. Confirm the IAM identity can list and read the prefix directly:
 
    ```bash
-   aws s3 ls s3://aws-waf-logs-example/AWSLogs/123456789012/vpcflowlogs/ \
-     --profile dfe-fetcher-s3-reader
+   aws s3api list-objects-v2 --bucket aws-waf-logs-example \
+     --prefix AWSLogs/123456789012/vpcflowlogs/ --max-items 1 \
+     --query 'Contents[0].Key' --profile dfe-fetcher-s3-reader
    ```
 
-   A non-empty listing confirms `s3:ListBucket`. Then download one object
+   A key in the answer confirms `s3:ListBucket`. Then download that object
    to confirm `s3:GetObject`:
 
    ```bash
-   aws s3 cp s3://aws-waf-logs-example/<one-key-from-above> /tmp/probe.gz \
-     --profile dfe-fetcher-s3-reader
+   aws s3 cp "s3://aws-waf-logs-example/<that-key>" - \
+     --profile dfe-fetcher-s3-reader > /dev/null
    ```
 
-2. Start dfe-fetcher with the object_store source enabled and watch the
-   logs. A working prefix logs `unit tick complete` with its `rows`,
-   `filtered`, `oversize` and `flushes` counts on every tick. A rejected
-   listing logs `unit tick failed` with the API's text.
+2. Start dfe-fetcher with the object_store source enabled and watch the logs. A working prefix logs `unit tick complete` with its `rows`, `filtered`, `oversize` and `flushes` counts on every tick. A rejected listing logs `unit tick failed` with the API's text.
 
-   An object key with a `.` or `..` path segment is never read, because its
-   URL is another object's. Each prefix logs the first one. Each key
-   counts in `dfe_fetcher_object_keys_refused_total` at every listing until the
-   checkpoint passes it.
+   An object key with a `.` or `..` path segment is never read, because its URL is another object's. Each prefix logs the first one. Each key counts in `dfe_fetcher_object_keys_refused_total` at every listing until the checkpoint passes it.
 
 3. The health check is the key pair resolving, with no probe request.
 
-4. Emitted records carry a `_dfe_fetcher_object` envelope with
-   `provider`, `bucket`, `key`, `last_modified`, and `size`, so you can
-   filter and route downstream.
+4. Emitted records carry a `_dfe_fetcher_object` envelope with `provider`, `bucket`, `key`, `last_modified`, and `size`, so you can filter and route downstream.
 
 ## Cost
 

@@ -172,7 +172,7 @@ async fn the_action_entity_and_limit_knobs_shape_the_request() {
     let mut cfg = org_config(&provider);
     cfg.services = vec![service_with(&[
         ("action", json!("user_login")),
-        ("entity", json!("user")),
+        ("entity", json!("W123AB456")),
         ("limit", json!(50)),
     ])];
     let (outcome, rows) = run(config(cfg), None).await;
@@ -180,7 +180,7 @@ async fn the_action_entity_and_limit_knobs_shape_the_request() {
     assert_eq!(rows.len(), 1);
     let seen = provider.requests_to("/audit/v1/logs");
     assert_eq!(seen[0].query_value("action"), Some("user_login"));
-    assert_eq!(seen[0].query_value("entity"), Some("user"));
+    assert_eq!(seen[0].query_value("entity"), Some("W123AB456"));
     assert_eq!(seen[0].query_value("limit"), Some("50"));
 
     // Slack caps a page at 1000; a non-integer limit is ignored.

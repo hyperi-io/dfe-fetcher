@@ -1147,7 +1147,11 @@ async fn test_aws_fetch_config_evaluations() {
 #[tokio::test]
 async fn test_aws_config_passes_over_a_deleted_rule_and_fails_on_the_rest() {
     let refused = |status: u16, code: &str| (status, json!({ "__type": code }));
-    let deleted = || refused(400, "NoSuchConfigRuleException");
+    let deleted = || {
+        let message = "The ConfigRule 'gone' provided in the request is invalid. Please check the configRule name";
+        let body = json!({"__type": "NoSuchConfigRuleException", "message": message});
+        (400, body)
+    };
     let found = |resource: &str| {
         (
             200,
@@ -1205,6 +1209,7 @@ async fn test_aws_config_passes_over_a_deleted_rule_and_fails_on_the_rest() {
         (401, "Unauthorized"),
         (403, "InvalidSignatureException"),
         (500, "InternalFailure"),
+        (500, "NoSuchConfigRuleException"),
     ] {
         cases.push((
             code,
@@ -1584,6 +1589,36 @@ async fn test_aws_fetch_cloudwatch_metrics_without_unit() {
     outcome.expect("fetch");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].record["unit"], "None");
+}
+
+/// A 200 with a result CloudWatch could not answer fails the tick, so the
+/// window is fetched again.
+#[tokio::test]
+async fn test_aws_fetch_cloudwatch_metrics_refused_result_fails_the_tick() {
+    let server = MockServer::start().await;
+    json_target(LIST_METRICS)
+        .respond_with(ok(
+            json!({"Metrics": [metric("CPUUtilization", Some("Percent"))]}),
+        ))
+        .mount(&server)
+        .await;
+    json_target(GET_METRIC_DATA)
+        .respond_with(ok(json!({"MetricDataResults": [
+            {"Id": "q0", "Timestamps": [], "Values": [], "StatusCode": "InternalError"}
+        ]})))
+        .mount(&server)
+        .await;
+    let cfg = account_config(
+        &server,
+        vec![service(
+            "cloudwatch_metrics",
+            &[("namespaces", json!(["AWS/EC2"]))],
+        )],
+    );
+    let (outcome, rows) = run(config(cfg), None).await;
+    let err = outcome.expect_err("the window did not arrive");
+    assert!(err.contains("InternalError"), "{err}");
+    assert!(rows.is_empty());
 }
 
 #[tokio::test]

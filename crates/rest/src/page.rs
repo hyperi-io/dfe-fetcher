@@ -10,7 +10,7 @@
 //!
 //! Pagination is data plus one `advance` step the shape runs per page: the
 //! [`Pager`] reads the response's headers, its row count, and (for the
-//! strategies that need it) the page body as a tree, and answers with the next
+//! strategies that need it) the parts of the page body it reads, and answers with the next
 //! [`PageState`] or `None`. The next request's templates read the state as
 //! `page.token`, `page.number`, `page.page` and `page.offset`; a `request_path`
 //! or header cursor replaces the URL outright.
@@ -22,6 +22,7 @@ use serde_json::Value;
 
 use dfe_fetcher_core::error::{Error, Result, quoted};
 
+use crate::decode::pick::Wanted;
 use crate::profile::template::{Predicate, TemplateCtx};
 use crate::profile::{PagerStrategy, PaginateSpec};
 
@@ -305,7 +306,7 @@ impl Pager {
         })
     }
 
-    /// Whether advancing needs the page body as a tree.
+    /// Whether advancing reads the page body.
     #[must_use]
     pub fn reads_body(&self) -> bool {
         match self {
@@ -319,6 +320,36 @@ impl Pager {
             Pager::PageNumber { total_pages_at, .. } => total_pages_at.is_some(),
             Pager::Offset { total_at, .. } => total_at.is_some(),
             Pager::RequestPath { from, .. } => matches!(from, CursorFrom::Body(_)),
+        }
+    }
+
+    /// Add the parts of the page body that [`Self::advance`] reads.
+    pub(crate) fn want(&self, wanted: &mut Wanted) {
+        match self {
+            Pager::None | Pager::LinkHeader => {}
+            Pager::Cursor {
+                from, stop_when, ..
+            } => {
+                if let CursorFrom::Body(pointer) = from {
+                    wanted.pointer(pointer);
+                }
+                if let Some(stop) = stop_when {
+                    wanted.predicate(stop);
+                }
+            }
+            Pager::PageNumber {
+                total_pages_at: at, ..
+            }
+            | Pager::Offset { total_at: at, .. } => {
+                if let Some(pointer) = at {
+                    wanted.pointer(pointer);
+                }
+            }
+            Pager::RequestPath { from, .. } => {
+                if let CursorFrom::Body(pointer) = from {
+                    wanted.pointer(pointer);
+                }
+            }
         }
     }
 
@@ -401,9 +432,13 @@ impl Pager {
                     }
                 }
                 if page.token.as_deref() == Some(token.as_str()) {
+                    let shown = if matches!(into, Inject::Path) {
+                        shown_url(&token)
+                    } else {
+                        quoted(&token).into_owned()
+                    };
                     return Err(Error::Source(format!(
-                        "provider returned the cursor it was given (`{}`); refusing to loop",
-                        quoted(&token)
+                        "provider returned the cursor it was given (`{shown}`); refusing to loop"
                     )));
                 }
                 Ok(Some(PageState {
@@ -505,22 +540,22 @@ impl Pager {
                         .map_err(|e| {
                             Error::Source(format!(
                                 "request_path returned `{}`, which does not resolve against `{}`: {e}",
-                                quoted(&url),
-                                quoted(from.as_str())
+                                shown_url(&url),
+                                shown_url(from.as_str())
                             ))
                         })?
                         .to_string(),
                     (false, None, None) => {
                         return Err(Error::Config(format!(
                             "request_path returned the relative URL `{}` and no `base` is set",
-                            quoted(&url)
+                            shown_url(&url)
                         )));
                     }
                 };
                 if page.next_url.as_deref() == Some(url.as_str()) {
                     return Err(Error::Source(format!(
                         "provider returned the next URL it was given (`{}`); refusing to loop",
-                        quoted(&url)
+                        shown_url(&url)
                     )));
                 }
                 Ok(Some(PageState {
@@ -533,6 +568,20 @@ impl Pager {
             }
         }
     }
+}
+
+/// `url` as an error names it: its scheme, host and path alone.
+pub(crate) fn shown_url(url: &str) -> String {
+    let bare = url.split(['?', '#']).next().unwrap_or_default();
+    let shown = match bare.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            let host = authority.rsplit('@').next().unwrap_or_default();
+            format!("{scheme}://{host}{path}")
+        }
+        None => bare.to_owned(),
+    };
+    quoted(&shown).into_owned()
 }
 
 /// The first `Link` URL whose relation is `next` (RFC 5988), across every
@@ -946,6 +995,72 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// An error names a URL by its scheme, host and path.
+    #[test]
+    fn an_error_names_a_next_url_without_its_query() {
+        let bare = "https://api.example:8443/v1/events";
+        for (url, shown) in [
+            (format!("{bare}?api_key=hunter2&page=2"), bare),
+            (format!("{bare}#hunter2"), bare),
+            (
+                "https://user:hunter2@api.example:8443/v1/events".to_owned(),
+                bare,
+            ),
+            ("/v1/events?api_key=hunter2".to_owned(), "/v1/events"),
+        ] {
+            assert_eq!(shown_url(&url), shown);
+        }
+
+        let error = |spec: PaginateSpec, page: PageState, from: Option<&str>, next: &str| {
+            let from = from.map(|url| reqwest::Url::parse(url).unwrap());
+            Pager::build(&spec)
+                .unwrap()
+                .advance(
+                    &page,
+                    &PageMeta::new(headers(&[]), None).at(from.as_ref()),
+                    Some(&json!({ "next": next })),
+                )
+                .unwrap_err()
+                .to_string()
+        };
+        let read = |strategy, into: Option<&str>| PaginateSpec {
+            from: Some("body:/next".into()),
+            into: into.map(str::to_owned),
+            ..spec(strategy)
+        };
+        let first = || Pager::build(&spec(PagerStrategy::None)).unwrap().first();
+        let next = format!("{bare}?api_key=hunter2");
+        let looped = PageState {
+            next_url: Some(next.clone()),
+            token: Some(next.clone()),
+            ..first()
+        };
+        let by_path = || read(PagerStrategy::RequestPath, None);
+        for (error, named) in [
+            (error(by_path(), looped.clone(), None, &next), bare),
+            (
+                error(
+                    read(PagerStrategy::Cursor, Some("path")),
+                    looped,
+                    None,
+                    &next,
+                ),
+                bare,
+            ),
+            (
+                error(by_path(), first(), None, "/v1/events?api_key=hunter2"),
+                "/v1/events",
+            ),
+            (
+                error(by_path(), first(), Some(&next), "//[?api_key=hunter2"),
+                bare,
+            ),
+        ] {
+            assert!(error.contains(named), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
     }
 
     #[test]

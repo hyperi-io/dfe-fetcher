@@ -20,7 +20,7 @@ poll-only - there are no outbound webhooks. dfe-fetcher authenticates with a
 single bearer JSON Web Token (JWT) issued from the 1Password admin console
 and POSTs a time-window / cursor body to each `/api/v2/*` endpoint.
 
-The source is the shipped `onepassword` profile (`crates/fetcher/profiles/onepassword.yaml`) and the `sources.onepassword` block below maps onto an instance of it at load. The first call of a tick has the window and the `limit`. Every later call has the returned `cursor` alone and `has_more: false` ends the sequence. A missing token or an unknown service name is rejected at load, naming `sources.onepassword`.
+The source is the shipped `onepassword` profile (`crates/fetcher/profiles/onepassword.yaml`) and the `sources.onepassword` block below maps onto an instance of it at load. The first call of a window has the window and the `limit`. Every later call has the returned `cursor` alone and `has_more: false` ends the sequence. A window that runs past 50 pages is read again in halves inside the same tick (down to one second), so a row can arrive twice. A one-second window that still runs past 50 pages fails the tick. A missing token or an unknown service name is rejected at load, naming `sources.onepassword`.
 
 A 429 or 5xx is retried with backoff (honouring `Retry-After`). A 401 or 403 is not retried inside the tick and holds back that service alone. It asks for the same window next tick while the others read on.
 
@@ -77,7 +77,7 @@ another token. You can't edit an existing one.
    account):
 
    ```bash
-   op events-api create --name dfe-fetcher \
+   op events-api create dfe-fetcher \
      --features signinattempts,itemusages,auditevents \
      --expires-in 0   # 0 = never expires; set a duration like 8760h otherwise
    ```
@@ -108,18 +108,16 @@ sources:
       - name: item_usages         # /api/v2/itemusages
       - name: audit_events        # /api/v2/auditevents
     topic: "onepassword"
-    # filter: 'category != "miss"'   # optional, hot-reloaded
+    # filter: 'category != "miss"'   # optional, hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
-As variables, over a config file that lists services (a source with none
-listed fetches nothing). This one replaces the file's list:
-`DFE_FETCHER_SOURCES__ONEPASSWORD__SERVICES="[{name=signin_attempts},{name=item_usages},{name=audit_events}]"`:
+As variables, over a config file that lists services (a source with none listed fetches nothing). This one replaces the file's list: `export DFE_FETCHER_SOURCES__ONEPASSWORD__SERVICES="[{name=signin_attempts},{name=item_usages},{name=audit_events}]"`:
 
 ```bash
-DFE_FETCHER_SOURCES__ONEPASSWORD__ENABLED="true"
-DFE_FETCHER_SOURCES__ONEPASSWORD__TOKEN="your-events-reporting-bearer-jwt"
+export DFE_FETCHER_SOURCES__ONEPASSWORD__ENABLED="true"
+export DFE_FETCHER_SOURCES__ONEPASSWORD__TOKEN="your-events-reporting-bearer-jwt"
 # Outside the US:
-DFE_FETCHER_SOURCES__ONEPASSWORD__API_URL_OVERRIDE="https://events.1password.eu"
+export DFE_FETCHER_SOURCES__ONEPASSWORD__API_URL_OVERRIDE="https://events.1password.eu"
 ```
 
 ### Secrets Manager

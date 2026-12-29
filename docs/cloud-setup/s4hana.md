@@ -75,7 +75,7 @@ Rows land on `<topic>` tagged `<connection>.<unit>`.
 
 ## Reading a Window
 
-- The filter is `time_field ge <start> and time_field lt <end>`, both bounds cut to the second, so a row falls in exactly one window. `time_type: datetimeoffset` sends `datetimeoffset'2026-11-20T01:00:00Z'` and `datetime` sends `datetime'2026-11-20T01:00:00'`. Both literal forms are from the [OData V2 overview](https://www.odata.org/documentation/odata-version-2-0/overview/).
+- The filter is `time_field ge <start> and time_field lt <end>`, both bounds cut to the second. `time_type: datetimeoffset` sends `datetimeoffset'2026-11-20T01:00:00Z'` and `datetime` sends `datetime'2026-11-20T01:00:00'`. Both literal forms are from the [OData V2 overview](https://www.odata.org/documentation/odata-version-2-0/overview/).
 - A window ends 5 minutes before now, and each tick reads 5 minutes back from its start. A row that becomes visible within `delay` plus `overlap` of its timestamp (10 minutes by default) is read, and the rows read twice arrive twice. A row that appears later is never read. Neither 5-minute default is confirmed against a live SAP system. Set your system's own with `window: { delay: 20m, overlap: 20m }` on the instance.
 - Rows come back ordered by `time_field` then `key_field`. `key_field` has no default and must be unique per row, so rows with equal timestamps page in a fixed order. Without one every tick fails before its first request.
 - A date-only property (an `Edm.DateTime` shown as a date) holds no time of day. Its rows fall in the window that contains midnight, so rows created after that window closed are never read. Use a time-of-day property.

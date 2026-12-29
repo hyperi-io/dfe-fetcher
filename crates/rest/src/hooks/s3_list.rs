@@ -34,7 +34,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use scalo::grippo::xml::{Paths, RecordSpec, Slot, Slots, XmlConfig, XmlPath, to_records};
 use serde_json::Value;
 
-use dfe_fetcher_core::error::{Error, Result};
+use dfe_fetcher_core::error::{Error, Result, quoted};
 
 use crate::profile::ListerKind;
 
@@ -308,37 +308,69 @@ pub(super) fn child_text<'a>(record: &'a Value, name: &str) -> Option<&'a str> {
 }
 
 /// The objects of a `ListObjectsV2` page and its `NextContinuationToken`:
-/// only `Key`, `LastModified`, `Size` and the token are read, so an element
-/// the schema grows is ignored.
+/// only `Key`, `LastModified`, `Size`, `IsTruncated` and the token are read, so
+/// an element the schema grows is ignored.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Decode`] when the body is not well-formed XML.
+/// Returns [`Error::Decode`] when the body is not well-formed XML, an entry has
+/// no `Key`, no readable `LastModified` or a `Size` that is no number, or a
+/// truncated page has no token.
 pub fn parse_list_objects_v2(xml: &[u8]) -> Result<(Vec<Listed>, Option<String>)> {
     let page = read_page(
         xml,
         "ListObjectsV2",
         "/ListBucketResult/Contents",
-        &["ListBucketResult.NextContinuationToken"],
+        &[
+            "ListBucketResult.IsTruncated",
+            "ListBucketResult.NextContinuationToken",
+        ],
     )?;
     let objects = page
         .records
         .iter()
-        .filter_map(|record| {
-            Some(Listed {
-                key: child_text(record, "Key")?.to_owned(),
-                last_modified: child_text(record, "LastModified")?
-                    .trim()
-                    .parse::<DateTime<Utc>>()
-                    .ok()?,
-                size: child_text(record, "Size")
-                    .and_then(|size| size.trim().parse().ok())
-                    .unwrap_or(0),
-            })
-        })
-        .collect();
-    let token = page.singles.into_iter().next().flatten();
+        .map(listed)
+        .collect::<Result<Vec<_>>>()?;
+    let [truncated, token] = <[Option<String>; 2]>::try_from(page.singles)
+        .unwrap_or_else(|_| unreachable!("invariant: one entry for each of the two paths asked"));
+    let token = token.filter(|token| !token.is_empty());
+    if token.is_none() && truncated.as_deref().map(str::trim) == Some("true") {
+        return Err(Error::Decode(
+            "ListObjectsV2 page is truncated and has no NextContinuationToken".into(),
+        ));
+    }
     Ok((objects, token))
+}
+
+/// One `Contents` entry. A missing `Size` is 0.
+fn listed(record: &Value) -> Result<Listed> {
+    let Some(key) = child_text(record, "Key") else {
+        return Err(Error::Decode(
+            "ListObjectsV2 lists an object with no Key".into(),
+        ));
+    };
+    let bad = |field: &str, text: &str, why: &dyn std::fmt::Display| {
+        Error::Decode(format!(
+            "ListObjectsV2 {field} `{}` of `{}`: {why}",
+            quoted(text),
+            quoted(key)
+        ))
+    };
+    let modified = child_text(record, "LastModified").unwrap_or_default();
+    Ok(Listed {
+        key: key.to_owned(),
+        last_modified: modified
+            .trim()
+            .parse()
+            .map_err(|e: chrono::ParseError| bad("LastModified", modified, &e))?,
+        size: match child_text(record, "Size") {
+            Some(size) => size
+                .trim()
+                .parse()
+                .map_err(|e: std::num::ParseIntError| bad("Size", size, &e))?,
+            None => 0,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -432,6 +464,12 @@ mod tests {
             parse_list_objects_v2(b"<ListBucketResult></Contents>").is_err(),
             "an end tag that closes nothing"
         );
+        let given = "<NextContinuationToken>abc123</NextContinuationToken>";
+        for token in ["", "<NextContinuationToken></NextContinuationToken>"] {
+            let cut = PAGE_ONE.replace(given, token);
+            let err = parse_list_objects_v2(cut.as_bytes()).expect_err("truncated, no token");
+            assert!(err.to_string().contains("NextContinuationToken"), "{err}");
+        }
     }
 
     #[tokio::test]
@@ -572,6 +610,39 @@ mod tests {
             item["path"], "logs/a%26b%20%3C1%3E.json",
             "the path is encoded from the real key, not from the escaped one"
         );
+    }
+
+    /// An entry whose key, time or size can't be read fails the page, naming
+    /// the element. A page that states no size reads as size 0.
+    #[test]
+    fn an_entry_that_cannot_be_read_fails_the_listing() {
+        let page = |entry: &str| {
+            let xml = format!(
+                "<ListBucketResult><Contents><Key>a</Key>\
+                 <LastModified>2026-05-21T10:00:00Z</LastModified><Size>1</Size></Contents>\
+                 <Contents>{entry}</Contents></ListBucketResult>"
+            );
+            parse_list_objects_v2(xml.as_bytes())
+        };
+        let time = "<LastModified>2026-05-21T10:00:00Z</LastModified>";
+        for (entry, named) in [
+            (format!("{time}<Size>1</Size>"), "Key"),
+            (
+                "<Key>b</Key><Size>1</Size>".to_owned(),
+                "LastModified `` of `b`",
+            ),
+            (
+                "<Key>b</Key><LastModified>yesterday</LastModified>".to_owned(),
+                "LastModified `yesterday` of `b`",
+            ),
+            (format!("<Key>b</Key>{time}<Size>big</Size>"), "big"),
+        ] {
+            let err = page(&entry).expect_err(&entry);
+            assert!(matches!(err, Error::Decode(_)), "{err:?}");
+            assert!(err.to_string().contains(named), "{entry}: {err}");
+        }
+        let (objects, _) = page(&format!("<Key>b</Key>{time}")).unwrap();
+        assert_eq!((objects.len(), objects[1].size), (2, 0));
     }
 
     /// Objects sharing one `LastModified` are never split by the item cut:

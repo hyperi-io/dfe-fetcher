@@ -272,7 +272,7 @@ async fn a_clickhouse_tail_resumes_from_the_committed_keyset_through_typed_place
         .unwrap()
         .expect("committed after the acks");
     assert_eq!(
-        cursor.checkpoint(),
+        cursor.checkpoint().unwrap(),
         Some(CheckpointValue::Keyset(vec![
             Value::from("2026-03-01T00:00:00.000Z"),
             Value::from(2)
@@ -577,4 +577,60 @@ async fn tick_clickhouse(url: &str, tls: Option<&str>) -> Result<u64, String> {
     let mut config = Config::default();
     config.dlq.enabled = false;
     Box::pin(tick_once(Box::new(store), config)).await
+}
+
+/// A server that takes the query and then sends nothing, before its answer or
+/// partway through it, fails the tick at `read_timeout_secs`.
+#[tokio::test]
+async fn a_server_that_stops_answering_fails_the_tick() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const PART: &str = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n8\r\n{\"n\":1}\n\r\n";
+    for (case, sent, store) in [
+        ("no answer", "", "shape: dump, query: 'SELECT 1 AS n'"),
+        (
+            "part of a body",
+            PART,
+            "shape: dump, query: 'SELECT 1 AS n'",
+        ),
+        (
+            "no DESCRIBE",
+            "",
+            "shape: tail, query: 'SELECT 1 AS n', key: [n]",
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = socket.read(&mut request).await.unwrap();
+                socket.write_all(sent.as_bytes()).await.unwrap();
+                held.push(socket);
+            }
+        });
+        let instance: DbInstance = scalo::yaml::from_str(
+            &format!(
+                "engine: clickhouse\nconnection_string: 'http://{addr}'\nread_timeout_secs: 1\ntopic: ch\nstores:\n  - {{ unit: one, {store} }}\n"
+            ),
+            "config.yaml",
+            scalo::yaml::Profile::Config,
+        )
+        .expect("instance parses");
+        let lease: Arc<dyn Lease> = Arc::new(Counting(AtomicI64::new(0)));
+        let shape = DbShape::from_instance(&instance, "ca", &lease).unwrap();
+        let mut config = Config::default();
+        config.dlq.enabled = false;
+        let ticked = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Box::pin(tick_once(Box::new(shape), config)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the tick is still waiting"));
+        let err = ticked.expect_err(case);
+        assert!(err.contains("read_timeout_secs"), "{case}: {err}");
+        server.abort();
+    }
 }

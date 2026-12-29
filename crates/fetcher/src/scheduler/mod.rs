@@ -276,15 +276,13 @@ impl Scheduler {
             // respawns only a source whose settings changed, so a frozen window
             // survives one.
             let mut failed: BTreeMap<Arc<str>, UnitWindow> = BTreeMap::new();
-            let mut last_tick = Duration::ZERO;
+            let mut last_began: Option<tokio::time::Instant> = None;
 
             loop {
                 // Compute interval from CURRENT config (hot-reloaded)
                 let config = shared_config.get();
                 let base_secs = source_interval.unwrap_or(config.scheduler.default_interval_secs);
                 let jitter = calculate_jitter(base_secs, config.scheduler.jitter_percent);
-                let cadence = Duration::from_secs(base_secs).saturating_add(last_tick);
-                let max_span = max_window_span(config.cursor.default_window_hours, cadence);
 
                 // Wait for pipeline readiness (backpressure stall)
                 while !is_ready() {
@@ -315,12 +313,16 @@ impl Scheduler {
                     break;
                 };
                 let next_tick = Duration::from_secs(base_secs + jitter);
+                let interval = Duration::from_secs(base_secs);
+                let began = tokio::time::Instant::now();
+                let cadence = last_began.map_or(interval, |last| interval.max(began - last));
+                let max_span = max_window_span(config.cursor.default_window_hours, cadence);
 
                 // Read the cursor to compute each unit's window. Lowering
                 // `default_window_hours` mid-freeze narrows a retry -- raising
                 // it does not widen it.
                 let units = || driver.units().iter().filter(|unit| !unit.is_dump());
-                let Ok(cursor) = read_cursor(
+                let Ok(mut cursor) = read_cursor(
                     cursor_store.as_deref(),
                     &cursor_key,
                     units().map(|unit| &*unit.name),
@@ -339,19 +341,42 @@ impl Scheduler {
                     }
                     continue;
                 };
+                last_began = Some(began);
                 let bounds = Bounds {
                     now: Utc::now(),
                     max_span,
                     delay: driver.window_delay(),
                 };
+                if cursor.is_none() && cursor_store.is_some() {
+                    // Stored before the first fetch, so a restart or a failed
+                    // unit does not move where the source started.
+                    let starts = units()
+                        .map(|unit| {
+                            let failed = failed.get(&unit.name);
+                            let planned = bounds.plan(None, &unit.name, None, failed);
+                            (unit.name.to_string(), planned.position)
+                        })
+                        .collect();
+                    if let Some((start, ahead)) = positions::split(starts) {
+                        let first = window_cursor(&cursor_key, start, ahead, 0);
+                        write_cursor(cursor_store.as_deref(), &first, &metrics).await;
+                        cursor = Some(first);
+                    }
+                }
                 let plan = |unit: &UnitSpec, bounds: Bounds| {
                     let retention = driver.window_retention(unit);
-                    bounds.plan(
+                    let planned = bounds.plan(
                         cursor.as_ref(),
                         &unit.name,
                         retention,
                         failed.get(&unit.name),
-                    )
+                    );
+                    if driver.reads_window(unit) {
+                        return planned;
+                    }
+                    // Its position says when it last succeeded, not what it has
+                    // read, so a unit that lost its checkpoint can't start there.
+                    planned.reaching_back(bounds.max_span, bounds.now)
                 };
                 let windows: BTreeMap<Arc<str>, UnitWindow> = units()
                     .map(|unit| (Arc::clone(&unit.name), plan(unit, bounds)))
@@ -379,9 +404,10 @@ impl Scheduler {
                     }
                     Some(planned.window.clone())
                 };
-                let outcome = permit.run(Box::pin(driver.run_units(window_of))).await;
+                let outcome = permit
+                    .run(Box::pin(driver.run_units(window_of, Some(interval))))
+                    .await;
                 let windows = windows.into_inner();
-                last_tick = fetch_start.elapsed();
                 let report = &outcome.report;
                 match &outcome.error {
                     None => {
@@ -448,7 +474,15 @@ impl Scheduler {
                         continue;
                     };
                     moved = true;
-                    positions.insert(unit.to_string(), planned.window.end);
+                    let windowless =
+                        units().find(|spec| spec.name == *unit && !driver.reads_window(spec));
+                    let read_to = match windowless {
+                        Some(spec) => driver
+                            .held_from(spec)
+                            .map_or(bounds.now, |held| held.min(bounds.now)),
+                        None => planned.window.end,
+                    };
+                    positions.insert(unit.to_string(), read_to);
                     // Said once the unit has read past it, so a unit refused for
                     // weeks says so once.
                     if planned.expired() > chrono::Duration::zero() {
@@ -461,15 +495,8 @@ impl Scheduler {
                     (tick.window.end, BTreeMap::new())
                 });
                 if moved || outcome.error.is_none() {
-                    write_cursor(
-                        cursor_store.as_deref(),
-                        &cursor_key,
-                        end,
-                        ahead,
-                        report.rows,
-                        &metrics,
-                    )
-                    .await;
+                    let read_to = window_cursor(&cursor_key, end, ahead, report.rows);
+                    write_cursor(cursor_store.as_deref(), &read_to, &metrics).await;
                 }
                 failed = windows;
                 failed.retain(|unit, _| outcome.failed.contains(unit));
@@ -818,16 +845,15 @@ fn calculate_jitter(base_secs: u64, jitter_percent: u8) -> u64 {
     fastrand::u64(0..max_jitter)
 }
 
-/// The widest span one tick may fetch, floored at `cadence`, the time from one
-/// tick to the next: an interval longer than the window, or a tick one slow unit
+/// The widest span one tick may fetch, floored at `cadence`, the time since the
+/// last tick began: an interval longer than the window, or a tick one slow unit
 /// holds for hours, would otherwise advance the cursor by less than the time
 /// that passes and leave every unit permanently behind.
 fn max_window_span(window_hours: u64, cadence: Duration) -> chrono::Duration {
     let hours = i64::try_from(window_hours).unwrap_or(i64::MAX);
-    let secs = i64::try_from(cadence.as_secs()).unwrap_or(i64::MAX);
     chrono::Duration::try_hours(hours)
         .unwrap_or(chrono::Duration::MAX)
-        .max(chrono::Duration::try_seconds(secs).unwrap_or(chrono::Duration::MAX))
+        .max(chrono::Duration::from_std(cadence).unwrap_or(chrono::Duration::MAX))
 }
 
 /// Least time between two logs of a fault that repeats every tick.
@@ -989,20 +1015,15 @@ async fn read_cursor(
     }
 }
 
-/// Write where the source's units have read to: `end`, the oldest of them, and
-/// `units`, the ones past it. Logs warning on failure but does not propagate
-/// the error -- cursor failures must not block the pipeline.
-async fn write_cursor(
-    store: Option<&dyn CursorStore>,
+/// The cursor that says where a source's units have read to: `end`, the oldest
+/// of them, and `units`, the ones past it.
+fn window_cursor(
     cursor_key: &str,
     end: DateTime<Utc>,
     units: BTreeMap<String, DateTime<Utc>>,
     records: u64,
-    metrics: &Metrics,
-) {
-    let Some(store) = store else { return };
-
-    let value = CursorValue {
+) -> CursorValue {
+    CursorValue {
         cursor_key: cursor_key.to_string(),
         last_fetch_end: end,
         last_fetch_records: records,
@@ -1010,22 +1031,28 @@ async fn write_cursor(
         api_cursor: None,
         units,
         version: 1,
-    };
+    }
+}
 
-    match store.set(cursor_key, &value).await {
+/// Store `cursor`. Logs warning on failure but does not propagate the error --
+/// cursor failures must not block the pipeline.
+async fn write_cursor(store: Option<&dyn CursorStore>, cursor: &CursorValue, metrics: &Metrics) {
+    let Some(store) = store else { return };
+
+    match store.set(&cursor.cursor_key, cursor).await {
         Ok(()) => {
             metrics.inc_cursor_writes();
             debug!(
-                cursor_key,
-                end = %end,
-                units_ahead = value.units.len(),
-                records,
+                cursor_key = cursor.cursor_key,
+                end = %cursor.last_fetch_end,
+                units_ahead = cursor.units.len(),
+                records = cursor.last_fetch_records,
                 "Cursor position written"
             );
         }
         Err(e) => {
             metrics.inc_cursor_write_failures();
-            warn!(cursor_key, error = %e, end = %end, "Cursor write failed -- position not persisted");
+            warn!(cursor_key = cursor.cursor_key, error = %e, end = %cursor.last_fetch_end, "Cursor write failed -- position not persisted");
         }
     }
 }
@@ -1137,6 +1164,8 @@ mod tests {
         fits: chrono::Duration,
         overlap: std::time::Duration,
         retention: Option<std::time::Duration>,
+        /// Whether the dense unit stops at its item cap in a window that fits.
+        capped: bool,
         seen_by_dense: Arc<Mutex<Vec<FetchWindow>>>,
         seen_by_sibling: Arc<Mutex<Vec<FetchWindow>>>,
     }
@@ -1177,7 +1206,12 @@ mod tests {
                 })
                 .boxed();
             }
-            futures::stream::empty().boxed()
+            let cap = self.capped.then(|| {
+                Ok(dfe_fetcher_core::Row::mark_only(
+                    dfe_fetcher_core::Mark::Capped,
+                ))
+            });
+            futures::stream::iter(cap).boxed()
         }
         fn probe(&self) -> BoxFuture<'_, dfe_fetcher_core::Result<()>> {
             Box::pin(async { Ok(()) })
@@ -1221,6 +1255,7 @@ mod tests {
                 fits,
                 overlap,
                 retention,
+                capped: false,
                 seen_by_dense: Arc::clone(&dense_seen),
                 seen_by_sibling: Arc::clone(&sibling_seen),
             }),
@@ -1766,6 +1801,63 @@ mod tests {
             "the first window fetched starts at the stored cursor"
         );
         assert_eq!(first.end, last_end + chrono::Duration::hours(1));
+    }
+
+    /// A source whose cursor file is damaged fetches nothing, says which file
+    /// and leaves it as it was, while the other sources run. Deleting the file
+    /// starts the source cold.
+    #[tokio::test(start_paused = true)]
+    async fn a_damaged_cursor_file_stops_its_own_source_alone() {
+        let recorder = Recorder::new();
+        let _recording = recorder.install();
+        let errors = scheduler_events(tracing::Level::ERROR);
+        let _guard = tracing::subscriber::set_default(errors.clone());
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("test.damaged.cursor.json");
+        std::fs::write(&file, "{").unwrap();
+        let store = Arc::new(crate::cursor::file::FileCursorStore::new(
+            dir.path().to_str().unwrap(),
+        ));
+        let cfg = test_config_no_jitter();
+        let shared = SharedConfig::new(cfg.clone());
+        let cursors = Arc::clone(&store) as Arc<dyn CursorStore>;
+        let scheduler =
+            Scheduler::new(&cfg.scheduler, shared.clone(), Some(cursors), "test".into());
+        let metrics = Arc::new(Metrics::new());
+        let shutdown = CancellationToken::new();
+        let ticks = ["damaged", "fine"].map(|id| {
+            let ticks = Arc::new(AtomicU64::new(0));
+            scheduler.spawn_source_task(
+                counting_driver(&shared, &metrics, id, Arc::clone(&ticks)),
+                Some(1),
+                Arc::clone(&metrics),
+                shutdown.clone(),
+                Arc::new(|| true),
+            );
+            ticks
+        });
+        let run = async |seconds: usize| {
+            for _ in 0..seconds {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                settle(&store).await;
+            }
+        };
+
+        settle(&store).await;
+        run(5).await;
+        assert_eq!(ticks[0].load(Ordering::Relaxed), 0);
+        assert!(ticks[1].load(Ordering::Relaxed) >= 3);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
+        assert!(errors.last().contains("test.damaged.cursor.json"));
+        let failures = "dfe_fetcher_cursor_read_failures_total";
+        let counted = recorder.counter(failures, &[("source", "damaged")]);
+        assert!(counted.is_some_and(|n| n >= 3), "{counted:?}");
+        assert_eq!(recorder.counter(failures, &[("source", "fine")]), None);
+
+        std::fs::remove_file(&file).unwrap();
+        run(3).await;
+        assert!(ticks[0].load(Ordering::Relaxed) >= 1);
+        shutdown.cancel();
     }
 
     /// Under refuse each cause of a refused tick is logged on its own
@@ -2676,12 +2768,12 @@ mod tests {
             for _ in 0..8 {
                 tokio::task::yield_now().await;
             }
-            if store.pending_writes() == 0 {
+            if store.pending_io() == 0 {
                 return;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "a cursor write did not land"
+                "a cursor read or write did not end"
             );
             std::thread::yield_now();
         }
@@ -2746,56 +2838,76 @@ mod tests {
         (windows, store)
     }
 
-    /// A tick that outlasts the window cap is followed by a window as wide as
-    /// the time it took, so the units beside a slow one never fall behind.
+    /// Each window past the first is as wide as the time since the last tick
+    /// began, waits included, so a source never falls further behind the clock.
     #[tokio::test(start_paused = true)]
-    async fn a_window_covers_the_time_a_long_tick_took() {
-        let mut cfg = test_config_no_jitter();
-        cfg.scheduler.default_interval_secs = 1;
-        cfg.cursor.default_window_hours = 1;
-        let shared = SharedConfig::new(cfg.clone());
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(crate::cursor::file::FileCursorStore::new(
-            dir.path().to_str().unwrap(),
-        ));
-        let behind = Utc::now() - chrono::Duration::hours(12);
-        seed_cursor(&store, "test.recording", behind).await;
-        let scheduler = Scheduler::new(
-            &cfg.scheduler,
-            shared.clone(),
-            Some(Arc::clone(&store) as Arc<dyn CursorStore>),
-            "test".into(),
-        );
-        let metrics = Arc::new(Metrics::new());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let driver = driver_over(
-            &shared,
-            &metrics,
-            "recording",
-            Box::new(Recording {
-                units: vec![UnitSpec::new("unit", UnitShape::Incremental, "t")],
-                seen: Arc::clone(&seen),
-                ticks: Arc::new(AtomicU64::new(0)),
-                fail_ticks: 0,
-                delay: Duration::ZERO,
-                takes: Duration::from_hours(3),
-            }),
-        );
-        let shutdown = CancellationToken::new();
-        let ready: ReadyFn = Arc::new(|| true);
-        scheduler.spawn_source_task(driver, Some(1), metrics, shutdown.clone(), ready);
-        while seen.lock().unwrap().len() < 2 {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-        }
-        shutdown.cancel();
+    async fn a_window_covers_the_time_since_the_last_tick_began() {
+        for (interval, takes, ticks) in [
+            (1, Duration::from_hours(3), 2),
+            (3600, Duration::from_mins(30), 4),
+        ] {
+            let mut cfg = test_config_no_jitter();
+            cfg.cursor.default_window_hours = 1;
+            let shared = SharedConfig::new(cfg.clone());
+            let dir = tempfile::TempDir::new().unwrap();
+            let store = Arc::new(crate::cursor::file::FileCursorStore::new(
+                dir.path().to_str().unwrap(),
+            ));
+            let behind = Utc::now() - chrono::Duration::hours(12);
+            seed_cursor(&store, "test.recording", behind).await;
+            let scheduler = Scheduler::new(
+                &cfg.scheduler,
+                shared.clone(),
+                Some(Arc::clone(&store) as Arc<dyn CursorStore>),
+                "test".into(),
+            );
+            let metrics = Arc::new(Metrics::new());
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let driver = driver_over(
+                &shared,
+                &metrics,
+                "recording",
+                Box::new(Recording {
+                    units: vec![UnitSpec::new("unit", UnitShape::Incremental, "t")],
+                    seen: Arc::clone(&seen),
+                    ticks: Arc::new(AtomicU64::new(0)),
+                    fail_ticks: 0,
+                    delay: Duration::ZERO,
+                    takes,
+                }),
+            );
+            let shutdown = CancellationToken::new();
+            let began = Arc::new(Mutex::new(Vec::new()));
+            // The pipeline is busy the first time each tick asks.
+            let asked = AtomicU64::new(0);
+            let ready: ReadyFn = Arc::new({
+                let began = Arc::clone(&began);
+                move || {
+                    let ready = asked.fetch_add(1, Ordering::Relaxed) % 2 == 1;
+                    if ready {
+                        began.lock().unwrap().push(tokio::time::Instant::now());
+                    }
+                    ready
+                }
+            });
+            scheduler.spawn_source_task(driver, Some(interval), metrics, shutdown.clone(), ready);
+            while seen.lock().unwrap().len() < ticks {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            shutdown.cancel();
 
-        let spans: Vec<_> = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|window| (window.end - window.start).num_hours())
-            .collect();
-        assert_eq!(spans, [1, 3], "the cap, then the time the first tick took");
+            let seen = seen.lock().unwrap().clone();
+            let began = began.lock().unwrap().clone();
+            assert_eq!((seen[0].end - seen[0].start).num_seconds(), 3600);
+            for (window, ticks) in seen[1..].iter().zip(began.windows(2)) {
+                let span = (window.end - window.start).to_std().unwrap();
+                let passed = ticks[1] - ticks[0];
+                assert!(
+                    span.abs_diff(passed) < Duration::from_secs(1),
+                    "every {interval} s: {span:?} read in {passed:?}"
+                );
+            }
+        }
     }
 
     /// A failed tick's error can quote the provider at any length, so the line
@@ -3164,6 +3276,37 @@ mod tests {
         );
     }
 
+    /// A half that stops at the item cap ends the unit's tick: the later half
+    /// would commit an item checkpoint past the items the cap left unread.
+    #[tokio::test]
+    async fn a_capped_half_is_the_last_one_asked_for() {
+        let shared = SharedConfig::new(test_config_no_jitter());
+        let metrics = Arc::new(Metrics::new());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let source = OverCeiling {
+            units: vec![UnitSpec::new("dense", UnitShape::Incremental, "t")],
+            fits: chrono::Duration::minutes(30),
+            overlap: std::time::Duration::ZERO,
+            retention: None,
+            capped: true,
+            seen_by_dense: Arc::clone(&asked),
+            seen_by_sibling: Arc::default(),
+        };
+        let driver = driver_over(&shared, &metrics, "dense", Box::new(source));
+        let start = Utc::now() - chrono::Duration::hours(6);
+        let to = |minutes| FetchWindow {
+            start,
+            end: start + chrono::Duration::minutes(minutes),
+        };
+
+        let report = driver
+            .run_tick(Some(&to(60)))
+            .await
+            .expect("a cap is no failure");
+        assert!(report.capped, "the unit keeps its window");
+        assert_eq!(*asked.lock().unwrap(), [to(60), to(30)]);
+    }
+
     /// The overlap widens the scheduler's window once. The halves tile the
     /// widened window and none of them adds the overlap again, so an overlap
     /// wider than a window that fits cannot keep a busy window from splitting.
@@ -3401,7 +3544,8 @@ mod tests {
             end: Utc::now(),
         };
         // Must not panic, must not touch metrics
-        write_cursor(None, "some.key", window.end, BTreeMap::new(), 42, &metrics).await;
+        let cursor = window_cursor("some.key", window.end, BTreeMap::new(), 42);
+        write_cursor(None, &cursor, &metrics).await;
 
         assert_eq!(
             recorder.counters(&[
@@ -3426,15 +3570,8 @@ mod tests {
             start: Utc::now() - chrono::Duration::hours(1),
             end: Utc::now(),
         };
-        write_cursor(
-            Some(&store),
-            "source.test",
-            window.end,
-            BTreeMap::new(),
-            7,
-            &metrics,
-        )
-        .await;
+        let cursor = window_cursor("source.test", window.end, BTreeMap::new(), 7);
+        write_cursor(Some(&store), &cursor, &metrics).await;
 
         assert_eq!(
             recorder.counter("dfe_fetcher_cursor_writes_total", &[]),
@@ -3465,15 +3602,8 @@ mod tests {
         let span = chrono::Duration::hours(1);
         let first =
             lookback_window(Some(&store), "source.paced", span, None, &metrics, "test").await;
-        write_cursor(
-            Some(&store),
-            "source.paced",
-            first.end,
-            BTreeMap::new(),
-            10_000,
-            &metrics,
-        )
-        .await;
+        let cursor = window_cursor("source.paced", first.end, BTreeMap::new(), 10_000);
+        write_cursor(Some(&store), &cursor, &metrics).await;
         let second =
             lookback_window(Some(&store), "source.paced", span, None, &metrics, "test").await;
 
@@ -3485,46 +3615,6 @@ mod tests {
         assert!(
             second.start > first.start,
             "the window moved rather than being re-read from the lookback"
-        );
-    }
-
-    // -- build_fetch_window with corrupt cursor --
-
-    #[tokio::test]
-    async fn test_build_fetch_window_with_corrupt_cursor_falls_back() {
-        use crate::cursor::file::FileCursorStore;
-
-        let dir = tempfile::TempDir::new().unwrap();
-
-        // Write an invalid cursor file before creating the store. FileCursorStore
-        // skips malformed files on load, so the cache will be empty and the
-        // scheduler falls back to the default lookback window.
-        std::fs::write(
-            dir.path().join("corrupt.key.cursor.json"),
-            b"THIS IS NOT VALID JSON {{{",
-        )
-        .unwrap();
-
-        let store = FileCursorStore::new(dir.path().to_str().unwrap());
-        let metrics = Metrics::new();
-
-        let window = lookback_window(
-            Some(&store),
-            "corrupt.key",
-            chrono::Duration::hours(3),
-            None,
-            &metrics,
-            "test",
-        )
-        .await;
-        let expected_start = Utc::now() - chrono::Duration::hours(3);
-        assert!(
-            (window.start - expected_start).num_seconds().abs() < 2,
-            "corrupt cursor should fall back to default lookback (3h)"
-        );
-        assert!(
-            window.end > window.start,
-            "window end must be after window start"
         );
     }
 
@@ -3631,8 +3721,7 @@ mod tests {
         tokio::time::pause();
 
         let dir = tempfile::TempDir::new().unwrap();
-        let store: Arc<dyn CursorStore> =
-            Arc::new(FileCursorStore::new(dir.path().to_str().unwrap()));
+        let store = Arc::new(FileCursorStore::new(dir.path().to_str().unwrap()));
         let mut cfg = test_config_no_jitter();
         cfg.scheduler.default_interval_secs = 1;
         cfg.cursor.on_missing_cursor = MissingCursor::Refuse;
@@ -3644,7 +3733,7 @@ mod tests {
                 jitter_percent: 0,
             },
             shared.clone(),
-            Some(store),
+            Some(Arc::clone(&store) as Arc<dyn CursorStore>),
             "inst".into(),
         );
 
@@ -3662,7 +3751,7 @@ mod tests {
 
         for _ in 0..10 {
             tokio::time::advance(Duration::from_secs(1)).await;
-            tokio::task::yield_now().await;
+            settle(&store).await;
         }
         shutdown.cancel();
 
@@ -3699,8 +3788,7 @@ mod tests {
         tokio::time::pause();
 
         let dir = tempfile::TempDir::new().unwrap();
-        let store: Arc<dyn CursorStore> =
-            Arc::new(FileCursorStore::new(dir.path().to_str().unwrap()));
+        let store = Arc::new(FileCursorStore::new(dir.path().to_str().unwrap()));
 
         let mut cfg = crate::config::Config::default();
         cfg.scheduler.default_interval_secs = 1;
@@ -3714,7 +3802,7 @@ mod tests {
         let scheduler = Scheduler::new(
             &sched_cfg,
             shared.clone(),
-            Some(store.clone()),
+            Some(Arc::clone(&store) as Arc<dyn CursorStore>),
             "inst".into(),
         );
 
@@ -3736,7 +3824,7 @@ mod tests {
         // Advance past the initial sleep, one fetch, and the cursor write.
         for _ in 0..10 {
             tokio::time::advance(Duration::from_secs(1)).await;
-            tokio::task::yield_now().await;
+            settle(&store).await;
         }
 
         // Each connection has its OWN cursor key ({instance}.{connection_id}),
@@ -4008,9 +4096,10 @@ mod tests {
             )
         };
 
-        let _held = spawn(held, 1);
-        let _other = spawn(other, 2);
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        // A flush is held for one interval at most, so the interval outlasts the check.
+        let _held = spawn(held, 120);
+        let _other = spawn(other, 121);
+        tokio::time::sleep(Duration::from_secs(180)).await;
         assert_eq!(
             started.load(Ordering::SeqCst),
             1,

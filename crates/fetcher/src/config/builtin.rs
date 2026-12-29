@@ -39,6 +39,7 @@ use super::{
     ObjectStoreSourceConfig, OktaSourceConfig, OnePasswordSourceConfig, PypiSourceConfig, Resolved,
     SalesforceSourceConfig, SlackSourceConfig, SourcesConfig,
 };
+use crate::cursor::normalize_cursor_key;
 use crate::deployment_catalog as catalog;
 use crate::error::{Error, Result};
 
@@ -238,7 +239,8 @@ fn oauth2_identity(
 }
 
 /// The JWT-bearer identity a block's `service_account_key` names: the key JSON
-/// itself when the value opens with `{`, else the path of the key file.
+/// itself when the value opens with `{`, else the path of the key file or a
+/// spec that resolves to either.
 fn service_account_identity(key: &SensitiveString) -> InstanceAuth {
     let mut auth = InstanceAuth {
         mode: AuthKind::JwtBearer,
@@ -847,9 +849,9 @@ impl ObjectStoreSourceConfig {
                     vars: unit_vars,
                     ..UnitOverride::default()
                 };
-                if units.insert(prefix.source_tag.clone(), over).is_some() {
+                if let Some(first) = add_unit(&mut units, &prefix.source_tag, over) {
                     return Err(Error::Config(format!(
-                        "sources.object_store: `source_tag` `{}` is used by two prefixes; each prefix is a unit and needs its own",
+                        "sources.object_store: `source_tag` `{}` is used by two prefixes, first as `{first}`; each prefix is a unit and needs its own, compared without case",
                         prefix.source_tag
                     )));
                 }
@@ -874,6 +876,23 @@ impl ObjectStoreSourceConfig {
             },
         }])
     }
+}
+
+/// Adds a running unit, or returns the running one whose cursor it would share.
+fn add_unit(
+    units: &mut BTreeMap<String, UnitOverride>,
+    name: &str,
+    over: UnitOverride,
+) -> Option<String> {
+    let key = normalize_cursor_key(name);
+    let first = units
+        .iter()
+        .find(|(unit, over)| over.enabled && normalize_cursor_key(unit) == key)
+        .map(|(unit, _)| unit.clone());
+    if first.is_none() {
+        units.insert(name.to_owned(), over);
+    }
+    first
 }
 
 /// A value inside a single-quoted SOQL string literal.
@@ -1064,9 +1083,9 @@ impl GcpPubsubSourceConfig {
                 vars: unit_vars,
                 ..UnitOverride::default()
             };
-            if units.insert(sub.subscription_id.clone(), over).is_some() {
+            if let Some(first) = add_unit(&mut units, &sub.subscription_id, over) {
                 return Err(Error::Config(format!(
-                    "sources.gcp_pubsub: subscription `{}` is listed twice; each subscription is a unit and needs its own id",
+                    "sources.gcp_pubsub: subscription `{}` is listed twice, first as `{first}`; each subscription is a unit and needs its own id, compared without case",
                     sub.subscription_id
                 )));
             }
@@ -2805,12 +2824,15 @@ mod tests {
         let err = keyless.instances().unwrap_err().to_string();
         assert!(err.contains("secret_access_key"), "{err}");
 
-        let twice = s3_block(vec![
-            s3_prefix("a/", ObjectStoreFormat::Jsonl, "same", None),
-            s3_prefix("b/", ObjectStoreFormat::Jsonl, "same", None),
-        ]);
-        let err = twice.instances().unwrap_err().to_string();
-        assert!(err.contains("`same`"), "{err}");
+        for second in ["same", "Same"] {
+            let twice = s3_block(vec![
+                s3_prefix("a/", ObjectStoreFormat::Jsonl, "same", None),
+                s3_prefix("b/", ObjectStoreFormat::Jsonl, second, None),
+            ]);
+            let err = twice.instances().unwrap_err().to_string();
+            assert!(err.contains("first as `same`"), "{err}");
+            assert!(err.contains(&format!("`{second}`")), "{err}");
+        }
 
         let format_name = s3_block(vec![s3_prefix(
             "a/",
@@ -2901,13 +2923,16 @@ mod tests {
             AuthKind::GceMetadata
         );
 
-        let twice = GcpPubsubSourceConfig {
-            enabled: true,
-            subscriptions: vec![sub("same", 1), sub("same", 1)],
-            ..GcpPubsubSourceConfig::default()
-        };
-        let err = twice.instances().unwrap_err().to_string();
-        assert!(err.contains("`same`"), "{err}");
+        for second in ["same", "Same"] {
+            let twice = GcpPubsubSourceConfig {
+                enabled: true,
+                subscriptions: vec![sub("same", 1), sub(second, 1)],
+                ..GcpPubsubSourceConfig::default()
+            };
+            let err = twice.instances().unwrap_err().to_string();
+            assert!(err.contains("first as `same`"), "{err}");
+            assert!(err.contains(&format!("`{second}`")), "{err}");
+        }
     }
 
     #[test]

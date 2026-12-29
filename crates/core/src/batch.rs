@@ -137,6 +137,8 @@ pub enum Refusal {
     /// The row is an array of anything but objects, or text with a line that
     /// starts with JSON.
     Text,
+    /// The row's records would not fit in the memory limit once split.
+    Budget,
 }
 
 impl Refusal {
@@ -151,6 +153,9 @@ impl Refusal {
                 "the record opens as a JSON array the fetcher could not split into objects stamped with their org"
             }
             Self::Text => "the record holds JSON the fetcher could not stamp with its org",
+            Self::Budget => {
+                "the record splits into more objects than fit in the fetcher's memory limit"
+            }
         }
     }
 }
@@ -335,6 +340,13 @@ impl Batcher {
     #[must_use]
     pub fn is_settled(&self) -> bool {
         self.rows.is_empty() && self.marks.is_empty()
+    }
+
+    /// Whether a mark is held, so the buffered rows move a position or
+    /// acknowledge a message.
+    #[must_use]
+    pub fn holds_marks(&self) -> bool {
+        !self.marks.is_empty()
     }
 
     /// Rows buffered.

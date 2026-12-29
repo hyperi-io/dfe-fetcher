@@ -17,6 +17,8 @@ output:
   kafka:
     brokers: ["localhost:19092"]
     client_id: "dfe-fetcher-pgo"
+    # The workload's broker starts with no topics.
+    allow_auto_create_topics: true
     librdkafka_overrides:
       linger.ms: "10"
       compression.type: "zstd"
@@ -61,10 +63,12 @@ sources:
     services:
       - name: cloudtrail
       - name: guardduty
+      - name: config
 
   gcp:
     enabled: true
     project_id: "pgo-project"
+    credential_secret: "env:PGO_GCP_TOKEN"
     interval_secs: 1
     topic: "gcp"
     services:

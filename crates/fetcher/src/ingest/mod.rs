@@ -12,7 +12,8 @@
 //! server, which delivers it through the extractor sink to the outputs. A
 //! POST is never held for the output: when the pipeline is not ready or the
 //! record is backpressured the answer is `503` with `Retry-After` at once,
-//! so the client backs off and re-sends. With `ingest.acknowledgements` off,
+//! so the client backs off and re-sends. A body that splits into more objects
+//! than the memory limit can hold is `413`. With `ingest.acknowledgements` off,
 //! a ready pipeline answers `200` at once and delivers the record after. At
 //! most `accumulate.in_flight` such deliveries run at once, and past that the
 //! answer is `503` with `Retry-After`.
@@ -53,7 +54,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::IngestConfig;
 use crate::error::Error;
-use crate::extractor::ExtractorSink;
+use crate::extractor::{Arrival, ExtractorSink, HOLD_BACKOFF, Prepared};
 use crate::metrics::{ExtractorFailure, Metrics};
 use crate::pipeline::{IntakeAcks, PipelineState};
 
@@ -63,6 +64,13 @@ const RETRY_AFTER_SECS: &str = "5";
 /// Records delivered after their POST was answered that failed, for the
 /// sampled log.
 static DROPPED_AFTER_ANSWER: AtomicU64 = AtomicU64::new(0);
+
+/// Shortest gap between two logs of a held or refused record, in ms.
+const HOLD_WARN_EVERY_MS: u64 = 60_000;
+/// When a held answered record was last warned of.
+static HELD_WARNED: AtomicU64 = AtomicU64::new(0);
+/// When a record the memory limit can never hold was last warned of.
+static OVER_BUDGET_WARNED: AtomicU64 = AtomicU64::new(0);
 
 /// Shortest gap between two logged accepted requests, in ms: what
 /// [`record_rejection`] holds refused ones to.
@@ -109,32 +117,37 @@ impl IngestState {
         }
     }
 
-    /// Deliver a record after its POST is answered, on the intake tracker so
-    /// shutdown waits for it. A failure is counted dropped.
+    /// Deliver one POSTed record, or with `acknowledgements` off take it for
+    /// delivery on the intake tracker, which shutdown waits for.
     ///
     /// # Errors
     ///
-    /// [`Error::Backpressured`] when `accumulate.in_flight` deliveries are
-    /// already in flight, so the client is told to retry.
-    fn deliver_after_answer(
-        &self,
-        after_answer: &AfterAnswer,
-        source: &str,
-        topic: &str,
-        body: Bytes,
-    ) -> Result<(), Error> {
+    /// [`Error::OverBudget`] for a record whose split the memory limit can
+    /// never hold, and [`Error::Backpressured`] when there is no room for it
+    /// now, the output refuses it, or `accumulate.in_flight` answered records
+    /// are still being delivered.
+    async fn deliver(&self, source: &str, topic: &str, body: Bytes) -> Result<(), Error> {
+        let Some(after_answer) = &self.after_answer else {
+            let arrival = arrival(source, topic, body);
+            return self.sink.deliver([arrival]).await.map(|_| ());
+        };
         let Ok(permit) = Arc::clone(&after_answer.permits).try_acquire_owned() else {
             return Err(Error::Backpressured(
                 "accumulate.in_flight answered records are already being delivered".into(),
             ));
         };
+        // Before the answer, so a record there is no room for is refused.
+        let ready = self
+            .sink
+            .prepare(arrival(source, topic, body.clone()))
+            .await?;
         let sink = after_answer.sink.clone();
         let metrics = Arc::clone(&self.metrics);
         let (source, topic) = (source.to_owned(), topic.to_owned());
         self.sink.state().intake().spawn(async move {
             // Held until the delivery ends, so at most `accumulate.in_flight` records wait here.
             let _permit = permit;
-            if let Err(e) = sink.deliver(&source, "ingest", &topic, body).await {
+            if let Err(e) = deliver_until_taken(&sink, &source, &topic, body, ready).await {
                 metrics.add_extractor_records_failed("ingest", ExtractorFailure::Dropped, 1);
                 if scalo::logger::log_sampled(&DROPPED_AFTER_ANSWER, 100) {
                     error!(
@@ -152,11 +165,12 @@ impl IngestState {
     }
 
     /// Deliver one POSTed record and answer the client: `200` when the
-    /// output took it, `503` with `Retry-After` at once when the pipeline
-    /// is not ready or the output is backpressured, `503` for any other
-    /// failure. With `acknowledgements` off, `200` once a ready pipeline has
-    /// the record, delivered after, and `503` with `Retry-After` when
-    /// `accumulate.in_flight` such deliveries are already in flight.
+    /// output took it, `413` when it splits into more objects than the memory
+    /// limit can hold, `503` with `Retry-After` at once when the pipeline is
+    /// not ready, has no room for it now or the output is backpressured, `503`
+    /// for any other failure. With `acknowledgements` off, `200` once a ready
+    /// pipeline has the record, delivered after, and `503` with `Retry-After`
+    /// when `accumulate.in_flight` such deliveries are already in flight.
     async fn ingest(&self, source: &str, topic: &str, body: Bytes) -> Response {
         let start = std::time::Instant::now();
         if body.is_empty() {
@@ -167,12 +181,21 @@ impl IngestState {
         debug!(source, topic, bytes = body.len(), "Ingest received");
         self.metrics.add_records_fetched(1);
         let outcome = if !self.sink.state().is_ready() {
-            Err(Error::Backpressured("pipeline not ready".into()))
-        } else if let Some(after_answer) = &self.after_answer {
-            self.deliver_after_answer(after_answer, source, topic, body)
+            Err(not_ready())
         } else {
-            self.sink.deliver(source, "ingest", topic, body).await
+            self.deliver(source, topic, body).await
         };
+        self.answer(start, source, topic, outcome)
+    }
+
+    /// The answer to a POST for `source` that arrived at `start`, counted.
+    fn answer(
+        &self,
+        start: std::time::Instant,
+        source: &str,
+        topic: &str,
+        outcome: Result<(), Error>,
+    ) -> Response {
         self.metrics.record_ingest_duration(start.elapsed());
         match outcome {
             Ok(()) => {
@@ -192,6 +215,17 @@ impl IngestState {
                 )
                     .into_response()
             }
+            Err(e @ Error::OverBudget { .. }) => {
+                self.metrics.inc_ingest_request("error");
+                if scalo::logger::log_debounced(&OVER_BUDGET_WARNED, HOLD_WARN_EVERY_MS) {
+                    warn!(source, topic, error = %e, "Ingest refused a record (debounced, max 1/min)");
+                }
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "too many records in one request",
+                )
+                    .into_response()
+            }
             Err(e) => {
                 self.metrics.inc_ingest_request("error");
                 error!(source, topic, error = %e, "Failed to deliver ingest message");
@@ -201,17 +235,80 @@ impl IngestState {
     }
 }
 
-/// Bearer token authentication middleware over the two `/ingest` routes. The
-/// probe routes scalo's `HttpServer` serves sit outside it. When no token is
-/// configured, all requests pass through.
-async fn auth_middleware(
+/// One POSTed record as the sink takes it.
+fn arrival<'a>(source: &'a str, topic: &'a str, payload: Bytes) -> Arrival<'a> {
+    Arrival {
+        source,
+        fetcher_source: "ingest",
+        topic,
+        payload,
+    }
+}
+
+fn not_ready() -> Error {
+    Error::Backpressured("pipeline not ready".into())
+}
+
+/// Send `ready`, the rows of an answered `body`, again with a growing pause
+/// until the outputs take them, for as long as the process runs. Only a
+/// failure no retry can clear (no output configured) ends it sooner.
+async fn deliver_until_taken(
+    sink: &ExtractorSink,
+    source: &str,
+    topic: &str,
+    body: Bytes,
+    ready: Prepared,
+) -> Result<(), Error> {
+    let shutdown = sink.state().shutdown();
+    let mut failures: u32 = 0;
+    let mut sent = sink.emit(ready).await;
+    while let Err(e) = &sent
+        && !matches!(e, Error::Config(_))
+        && !shutdown.is_cancelled()
+    {
+        failures = failures.saturating_add(1);
+        let pause = HOLD_BACKOFF.delay(failures);
+        if scalo::logger::log_debounced(&HELD_WARNED, HOLD_WARN_EVERY_MS) {
+            warn!(
+                source,
+                topic,
+                error = %e,
+                retry_in_ms = pause.as_millis(),
+                "Outputs cannot take an answered ingest record: holding it until they recover"
+            );
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => {}
+            () = tokio::time::sleep(pause) => {}
+        }
+        sent = sink.deliver([arrival(source, topic, body.clone())]).await;
+    }
+    sent.map(|_| ())
+}
+
+/// Admits a request to the two `/ingest` routes before its body is read: a
+/// bearer token when one is configured, then a ready pipeline. The probe routes
+/// scalo's `HttpServer` serves sit outside it.
+async fn admit_middleware(
     State(state): State<Arc<IngestState>>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let Some(tokens) = &state.auth_token else {
-        return next.run(request).await;
-    };
+    let start = std::time::Instant::now();
+    if let Some(tokens) = &state.auth_token
+        && let Err(refused) = authenticate(tokens, &request)
+    {
+        return refused.into_response();
+    }
+    if !state.sink.state().is_ready() {
+        state.metrics.add_records_fetched(1);
+        return state.answer(start, request.uri().path(), "", Err(not_ready()));
+    }
+    next.run(request).await
+}
+
+/// Check `request`'s bearer token against `tokens`.
+fn authenticate(tokens: &BearerTokens, request: &Request<Body>) -> Result<(), StatusCode> {
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -222,12 +319,12 @@ async fn auth_middleware(
         .map(|value| value.to_str().unwrap_or_default());
     if let Err(rejection) = tokens.verify(authorization) {
         record_rejection("ingest_bearer", rejection, peer);
-        return StatusCode::UNAUTHORIZED.into_response();
+        return Err(StatusCode::UNAUTHORIZED);
     }
     if scalo::logger::log_debounced(&AUTH_LOGGED, AUTH_LOG_INTERVAL_MS) {
         security::auth_success("ingest_bearer", "container_extractor", peer);
     }
-    next.run(request).await
+    Ok(())
 }
 
 /// Start the ingest HTTP server: bind its listener, then serve on its own
@@ -294,10 +391,16 @@ pub async fn spawn_ingest_server(
         .route("/ingest/{source}", post(handle_ingest))
         .route("/ingest/{source}/{topic}", post(handle_ingest_with_topic))
         .with_state(state.clone())
-        .layer(axum::middleware::from_fn_with_state(state, auth_middleware))
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            admit_middleware,
+        ))
         .layer(axum::extract::DefaultBodyLimit::max(config.max_body_size));
 
-    let server = HttpServer::new(HttpServerConfig::new(&config.bind_address));
+    let server = HttpServer::new(HttpServerConfig {
+        max_body_bytes: config.max_body_size,
+        ..HttpServerConfig::new(&config.bind_address)
+    });
     let (handle, serving) = server
         .serve_with_handle(app)
         .await
@@ -383,16 +486,21 @@ mod tests {
         auth_token: Option<String>,
         acknowledgements: AcknowledgementsConfig,
     ) -> (Router, Arc<PipelineState>) {
-        let shared = SharedConfig::new(config);
-        let metrics = Arc::new(Metrics::new());
-        let pipeline = Arc::new(PipelineState::for_tests(
-            shared,
-            Arc::clone(&metrics),
-            output,
-        ));
+        let pipeline =
+            PipelineState::for_tests(SharedConfig::new(config), Arc::new(Metrics::new()), output);
+        app_over_state(pipeline, auth_token, acknowledgements)
+    }
+
+    /// The test app over `pipeline`.
+    fn app_over_state(
+        pipeline: PipelineState,
+        auth_token: Option<String>,
+        acknowledgements: AcknowledgementsConfig,
+    ) -> (Router, Arc<PipelineState>) {
+        let pipeline = Arc::new(pipeline);
         let state = Arc::new(IngestState::new(
             pipeline.clone(),
-            metrics,
+            Arc::new(Metrics::new()),
             auth_token,
             acknowledgements,
         ));
@@ -401,21 +509,213 @@ mod tests {
             .route("/ingest/{source}", post(handle_ingest))
             .route("/ingest/{source}/{topic}", post(handle_ingest_with_topic))
             .with_state(state.clone())
-            .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                admit_middleware,
+            ));
 
         (app, pipeline)
     }
 
     async fn post_event(app: Router, uri: &str) -> axum::response::Response {
+        post_body(app, uri, r#"{"event":"test"}"#).await
+    }
+
+    async fn post_body(app: Router, uri: &str, body: impl Into<Body>) -> axum::response::Response {
         app.oneshot(
             Request::builder()
                 .method("POST")
                 .uri(uri)
-                .body(Body::from(r#"{"event":"test"}"#))
+                .body(body.into())
                 .unwrap(),
         )
         .await
         .unwrap()
+    }
+
+    /// An in-process output that holds `records` until they are read.
+    fn memory_output(records: usize) -> crate::output::OutputManager {
+        use scalo::transport::{MemoryConfig, MemoryTransport};
+
+        let transport = MemoryTransport::new(&MemoryConfig {
+            buffer_size: records,
+            ..MemoryConfig::default()
+        })
+        .expect("memory transport");
+        crate::output::OutputManager::memory(Arc::new(transport))
+    }
+
+    /// The test app over an in-process output, `short` bytes under the
+    /// smallest memory limit `body` posted to `/ingest/tool` is split in.
+    fn limited_app(
+        body: &Bytes,
+        acknowledgements: bool,
+        short: u64,
+    ) -> (Router, Arc<PipelineState>) {
+        let pipeline = PipelineState::for_tests(
+            SharedConfig::new(Config::default()),
+            Arc::new(Metrics::new()),
+            Some(memory_output(1000)),
+        );
+        let smallest = pipeline.limit_to_split("tool", "ingest", body);
+        app_over_state(
+            pipeline.limited_to(smallest - short),
+            None,
+            AcknowledgementsConfig::new(acknowledgements),
+        )
+    }
+
+    /// Twenty small objects in one array.
+    fn several() -> Bytes {
+        Bytes::from(format!("[{}{{}}]", "{},".repeat(19)))
+    }
+
+    fn assert_retry(response: &axum::response::Response) {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get(header::RETRY_AFTER).unwrap(),
+            RETRY_AFTER_SECS
+        );
+    }
+
+    /// A body that splits into more than its share of the memory limit is
+    /// answered `413`, whether the answer waits for delivery or not.
+    #[tokio::test]
+    async fn a_body_past_its_share_of_the_memory_limit_is_answered_413() {
+        for acknowledgements in [true, false] {
+            for (short, want) in [(0, StatusCode::OK), (8, StatusCode::PAYLOAD_TOO_LARGE)] {
+                let (app, _) = limited_app(&several(), acknowledgements, short);
+                let response = post_body(app, "/ingest/tool", several()).await;
+                assert_eq!(
+                    response.status(),
+                    want,
+                    "acknowledgements {acknowledgements}, {short} bytes short"
+                );
+            }
+        }
+    }
+
+    /// A body there is no room for now is answered `503` with `Retry-After`,
+    /// and taken once there is.
+    #[tokio::test]
+    async fn a_body_with_no_room_for_it_yet_is_answered_503_with_retry_after() {
+        for acknowledgements in [true, false] {
+            let (app, pipeline) = limited_app(&several(), acknowledgements, 0);
+            let guard = pipeline.memory_guard();
+            let other = guard
+                .lease(guard.limit_bytes() / 2)
+                .expect("half the limit");
+            assert!(pipeline.is_ready(), "half the limit is under the threshold");
+
+            assert_retry(&post_body(app.clone(), "/ingest/tool", several()).await);
+
+            drop(other);
+            let response = post_body(app, "/ingest/tool", several()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
+
+    /// A pipeline that is not ready answers before it reads the body.
+    #[tokio::test]
+    async fn a_pipeline_that_is_not_ready_never_reads_the_body() {
+        use std::sync::atomic::AtomicBool;
+
+        let (app, pipeline) = limited_app(&several(), true, 0);
+        let guard = pipeline.memory_guard();
+        let _other = guard.lease(guard.limit_bytes()).expect("the whole limit");
+        let read = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&read);
+        let body = Body::from_stream(futures::stream::once(async move {
+            seen.store(true, Ordering::Relaxed);
+            Ok::<_, std::convert::Infallible>(Bytes::from_static(b"{}"))
+        }));
+
+        assert_retry(&post_body(app, "/ingest/tool", body).await);
+
+        assert!(!read.load(Ordering::Relaxed), "the body was read");
+    }
+
+    /// The server takes a body up to `ingest.max_body_size`, past the size it
+    /// would stop at by default, and refuses one over it.
+    #[tokio::test]
+    async fn a_body_is_taken_up_to_max_body_size() {
+        const MIB: usize = 1024 * 1024;
+
+        let metrics = Arc::new(Metrics::new());
+        let pipeline = Arc::new(PipelineState::for_tests(
+            SharedConfig::new(Config::default()),
+            Arc::clone(&metrics),
+            Some(memory_output(100_000)),
+        ));
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|free| free.local_addr())
+            .unwrap();
+        let config = IngestConfig {
+            enabled: true,
+            bind_address: address.to_string(),
+            max_body_size: 20 * MIB,
+            allow_unauthenticated: true,
+            ..Default::default()
+        };
+        let shutdown = CancellationToken::new();
+        let server = spawn_ingest_server(&config, pipeline, metrics, shutdown.clone())
+            .await
+            .expect("started")
+            .expect("enabled");
+
+        let object = format!(r#"{{"a":"{}"}}"#, "x".repeat(1015));
+        let client = reqwest::Client::new();
+        for (mib, want) in [(18, 200), (21, 413)] {
+            let answer = client
+                .post(format!("http://{address}/ingest/tool"))
+                .body(object.repeat(mib * MIB / object.len()))
+                .send()
+                .await
+                .expect("answered");
+            assert_eq!(answer.status().as_u16(), want, "{mib} MiB");
+        }
+        shutdown.cancel();
+        server.await.unwrap().expect("a clean stop");
+    }
+
+    /// With acknowledgements off, a record already answered is sent again
+    /// after a failure that passes: here a dead-letter queue that can't be
+    /// written to, then can.
+    #[tokio::test]
+    async fn an_answered_record_is_sent_again_after_a_failure_that_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dlq = Config::default().dlq;
+        dlq.enabled = true;
+        dlq.mode = scalo::dlq::DlqMode::FileOnly;
+        dlq.file.path = dir.path().to_path_buf();
+        let dlq = scalo::dlq::Dlq::spawn(&dlq, "dfe-fetcher", None, CancellationToken::new())
+            .expect("dlq");
+        // A plain file where the queue's directory belongs: every write fails.
+        let queue = dir.path().join("dfe-fetcher");
+        std::fs::remove_dir_all(&queue).unwrap();
+        std::fs::write(&queue, b"not a directory").unwrap();
+        let pipeline = PipelineState::for_tests_with_dlq(
+            SharedConfig::new(Config::default()),
+            Arc::new(Metrics::new()),
+            Some(memory_output(1)),
+            dlq,
+        );
+        let (app, _pipeline) = app_over_state(pipeline, None, AcknowledgementsConfig::new(false));
+
+        let response = post_body(app, "/ingest/tool", r#"{"a":1} not json"#).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::remove_file(&queue).unwrap();
+        std::fs::create_dir(&queue).unwrap();
+
+        let held = queue.join("dlq.ndjson");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !std::fs::read_to_string(&held).is_ok_and(|text| text.lines().count() == 1) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the record reaches the queue once it can be written to");
     }
 
     /// A pipeline whose output is down is not ready (the predicate the
@@ -798,7 +1098,7 @@ mod tests {
 
     /// Auth middleware must handle a long (256-byte) bearer token correctly.
     #[tokio::test]
-    async fn test_auth_middleware_long_token() {
+    async fn test_admit_middleware_long_token() {
         let token: String = "a".repeat(256);
         let (app, _) = test_app_with_auth(Some(token.clone()));
 
@@ -905,7 +1205,7 @@ mod tests {
     /// `Authorization: Bearer ` (with trailing space, empty token) must be
     /// rejected -- empty string token will never match the configured token.
     #[tokio::test]
-    async fn test_auth_middleware_bearer_prefix_empty_token() {
+    async fn test_admit_middleware_bearer_prefix_empty_token() {
         let (app, _) = test_app_with_auth(Some("secret-token-123".to_string()));
 
         let response = app

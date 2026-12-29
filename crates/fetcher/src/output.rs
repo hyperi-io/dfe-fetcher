@@ -73,6 +73,7 @@ fn retry_rank(e: &Error) -> u8 {
         | Error::Credential(_)
         | Error::Io(_)
         | Error::Transport(_)
+        | Error::OverBudget { .. }
         | Error::Cursor(_)
         | Error::Shutdown
         | Error::Dlq(_)
@@ -692,7 +693,7 @@ pub fn build_scalo_kafka_config(legacy: &LegacyKafkaConfig) -> ScaloKafkaConfig 
         config.sasl_username = Some(sasl.username.clone());
         config.sasl_password = Some(sasl.password.clone());
     }
-    config.security_protocol = match (sasl_active, legacy.tls.enabled) {
+    config.security_protocol = match (sasl_active, legacy.tls.is_enabled()) {
         (true, true) => "sasl_ssl".to_string(),
         (true, false) => "sasl_plaintext".to_string(),
         (false, true) => "ssl".to_string(),
@@ -700,7 +701,7 @@ pub fn build_scalo_kafka_config(legacy: &LegacyKafkaConfig) -> ScaloKafkaConfig 
     };
 
     // Map TLS settings
-    if legacy.tls.enabled {
+    if legacy.tls.is_enabled() {
         config.tls.clone_from(&legacy.tls.client);
     }
 
@@ -900,7 +901,7 @@ mod tests {
             username: "user1".to_string(),
             password: "pass1".into(),
         });
-        legacy.tls.enabled = true;
+        legacy.tls.enabled = Some(true);
 
         let result = build_scalo_kafka_config(&legacy);
         assert_eq!(result.security_protocol, "sasl_ssl");
@@ -917,7 +918,7 @@ mod tests {
             username: "admin".to_string(),
             password: "secret".into(),
         });
-        legacy.tls.enabled = false;
+        legacy.tls.enabled = Some(false);
 
         let result = build_scalo_kafka_config(&legacy);
         assert_eq!(result.security_protocol, "sasl_plaintext");
@@ -926,7 +927,7 @@ mod tests {
     #[test]
     fn test_build_scalo_kafka_config_tls_no_sasl() {
         let mut legacy = KafkaConfig::default();
-        legacy.tls.enabled = true;
+        legacy.tls.enabled = Some(true);
         // No SASL configured
 
         let result = build_scalo_kafka_config(&legacy);
@@ -1091,9 +1092,9 @@ mod tests {
     #[test]
     fn test_build_scalo_kafka_config_tls_cert_files() {
         let mut legacy = KafkaConfig::default();
-        legacy.tls.enabled = true;
-        legacy.tls.client = scalo::tls_config::ClientTlsConfig {
-            trust: scalo::tls_config::TrustChoice::Bundle,
+        legacy.tls.enabled = Some(true);
+        legacy.tls.client = scalo::tls::ClientTlsConfig {
+            trust: scalo::tls::TrustChoice::Bundle,
             ca_paths: vec!["/certs/ca.pem".into()],
             client_cert_path: Some("/certs/client.pem".into()),
             client_key_path: Some("/certs/client-key.pem".into()),
@@ -1287,7 +1288,7 @@ mod tests {
     fn test_build_scalo_kafka_config_sasl_none() {
         let mut legacy = KafkaConfig::default();
         legacy.sasl = None;
-        legacy.tls.enabled = false;
+        legacy.tls.enabled = Some(false);
 
         let result = build_scalo_kafka_config(&legacy);
 
@@ -1309,7 +1310,7 @@ mod tests {
             username: "u".to_string(),
             password: "p".into(),
         });
-        legacy.tls.enabled = true;
+        legacy.tls.enabled = Some(true);
         legacy.tls.client.ca_paths = vec!["/certs/ca.pem".into()];
 
         let result = build_scalo_kafka_config(&legacy);

@@ -53,6 +53,15 @@ pub enum Error {
     #[error("destination backpressured: {0}")]
     Backpressured(String),
 
+    /// The record splits into more objects than the memory limit can ever hold.
+    #[error(
+        "the record splits into more objects than fit in the memory limit ({limit} bytes); send fewer in one request"
+    )]
+    OverBudget {
+        /// The memory limit.
+        limit: u64,
+    },
+
     /// Cursor store error.
     #[error("cursor error: {0}")]
     Cursor(String),

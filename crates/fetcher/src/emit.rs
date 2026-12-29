@@ -23,8 +23,10 @@
 //! outputs that have not taken it, the wait doubling up to a few seconds,
 //! until they take it, so a slow output never makes the tick fetch its window
 //! again. A timed-out delivery, a lost broker or a missing topic is
-//! backpressure too. Once shutdown is signalled it is re-sent for 6 s more,
-//! since an intake record has no upstream copy, and then given up. The batch
+//! backpressure too. Once shutdown is signalled, or the batch's source is
+//! stopped, it is re-sent for 6 s more, since an intake record has no upstream
+//! copy, and then given up. A source of several units gives it up after one
+//! interval in which no output took a record. The batch
 //! keeps its memory lease while held, so the memory brake stops new fetches,
 //! and each pass that leaves records held counts one in
 //! `transport_backpressured_total{transport="output"}`. A batch still held
@@ -56,6 +58,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use scalo::backoff::Backoff;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use dfe_fetcher_core::batch::{Batch, Outbound, Tenancy};
@@ -71,7 +74,7 @@ const BACKPRESSURE_BACKOFF: Backoff =
     Backoff::new(Duration::from_millis(200), Duration::from_secs(5));
 /// How long a batch is held before its tick gives up its concurrency permit.
 const PERMIT_KEPT_FOR: Duration = Duration::from_secs(5);
-/// How long a held subset is still re-sent once shutdown is signalled.
+/// How long a held subset is still re-sent once shutdown is signalled or its source stopped.
 const SHUTDOWN_RESEND_FOR: Duration = Duration::from_secs(6);
 /// How long a batch is held before it is warned of, and the least time between two such warnings.
 const HELD_WARN_EVERY_MS: u64 = 30_000;
@@ -87,7 +90,7 @@ static HELD_WARNED_AT: AtomicU64 = AtomicU64::new(0);
 enum Hold {
     /// Refuse them after one pass, for an intake that answers a waiting client.
     Once,
-    /// Re-send them until the output takes them, or for [`SHUTDOWN_RESEND_FOR`] after shutdown.
+    /// Re-send them until the output takes them, a stop ends the hold or the emitter's limit passes.
     UntilTaken,
 }
 
@@ -135,12 +138,24 @@ pub struct EmitReport {
     pub dropped: u64,
 }
 
+impl std::ops::AddAssign for EmitReport {
+    fn add_assign(&mut self, other: Self) {
+        self.sent += other.sent;
+        self.dead_lettered += other.dead_lettered;
+        self.dropped += other.dropped;
+    }
+}
+
 /// Sends batches through the pipeline's output.
 #[derive(Clone)]
 pub struct Emitter {
     state: Arc<PipelineState>,
     metrics: Arc<Metrics>,
     in_flight: usize,
+    /// Ends a hold as the process's shutdown does.
+    stop: CancellationToken,
+    /// The longest a batch is held with no record of it taken, `None` for no limit.
+    hold_for: Option<Duration>,
 }
 
 impl Emitter {
@@ -148,17 +163,28 @@ impl Emitter {
     #[must_use]
     pub fn new(state: Arc<PipelineState>, metrics: Arc<Metrics>, in_flight: usize) -> Self {
         Self {
+            stop: state.shutdown().clone(),
             state,
             metrics,
             in_flight: in_flight.max(1),
+            hold_for: None,
         }
     }
 
-    /// The same emitter with `in_flight` concurrent sends per flush.
+    /// The same emitter for one source: `in_flight` concurrent sends per flush,
+    /// and a hold that ends 6 s after `stop` or once `hold_for` passes with no
+    /// record taken.
     #[must_use]
-    pub fn with_in_flight(&self, in_flight: usize) -> Self {
+    pub fn for_source(
+        &self,
+        in_flight: usize,
+        stop: CancellationToken,
+        hold_for: Option<Duration>,
+    ) -> Self {
         Self {
             in_flight: in_flight.max(1),
+            stop,
+            hold_for,
             ..self.clone()
         }
     }
@@ -177,9 +203,11 @@ impl Emitter {
     /// # Errors
     ///
     /// Returns [`Error::Shutdown`] when a held subset is still refused
-    /// 6 s after shutdown is signalled, [`Error::Config`] when
-    /// no output is configured, and [`Error::Transport`] when the transport
-    /// fails for every record or a refused record cannot be dead-lettered.
+    /// 6 s after shutdown is signalled or the source is stopped,
+    /// [`Error::Backpressured`] when a source's limit on a hold passes,
+    /// [`Error::Config`] when no output is configured, and
+    /// [`Error::Transport`] when the transport fails for every record or a
+    /// refused record cannot be dead-lettered.
     pub async fn emit(&self, batch: Batch) -> Result<EmitReport> {
         let org = self.state.org_id();
         self.run(batch, Hold::UntilTaken, &org).await
@@ -224,6 +252,7 @@ impl Emitter {
             .count();
         let shutdown = self.state.shutdown();
         let held_since = tokio::time::Instant::now();
+        let mut last_taken = held_since;
         let mut failures: u32 = 0;
         let mut attempts: u32 = 0;
         let mut give_up_at: Option<tokio::time::Instant> = None;
@@ -237,6 +266,7 @@ impl Emitter {
             // An output that took part of the subset is draining, so the next pass comes soon.
             if pending.len() < before {
                 failures = 0;
+                last_taken = tokio::time::Instant::now();
             }
             failures = failures.saturating_add(1);
             let backoff = BACKPRESSURE_BACKOFF.delay(failures);
@@ -267,7 +297,7 @@ impl Emitter {
                 retry_in_ms = backoff.as_millis(),
                 "re-sending the backpressured subset of a batch"
             );
-            if shutdown.is_cancelled() {
+            if shutdown.is_cancelled() || self.stop.is_cancelled() {
                 let now = tokio::time::Instant::now();
                 let deadline = *give_up_at.get_or_insert(now + SHUTDOWN_RESEND_FOR);
                 if now >= deadline {
@@ -275,10 +305,22 @@ impl Emitter {
                 }
                 tokio::time::sleep(backoff.min(deadline - now)).await;
             } else {
+                let left = self
+                    .hold_for
+                    .map(|limit| limit.saturating_sub(last_taken.elapsed()));
+                if left.is_some_and(|left| left.is_zero()) {
+                    return Err(Error::Backpressured(format!(
+                        "{} of {total} records held, and no output took one for {} s",
+                        pending.len(),
+                        last_taken.elapsed().as_secs(),
+                    )));
+                }
+                let wait = left.map_or(backoff, |left| backoff.min(left));
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => {}
-                    () = tokio::time::sleep(backoff) => {}
+                    () = self.stop.cancelled() => {}
+                    () = tokio::time::sleep(wait) => {}
                 }
             }
         }
@@ -391,9 +433,8 @@ impl Emitter {
                 self.metrics.inc_records_delivered();
             }
             Err(Error::Backpressured(_)) => round.held.push((row, taken)),
-            // The record itself is refused: it goes to the DLQ whole
-            // (truncation is the oversize policy, not this path) and the batch
-            // goes on.
+            // The record itself is refused: it goes to the DLQ whole and the
+            // batch goes on.
             Err(Error::TransportRecord(e)) => round.refused.push(DeadLetter {
                 topic: row.topic,
                 source: row.source,
@@ -854,6 +895,34 @@ mod tests {
             2,
             "one copy of each record, not one per held pass"
         );
+    }
+
+    /// A slow output that keeps taking records restarts a source's limit on a
+    /// hold, so a batch that needs longer than the limit is delivered whole.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_an_output_keeps_taking_from_outlasts_the_hold_limit() {
+        use scalo::transport::TransportReceiver;
+
+        let limit = Duration::from_secs(5);
+        let transport = full_transport().await;
+        let emitter = emitter_on("{}\n", Arc::clone(&transport)).for_source(
+            4,
+            CancellationToken::new(),
+            Some(limit),
+        );
+        let started = tokio::time::Instant::now();
+        let held = tokio::spawn(async move {
+            let rows = [r#"{"a":1}"#, r#"{"a":2}"#, r#"{"a":3}"#, r#"{"a":4}"#];
+            emitter.emit(batch(&rows)).await
+        });
+        while !held.is_finished() {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = tokio::time::timeout(Duration::from_millis(1), transport.recv(1)).await;
+        }
+
+        let report = held.await.expect("joined").expect("delivered");
+        assert_eq!(report.sent, 4);
+        assert!(started.elapsed() > limit * 2, "{:?}", started.elapsed());
     }
 
     /// A backpressured batch is held past any fixed retry budget, keeps its

@@ -67,6 +67,8 @@ pub type SharedConfig = scalo::config::shared::SharedConfig<Config>;
 /// refused and the running config kept, and an intake that cannot start on its
 /// new settings goes back to its last working ones, or stays stopped when its
 /// token, `allow_unauthenticated`, `allow_insecure_transport` or TLS changed.
+/// While a reloaded `ingest.auth_token` does not resolve, a listener that had a
+/// token keeps running on it and one that had none is stopped.
 /// Not every setting takes effect without a restart.
 ///
 /// **Hot-reloaded:**
@@ -100,6 +102,8 @@ pub type SharedConfig = scalo::config::shared::SharedConfig<Config>;
 /// - `config_reload_secs` -- the reloader's own intervals are set at startup
 /// - `rest_client.*` -- the REST client and credential exchange client are
 ///   built at startup
+/// - `scaling.*` -- scaling pressure is built at startup
+/// - `version_check.*` -- the check is set up at startup
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Config {
@@ -173,8 +177,7 @@ pub struct Config {
     #[serde(default)]
     pub accumulate: AccumulateConfig,
 
-    /// When a framework row is too large to send, and how much of it the
-    /// dead-letter copy keeps.
+    /// When a framework row is too large to send.
     #[serde(default)]
     pub oversize: OversizePolicy,
 
@@ -222,11 +225,12 @@ pub struct SelfRegulationConfig {
     pub pause_above: f64,
     /// Memory pressure ratio at which polling resumes; below `pause_above`.
     pub resume_below: f64,
-    /// Longest one pause lasts: memory the pause itself cannot release (a
-    /// pumped cursor, a file chunk, an open row) may hold the ratio above
-    /// `resume_below` for ever, so after this many seconds the source flushes
-    /// what it holds and polls on; `self_regulation_inbound_paused` is the
-    /// signal an alert watches for a pause that keeps recurring.
+    /// Longest one pause lasts, above 0 while `enabled`: the source flushes
+    /// what it holds, waits up to this many seconds for the ratio to fall, then
+    /// polls on, because memory the pause itself cannot release (a pumped
+    /// cursor, a file chunk, an open row) may hold it above `resume_below` for
+    /// ever. `self_regulation_inbound_paused` is the signal an alert watches for
+    /// a pause that keeps recurring.
     pub max_hold_secs: u64,
 }
 
@@ -318,15 +322,29 @@ fn default_org_id() -> String {
 /// The fleet DLQ standard: one fixed per-app topic and the shared spool path.
 ///
 /// Fetcher entries carry topic destinations, so scalo's per-table routing would
-/// target `{topic}.dlq` names nothing creates. A config file with no `dlq:` key
-/// takes this; a partial `dlq:` block reverts its unset fields to scalo's own
-/// defaults.
+/// target `{topic}.dlq` names nothing creates.
 fn default_dlq() -> DlqConfig {
     let mut dlq = DlqConfig::default();
     dlq.kafka.routing = scalo::dlq::DlqRouting::Common;
     dlq.kafka.common_topic = Some("dfe_fetcher_dlq".to_string());
     dlq.file.path = "/var/spool/dfe/dlq".into();
     dlq
+}
+
+/// Give the [`default_dlq`] values to the fields `written` leaves out, since a
+/// `dlq:` block written in part deserialises them as scalo's own.
+fn fill_dlq(dlq: &mut DlqConfig, written: &serde_json::Value) {
+    let own = default_dlq();
+    let unset = |field: &str| written.pointer(field).is_none();
+    if unset("/dlq/file/path") {
+        dlq.file.path = own.file.path;
+    }
+    if unset("/dlq/kafka/routing") {
+        dlq.kafka.routing = own.kafka.routing;
+    }
+    if unset("/dlq/kafka/common_topic") {
+        dlq.kafka.common_topic = own.kafka.common_topic;
+    }
 }
 
 impl Default for Config {
@@ -438,6 +456,7 @@ impl Config {
         let cascade: serde_json::Value = cfg
             .unmarshal()
             .map_err(|e| Error::Config(format!("failed to parse configuration: {e}")))?;
+        fill_dlq(&mut config.dlq, &cascade);
         apply_nested_env(&mut config, Some(&cascade))?;
 
         // Apply flat env var overrides (DFE_FETCHER_*)
@@ -509,7 +528,12 @@ impl Config {
     pub fn parse_yaml(content: &str, origin: &str) -> Result<(Self, Vec<String>)> {
         let loaded = scalo::yaml::from_str_reporting(content, origin, scalo::yaml::Profile::Config)
             .map_err(|e| Error::Config(explain_duplicate(format!("YAML parse error: {e}"))))?;
-        Ok((loaded.value, loaded.unknown_keys))
+        let mut config: Self = loaded.value;
+        let written: serde_json::Value =
+            scalo::yaml::from_str(content, origin, scalo::yaml::Profile::Config)
+                .map_err(|e| Error::Config(format!("YAML parse error: {e}")))?;
+        fill_dlq(&mut config.dlq, &written);
+        Ok((config, loaded.unknown_keys))
     }
 
     /// Register all config sections in the global config registry.
@@ -531,6 +555,14 @@ impl Config {
         registry::register("self_regulation", &self.self_regulation);
         registry::register("odbc", &self.odbc);
         registry::register("rest_client", &self.rest_client);
+    }
+
+    /// The DLQ as this deployment can run it: a gRPC-only fetcher has no broker
+    /// for its Kafka backend.
+    pub(crate) fn runnable_dlq(&self) -> DlqConfig {
+        let mut dlq = self.dlq.clone();
+        dlq.kafka.enabled &= self.output.uses_bus();
+        dlq
     }
 
     /// Validate the configuration.
@@ -571,6 +603,15 @@ impl Config {
 
         self.output.validate_routes()?;
 
+        if self.output.kafka.is_none()
+            && let Some(field) = self.kafka.tls.unused_material()
+        {
+            return Err(Error::Config(format!(
+                "kafka.tls.{field} is set and kafka.tls.enabled is not, so the producer would \
+                 connect without TLS. Set kafka.tls.enabled to true, or to false to leave TLS off"
+            )));
+        }
+
         if self.default_org_id.is_empty() {
             return Err(Error::Config(
                 "default_org_id is empty, and it is the org a record takes when org_id binds \
@@ -579,20 +620,15 @@ impl Config {
             ));
         }
 
-        // A DLQ that only writes to Kafka has nowhere to go on a deployment
-        // with no broker, and a silently dropped dead-letter is worse than a
-        // refused config.
-        if self.dlq.enabled
-            && self.dlq.mode == scalo::dlq::DlqMode::KafkaOnly
-            && !self.output.uses_bus()
-        {
-            return Err(Error::Config(
-                "dlq.mode: kafka_only has no broker to write to when the output is gRPC-only; \
-                 set dlq.enabled: false (backpressure holds the batch instead) or give the \
-                 DLQ its own brokers"
-                    .into(),
-            ));
-        }
+        // A dead-letter queue with nothing to write to is refused here, before a start.
+        self.runnable_dlq().validate().map_err(|e| {
+            let broker = if self.output.uses_bus() {
+                ""
+            } else {
+                "; a gRPC-only output has no Kafka broker, so `dlq.file` has to be usable"
+            };
+            Error::Config(format!("dlq: {e}{broker}"))
+        })?;
 
         // `metrics.enabled` reaches nothing: the runtime always starts the
         // metrics server, and the same listener serves /livez and /readyz, so
@@ -618,6 +654,12 @@ impl Config {
             return Err(Error::Config(
                 "scheduler.max_concurrent_fetches must be > 0: no source would ever fetch".into(),
             ));
+        }
+
+        if self.cursor.default_window_hours > MAX_WINDOW_HOURS {
+            return Err(Error::Config(format!(
+                "cursor.default_window_hours must be at most {MAX_WINDOW_HOURS} (100 years)"
+            )));
         }
 
         // Validate container extractor names are unique
@@ -1436,7 +1478,7 @@ impl ApplyFlatEnv for Config {
             sasl.mechanism = v;
         }
         if let Some(v) = flat_env::flat_env_string(prefix, "KAFKA_SECURITY_PROTOCOL") {
-            self.kafka.tls.enabled = v.to_uppercase().contains("SSL");
+            self.kafka.tls.enabled = Some(v.to_uppercase().contains("SSL"));
         }
         if let Some(v) = flat_env::flat_env_bool(prefix, "KAFKA_ALLOW_INSECURE_TRANSPORT") {
             self.kafka.allow_insecure_transport = v;
@@ -4842,7 +4884,8 @@ pub struct VectorExtractorConfig {
     /// TLS for every listener of this section, as every scalo listener reads
     /// it. `client_auth: required` is the one way a listener checks who is
     /// pushing. Unset, the listeners serve plaintext, which production refuses
-    /// off loopback without `allow_insecure_transport`.
+    /// off loopback without `allow_insecure_transport`. This build reads
+    /// `vault:`, `env:` and `file:` specs here and refuses `aws:` ones.
     pub listen_tls: Option<scalo::tls::ServerTlsConfig>,
 
     /// Let the listeners serve plaintext off loopback in production. Default
@@ -5170,12 +5213,37 @@ impl Default for SaslConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct KafkaTlsConfig {
-    /// Enable TLS for Kafka.
-    pub enabled: bool,
+    /// Enable TLS for Kafka. Off when unset, which a CA, client certificate or
+    /// pin beside it does not allow.
+    pub enabled: Option<bool>,
 
     /// The client TLS section. A private CA is `trust: bundle` with `ca_paths`.
     #[serde(flatten)]
-    pub client: scalo::tls_config::ClientTlsConfig,
+    pub client: scalo::tls::ClientTlsConfig,
+}
+
+impl KafkaTlsConfig {
+    /// Whether the producer runs over TLS.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(false)
+    }
+
+    /// The first setting that only a TLS connection reads, while `enabled` is
+    /// left out.
+    fn unused_material(&self) -> Option<&'static str> {
+        if self.enabled.is_some() {
+            return None;
+        }
+        [
+            ("ca_paths", !self.client.ca_paths.is_empty()),
+            ("client_cert_path", self.client.client_cert_path.is_some()),
+            ("client_key_path", self.client.client_key_path.is_some()),
+            ("pin_sha256", !self.client.pin_sha256.is_empty()),
+        ]
+        .into_iter()
+        .find_map(|(name, set)| set.then_some(name))
+    }
 }
 
 /// Kafka producer settings.
@@ -5492,6 +5560,9 @@ fn route_position(rule: Option<&str>) -> String {
 // Cursor store configuration
 // =============================================================================
 
+/// The widest `cursor.default_window_hours`, 100 years.
+const MAX_WINDOW_HOURS: u64 = 876_000;
+
 /// Cursor store configuration for incremental fetching.
 ///
 /// Cursors are stored as individual JSON files in `directory`, one per
@@ -5512,7 +5583,7 @@ pub struct CursorConfig {
 
     /// The widest span one tick fetches, in hours, and the lookback when no
     /// cursor exists -- a source further behind than this drains a span per
-    /// tick, floored at the time from one tick to the next.
+    /// tick, floored at the time from one tick to the next. At most 876000.
     pub default_window_hours: u64,
 
     /// What a tick does when its source has no cursor. A cursor never stored
@@ -6273,6 +6344,69 @@ mod tests {
     }
 
     #[test]
+    fn a_dlq_with_no_backend_to_write_to_is_refused() {
+        use scalo::dlq::DlqMode;
+
+        let mut cfg = valid_config();
+        cfg.output.output_type = OutputType::Grpc;
+        cfg.output.grpc = Some(
+            serde_json::from_value(serde_json::json!({"endpoint": "http://127.0.0.1:6000"}))
+                .unwrap(),
+        );
+        cfg.validate().expect("the file backend takes dead letters");
+
+        for (mode, file) in [
+            (DlqMode::Cascade, false),
+            (DlqMode::FanOut, false),
+            (DlqMode::FileOnly, false),
+            (DlqMode::KafkaOnly, true),
+        ] {
+            cfg.dlq.mode = mode;
+            cfg.dlq.file.enabled = file;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("dlq:"), "{mode:?}: {err}");
+        }
+
+        cfg.dlq.enabled = false;
+        cfg.validate().expect("a DLQ switched off needs no backend");
+    }
+
+    #[test]
+    fn a_dlq_block_written_in_part_keeps_the_fetchers_own_values() {
+        use scalo::dlq::DlqRouting;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fetcher.yaml");
+        let grpc = "output:\n  type: grpc\n  grpc:\n    endpoint: http://127.0.0.1:6000\n";
+        let own = ("/var/spool/dfe/dlq", DlqRouting::Common, "dfe_fetcher_dlq");
+        for (block, path, routing, topic) in [
+            ("dlq:\n  enabled: true\n", own.0, own.1, own.2),
+            (
+                "dlq:\n  file:\n    max_files: 3\n  kafka:\n    enabled: true\n",
+                own.0,
+                own.1,
+                own.2,
+            ),
+            (
+                "dlq:\n  file:\n    path: /data/dlq\n  kafka:\n    routing: per_table\n    common_topic: mine\n",
+                "/data/dlq",
+                DlqRouting::PerTable,
+                "mine",
+            ),
+        ] {
+            std::fs::write(&file, format!("{grpc}{block}")).unwrap();
+            let cfg = Config::load_from_file(file.to_str().unwrap()).expect(block);
+            assert_eq!(cfg.dlq.file.path, std::path::Path::new(path), "{block}");
+            assert_eq!(cfg.dlq.kafka.routing, routing, "{block}");
+            assert_eq!(
+                cfg.dlq.kafka.common_topic.as_deref(),
+                Some(topic),
+                "{block}"
+            );
+        }
+    }
+
+    #[test]
     fn test_validate_both_output_kafka_ok_grpc_missing() {
         let mut cfg = valid_config();
         cfg.sources.aws.enabled = true;
@@ -6297,6 +6431,21 @@ mod tests {
         assert!(!cfg.has_work(), "the default config has nothing to send");
         cfg.validate()
             .expect("a valid-but-empty config idles, it is not refused");
+    }
+
+    #[test]
+    fn a_window_longer_than_the_limit_is_refused() {
+        let mut cfg = Config::default();
+        cfg.cursor.default_window_hours = 876_000;
+        cfg.validate().expect("the limit itself is taken");
+        for hours in [876_001, u64::MAX] {
+            cfg.cursor.default_window_hours = hours;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("cursor.default_window_hours") && err.contains("876000"),
+                "{hours}: {err}"
+            );
+        }
     }
 
     /// The first enabled source turns the broker requirement back on: something
@@ -7409,10 +7558,10 @@ sources:
             &[("DFE_FETCHER_KAFKA_SECURITY_PROTOCOL", "SASL_SSL")],
             || {
                 let mut cfg = Config::default();
-                assert!(!cfg.kafka.tls.enabled);
+                assert!(!cfg.kafka.tls.is_enabled());
                 cfg.apply_flat_env("DFE_FETCHER");
                 assert!(
-                    cfg.kafka.tls.enabled,
+                    cfg.kafka.tls.is_enabled(),
                     "TLS should be enabled when protocol contains SSL"
                 );
             },
@@ -7427,7 +7576,7 @@ sources:
                 let mut cfg = Config::default();
                 cfg.apply_flat_env("DFE_FETCHER");
                 assert!(
-                    !cfg.kafka.tls.enabled,
+                    !cfg.kafka.tls.is_enabled(),
                     "TLS should remain disabled for PLAINTEXT"
                 );
             },
@@ -8037,6 +8186,39 @@ sources:
         }
     }
 
+    /// A CA, client certificate or pin under `kafka.tls` with `enabled` left out
+    /// is refused, naming both settings, unless `output.kafka` replaces the section.
+    #[test]
+    fn kafka_tls_material_with_enabled_left_out_is_refused() {
+        let validate = |yaml: &str| from_yaml(yaml).validate().map_err(|e| e.to_string());
+        for (field, value) in [
+            ("ca_paths", "[/certs/ca.pem]"),
+            ("client_cert_path", "/certs/tls.crt"),
+            ("client_key_path", "/certs/tls.key"),
+            (
+                "pin_sha256",
+                "[AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=]",
+            ),
+        ] {
+            let yaml = format!("kafka: {{ tls: {{ {field}: {value} }} }}");
+            let err = validate(&yaml).expect_err(&yaml);
+            assert!(
+                err.contains(&format!("kafka.tls.{field}")) && err.contains("kafka.tls.enabled"),
+                "{yaml}: {err}"
+            );
+            for said in [true, false] {
+                let yaml = format!("kafka: {{ tls: {{ enabled: {said}, {field}: {value} }} }}");
+                assert_eq!(validate(&yaml), Ok(()), "{yaml}");
+            }
+        }
+        for unused in [
+            "kafka: { tls: { trust: bundle } }",
+            "{ kafka: { tls: { ca_paths: [/certs/ca.pem] } }, output: { kafka: { brokers: [b:9092] } } }",
+        ] {
+            assert_eq!(validate(unused), Ok(()), "{unused}");
+        }
+    }
+
     /// A key pasted where a path belongs fails the load in every client TLS
     /// section, a disabled store's included, and the error never prints it.
     #[test]
@@ -8069,6 +8251,13 @@ sources:
                      connection_string: 'https://ch.example', topic: t, tls: {key} }} }} }}"
                 ),
                 "sources.db.ch.tls",
+            ),
+            (
+                format!(
+                    "extractors: {{ vector: {{ listen_tls: {} }} }}",
+                    key.replace("client_key_path", "key_file")
+                ),
+                "extractors.vector.listen_tls",
             ),
         ] {
             let err = Config::parse_yaml(&yaml, "config.yaml")

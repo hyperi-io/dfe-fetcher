@@ -614,7 +614,7 @@ impl ClientAssertion {
 enum JwtKeySource {
     /// A Google-style service-account key JSON.
     ServiceAccountKey(Secret),
-    /// A credential spec resolving to the path of that JSON.
+    /// A credential spec resolving to the path of that JSON, or to the JSON.
     ServiceAccountKeyFile(Secret),
     /// A bare RSA private key PEM.
     PrivateKey(Secret),
@@ -675,11 +675,18 @@ impl JwtAssertion {
                         parse_service_account_key(secret.value().await?)?
                     }
                     JwtKeySource::ServiceAccountKeyFile(secret) => {
-                        let path = secret.value().await?;
-                        let json = tokio::fs::read_to_string(path).await.map_err(|e| {
-                            Error::Credential(format!("service account key file `{path}`: {e}"))
-                        })?;
-                        parse_service_account_key(&json)?
+                        let held = secret.value().await?;
+                        if held.trim_start().starts_with('{') {
+                            parse_service_account_key(held)?
+                        } else {
+                            // What a spec resolved to may be key material, so the error leaves it out.
+                            let json = tokio::fs::read_to_string(held).await.map_err(|e| {
+                                Error::Credential(format!(
+                                    "service account key: the value is not the key JSON, and the file it names cannot be read: {e}"
+                                ))
+                            })?;
+                            parse_service_account_key(&json)?
+                        }
                     }
                 };
                 let encoding = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes())
