@@ -119,7 +119,7 @@ flowchart LR
 1. A flush's records go out `accumulate.in_flight` at a time: as one block when every default output is Kafka, else as concurrent sends. A routed record goes out as its own send.
 2. Every record ends sent, dead-lettered or backpressured.
 3. The backpressured ones are held and sent again to the outputs that haven't taken them, until shutdown. The wait doubles from 200 ms to 5 s and resets when a pass delivers any. A timed-out delivery, a lost broker or a missing topic is backpressure too. The batch keeps its memory lease meanwhile. With acknowledgements on, ingest answers `503` instead and a Vector push is held for up to about 25 s, then answered `UNAVAILABLE` ([extractors](extractors.md#scaling-and-failure)).
-4. A record the transport rejects, and would reject again, goes to the DLQ with its payload cut at `dlq.max_payload_bytes`.
+4. A record the transport rejects, and would reject again, goes to the DLQ. By default only Kafka's copy of its payload is cut, to fit `message.max.bytes`. A set `dlq.max_payload_bytes` cuts it on every backend.
 
 After the shutdown signal a held batch is still sent for up to 6 s. Then the tick ends with no checkpoint and restart fetches the rows again.
 
@@ -146,7 +146,7 @@ A JSON array of objects goes out as one record per element, each stamped. So doe
 
 A record goes out as one line. Line breaks between the parts of a pretty-printed object become spaces.
 
-Any other payload with JSON in it is rejected whole: an object that is cut short, an array or a body that mixes objects with anything else, or text with a line that starts with JSON. The dead letter holds the payload as fetched, up to `dlq.max_payload_bytes`. A single object on one line has only its quotes and braces checked, so the loader rejects one that doesn't parse.
+Any other payload with JSON in it is rejected whole: an object that is cut short, an array or a body that mixes objects with anything else, or text with a line that starts with JSON. The dead letter holds the payload as fetched, cut as in step 4. A single object on one line has only its quotes and braces checked, so the loader rejects one that doesn't parse.
 
 A scalar, plain text or a binary row that isn't JSON goes out verbatim with no `_org_id`, and the loader rejects it. A log line that opens with a bracketed level, time or pid is plain text.
 
@@ -156,9 +156,9 @@ A dead letter counts once the DLQ confirms a backend holds it: on disk for the f
 
 On Kubernetes the spool is an `emptyDir`, so its dead letters go when the pod does. Mount a volume at `dlq.file.path` to keep them.
 
-An enabled DLQ with no backend that starts logs an ERROR at startup and rejects every dead-letter write, so a rejected record is fetched again. A DLQ config that doesn't parse fails startup.
+A dead-letter file that can't open stops the start when it is the only backend. So does a DLQ config that doesn't parse.
 
-With no DLQ, a rejected record is dropped, because fetching it again would hold the source for ever. `pipeline_dead_letters_dropped_total{reason}` counts each: `transport_refused`, `too_large` for an oversize row and `unstampable` for a row enrichment rejected. An error line (one in 10 s) names the source, the topic and the record by its key or fetch time where it has one, never the content. A dead letter too big for any DLQ backend is dropped the same way. The default `dlq.max_payload_bytes` keeps an entry under Kafka's `message.max.bytes`.
+With no DLQ, a rejected record is dropped, because fetching it again would hold the source for ever. `pipeline_dead_letters_dropped_total{reason}` counts each: `transport_refused`, `too_large` for an oversize row and `unstampable` for a row enrichment rejected. An error line (one in 10 s) names the source, the topic and the record by its key or fetch time where it has one, never the content. A dead letter too big for any DLQ backend is dropped the same way. With `dlq.max_payload_bytes` unset, an entry for Kafka is cut to fit `message.max.bytes`.
 
 Each intake reports its guarantee in `pipeline_delivery_guarantee{listener,guarantee,reason}`. A scheduled source and the ingest listener hold their cursor or answer until delivery, so over Kafka or gRPC they are `at_least_once`. A container's stdout is `best_effort`.
 

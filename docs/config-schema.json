@@ -238,9 +238,9 @@
         "enabled": true,
         "mode": "cascade",
         "queue_capacity": 10000,
+        "max_queued_bytes": 67108864,
         "batch_size": 256,
         "flush_interval_ms": 100,
-        "max_payload_bytes": 524288,
         "file": {
           "enabled": true,
           "path": "/var/spool/dfe/dlq",
@@ -251,6 +251,7 @@
           },
           "max_bytes": null,
           "max_files": null,
+          "max_total_bytes": null,
           "naming": "stamped",
           "durable": false,
           "file_mode": null,
@@ -8555,11 +8556,18 @@
           "default": "cascade"
         },
         "queue_capacity": {
-          "description": "Bounded mpsc capacity. When the queue is full, `try_send` returns\n`QueueFull` (overflow=Drop). Sized for failure-burst tolerance.\nDefault 10_000.",
+          "description": "Bounded mpsc capacity. When the queue is full, `try_send` returns\n`QueueFull` (overflow=Drop). Sized for failure-burst tolerance.\nDefault 10_000. 0 counts as 1.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 10000
+        },
+        "max_queued_bytes": {
+          "description": "Bytes of entries that wait in the queue or in a write, each rounded up\nto 1 KiB. Past it the queue is full, as at `queue_capacity`. An entry\nlarger than the limit waits for an empty queue. 0 is no limit. Default\n[`DEFAULT_MAX_QUEUED_BYTES`].",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 67108864
         },
         "batch_size": {
           "description": "Drain coalesces up to this many entries into one backend write.\nDefault 256.",
@@ -8569,21 +8577,20 @@
           "default": 256
         },
         "flush_interval_ms": {
-          "description": "Flush a partial batch after this duration, even if not full.\nDefault 100 ms.",
+          "description": "Flush a partial batch after this duration, even if not full.\nDefault 100 ms. 0 counts as 1.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
           "default": 100
         },
         "max_payload_bytes": {
-          "description": "Bytes an entry's payload and copied header values keep together: a\nlonger payload is cut and the entry marked `truncated` with its\noriginal length, so it lands where the whole record could not, and a\nheader value that does not fit is left out. `None` keeps every\npayload whole. Default [`DEFAULT_MAX_PAYLOAD_BYTES`].",
+          "description": "Bytes an entry's payload and copied header values keep together, on\nevery backend: a longer payload is cut and the entry marked `truncated`\nwith its original length, and a header value that does not fit is left\nout. Unset, the default, cuts only what Kafka is given, to\n[`DEFAULT_MAX_PAYLOAD_BYTES`] or to fit a lower `message.max.bytes`, and\na file or HTTP backend gets the whole entry. `null` in a config file\ncuts nothing, as `Some(usize::MAX)` does.",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint",
-          "minimum": 0,
-          "default": 524288
+          "minimum": 0
         },
         "file": {
           "description": "File backend configuration.",
@@ -8598,6 +8605,7 @@
             },
             "max_bytes": null,
             "max_files": null,
+            "max_total_bytes": null,
             "naming": "stamped",
             "durable": false,
             "file_mode": null,
@@ -8626,7 +8634,7 @@
           "const": "cascade"
         },
         {
-          "description": "Write every batch to all enabled backends. The write succeeds when at\nleast one backend takes the whole batch, and fails only when none does.",
+          "description": "Write every batch to all enabled backends. The write succeeds once each\nentry of the batch is in at least one of them.",
           "type": "string",
           "const": "fan_out"
         },
@@ -8636,7 +8644,7 @@
           "const": "file_only"
         },
         {
-          "description": "Kafka backend only (matches a typical consumer's current behaviour).",
+          "description": "Kafka backend only.",
           "type": "string",
           "const": "kafka_only"
         }
@@ -8703,7 +8711,7 @@
           }
         },
         "max_bytes": {
-          "description": "Rotate before a write that would take the file past this many bytes.\nA write into an empty file always lands, however large. Unset: no size\nrotation. Works beside the time rotation: either rotates.",
+          "description": "Rotate before a write that would take the file past this many bytes.\nA write into an empty file always lands, however large. Unset: an eighth\nof `max_total_bytes`, or no size rotation without one. Works beside the\ntime rotation: either rotates.",
           "type": [
             "integer",
             "null"
@@ -8722,6 +8730,16 @@
           "minimum": 0,
           "default": null
         },
+        "max_total_bytes": {
+          "description": "The most bytes the file and its rotated files take together. The oldest\nrotated ones are deleted at each rotation, and `max_bytes` is an eighth\nof this when unset. Unset or `0`: no limit. The file DLQ has a default of\nits own, 1 GiB or twice `max_bytes`, unless `max_files` is set with\n`max_bytes`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
         "naming": {
           "description": "How rotated files are named: `stamped` (default) or `numbered`.",
           "$ref": "#/$defs/RotatedNaming",
@@ -8733,7 +8751,7 @@
           "default": false
         },
         "file_mode": {
-          "description": "Mode for files the writer creates, before the umask. Unset: `0666`\nbefore the umask, except in the file transport, where it is `0600`.\nUnix only: a Windows file takes its folder's ACL. Existing files keep\ntheirs.",
+          "description": "Mode for files the writer creates, before the umask. Unset: `0666`\nbefore the umask, except in the file transport and the file DLQ, where it\nis `0600`.\nUnix only: a Windows file takes its folder's ACL. Existing files keep\ntheirs.",
           "anyOf": [
             {
               "$ref": "#/$defs/FileMode"
@@ -8745,7 +8763,7 @@
           "default": null
         },
         "dir_mode": {
-          "description": "Mode for directories the writer creates, before the umask. Unset:\n`0777` before the umask, except in the file transport, where it is\n`0700`. Unix only.",
+          "description": "Mode for directories the writer creates, before the umask. Unset:\n`0777` before the umask, except in the file transport and the file DLQ,\nwhere it is `0700`. Unix only.",
           "anyOf": [
             {
               "$ref": "#/$defs/FileMode"
@@ -8826,7 +8844,7 @@
           "default": null
         },
         "send_timeout_ms": {
-          "description": "How long a `flush` or the shutdown waits for the broker to ack the\nentries queued to Kafka, in milliseconds. Entries still unacked then\nare purged and counted as dropped. The purge adds a wait of up to 5 s\nfor the purged entries' delivery reports, so `0` skips the ack wait\nbut not that one. Default 5000.",
+          "description": "How long a `flush` or the shutdown waits for the broker to ack the\nentries queued to Kafka, in milliseconds. Entries still unacked then\nare purged and counted as dropped. The purge adds a wait of up to 5 s\nfor the purged entries' delivery reports, so `0` skips the ack wait\nbut not that one. Entries rejected in a shared batch are sent again\nwith a second wait as long. Default 5000.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
@@ -9233,7 +9251,7 @@
           "const": "production"
         },
         {
-          "description": "Development/test profile: fast iteration, low memory.\n\nCooperative rebalancing, fast reconnects, debug logging.\nSSL certificate verification disabled by default.",
+          "description": "Development/test profile: fast iteration, low memory.\n\nCooperative rebalancing, fast reconnects, debug logging.",
           "type": "string",
           "const": "devtest"
         }
@@ -9547,7 +9565,7 @@
           "default": null
         },
         "allow_insecure_transport": {
-          "description": "Let `listen` serve plaintext in production. Default `false`: the build\nrefuses a production listener with no `listen_tls`, so data never\narrives in the clear by accident. A loopback `listen` (127.0.0.0/8,\n`::1` or `localhost`) needs no opt-in. Set `true` only for an audited\ncase, such as mesh-encrypted in-cluster traffic.",
+          "description": "Let `listen` serve plaintext in production. Default `false`: the build\nrefuses a production listener with no `listen_tls`, so data never\narrives in the clear by accident. A loopback `listen` (127.0.0.0/8 or\n`::1`) needs no opt-in. Set `true` only for an audited\ncase, such as mesh-encrypted in-cluster traffic.",
           "type": "boolean",
           "default": false
         },
@@ -9588,14 +9606,14 @@
           "default": 16777216
         },
         "max_batch_records": {
-          "description": "Records and headers one `RouteBatch` may hold, a header counting as\none. The receiver refuses a message past it with `ResourceExhausted`\nbefore decoding it, and the sender splits a block to stay within it.\nA Vector push counts its events, log fields, map entries, list items\nand metric tags against it the same way.\nEvery gRPC receiver in a process decodes with the lowest set. `0` is\nno limit. Default 1,000,000, about 100 MiB decoded.",
+          "description": "Records and headers one `RouteBatch` may hold, a header counting as\none. The receiver refuses a message past it with `OutOfRange`\nbefore decoding it, and the sender splits a block to stay within it.\nA Vector push counts its events, log fields, map entries, list items\nand metric tags against it the same way.\nEvery gRPC receiver in a process decodes with the lowest set. `0` is\nno limit. Default 1,000,000, about 100 MiB decoded.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 1000000
         },
         "max_queued_bytes": {
-          "description": "Payload bytes the receive queue holds before a push is refused with\n`ResourceExhausted`, or `Unavailable` for a Vector push, which senders\nretry. A push into an empty queue is always taken. `0` turns it off.\nDefault 64 MiB.",
+          "description": "Payload, key and header bytes the receive queue holds before a push is refused with\n`ResourceExhausted`, or `Unavailable` for a Vector push, which senders\nretry. A push into an empty queue is always taken. `0` turns it off.\nDefault 64 MiB.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
@@ -9622,6 +9640,16 @@
           "minimum": 0,
           "default": 10000
         },
+        "tcp_recv_buffer_bytes": {
+          "description": "Receive buffer (`SO_RCVBUF`) of each connection the receive server\naccepts, in bytes. `0` leaves the size to the kernel. Unset, 128 KiB\nwith a pressure governor or memory guard attached, else the kernel's.\nA set size caps one connection at about that much per round trip.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "default": null
+        },
         "http2_keepalive_interval_ms": {
           "description": "How often the server PINGs an idle connection, in milliseconds. `0`\nturns the PING off. Default 60 s.",
           "type": "integer",
@@ -9630,7 +9658,7 @@
           "default": 60000
         },
         "http2_keepalive_timeout_ms": {
-          "description": "How long a PING may go unanswered before the server closes the\nconnection, in milliseconds. Default 20 s.",
+          "description": "How long a PING may go unanswered, or a new connection go without its\nHTTP/2 preface, before the server closes it, in milliseconds. `0` waits\nfor the preface for ever. Default 20 s.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
@@ -9890,7 +9918,7 @@
           "default": 0.8
         },
         "runtime_feed": {
-          "description": "Let `ServiceRuntime` feed the pressure from the process: the memory\nguard's reading into the memory gate and the `scaling_memory_pressure`\ngauge once a second, and whatever the app hands to\n`feed_component`, `feed_kafka_lag` and `feed_sink_circuit`.\n\nOff by default, because it changes what KEDA scales on. With it on,\nmemory at `memory_gate_threshold` of the limit serves 100.0, and an open\nsink circuit serves 0.0, which a service that never fed either did not.",
+          "description": "Let `ServiceRuntime` feed the pressure from the process: the memory\nguard's reading into the memory gate and the `scaling_memory_pressure`\ngauge once a second, and whatever the app hands to\n`feed_component`, `feed_kafka_lag` and `feed_sink_circuit`. The batch\nengine also reports a sink that has failed for 10 s.\n\nOff by default, because it changes what KEDA scales on. With it on,\nmemory at `memory_gate_threshold` of the limit serves 100.0, and an open\nsink circuit or a failing sink serves 0.0, which a service that fed\nneither did not.",
           "type": "boolean",
           "default": false
         }

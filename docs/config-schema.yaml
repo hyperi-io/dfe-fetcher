@@ -243,9 +243,9 @@ properties:
       enabled: true
       mode: cascade
       queue_capacity: 10000
+      max_queued_bytes: 67108864
       batch_size: 256
       flush_interval_ms: 100
-      max_payload_bytes: 524288
       file:
         enabled: true
         path: /var/spool/dfe/dlq
@@ -255,6 +255,7 @@ properties:
           codec: gzip
         max_bytes: null
         max_files: null
+        max_total_bytes: null
         naming: stamped
         durable: false
         file_mode: null
@@ -7499,11 +7500,21 @@ $defs:
         description: |-
           Bounded mpsc capacity. When the queue is full, `try_send` returns
           `QueueFull` (overflow=Drop). Sized for failure-burst tolerance.
-          Default 10_000.
+          Default 10_000. 0 counts as 1.
         type: integer
         format: uint
         minimum: 0
         default: 10000
+      max_queued_bytes:
+        description: |-
+          Bytes of entries that wait in the queue or in a write, each rounded up
+          to 1 KiB. Past it the queue is full, as at `queue_capacity`. An entry
+          larger than the limit waits for an empty queue. 0 is no limit. Default
+          [`DEFAULT_MAX_QUEUED_BYTES`].
+        type: integer
+        format: uint
+        minimum: 0
+        default: 67108864
       batch_size:
         description: |-
           Drain coalesces up to this many entries into one backend write.
@@ -7515,24 +7526,25 @@ $defs:
       flush_interval_ms:
         description: |-
           Flush a partial batch after this duration, even if not full.
-          Default 100 ms.
+          Default 100 ms. 0 counts as 1.
         type: integer
         format: uint64
         minimum: 0
         default: 100
       max_payload_bytes:
         description: |-
-          Bytes an entry's payload and copied header values keep together: a
-          longer payload is cut and the entry marked `truncated` with its
-          original length, so it lands where the whole record could not, and a
-          header value that does not fit is left out. `None` keeps every
-          payload whole. Default [`DEFAULT_MAX_PAYLOAD_BYTES`].
+          Bytes an entry's payload and copied header values keep together, on
+          every backend: a longer payload is cut and the entry marked `truncated`
+          with its original length, and a header value that does not fit is left
+          out. Unset, the default, cuts only what Kafka is given, to
+          [`DEFAULT_MAX_PAYLOAD_BYTES`] or to fit a lower `message.max.bytes`, and
+          a file or HTTP backend gets the whole entry. `null` in a config file
+          cuts nothing, as `Some(usize::MAX)` does.
         type:
         - integer
         - "null"
         format: uint
         minimum: 0
-        default: 524288
       file:
         description: File backend configuration.
         $ref: "#/$defs/FileDlqConfig"
@@ -7545,6 +7557,7 @@ $defs:
             codec: gzip
           max_bytes: null
           max_files: null
+          max_total_bytes: null
           naming: stamped
           durable: false
           file_mode: null
@@ -7567,14 +7580,14 @@ $defs:
       type: string
       const: cascade
     - description: |-
-        Write every batch to all enabled backends. The write succeeds when at
-        least one backend takes the whole batch, and fails only when none does.
+        Write every batch to all enabled backends. The write succeeds once each
+        entry of the batch is in at least one of them.
       type: string
       const: fan_out
     - description: File backend only (no Kafka dependency).
       type: string
       const: file_only
-    - description: Kafka backend only (matches a typical consumer's current behaviour).
+    - description: Kafka backend only.
       type: string
       const: kafka_only
   FileDlqConfig:
@@ -7637,8 +7650,9 @@ $defs:
       max_bytes:
         description: |-
           Rotate before a write that would take the file past this many bytes.
-          A write into an empty file always lands, however large. Unset: no size
-          rotation. Works beside the time rotation: either rotates.
+          A write into an empty file always lands, however large. Unset: an eighth
+          of `max_total_bytes`, or no size rotation without one. Works beside the
+          time rotation: either rotates.
         type:
         - integer
         - "null"
@@ -7656,6 +7670,19 @@ $defs:
         format: uint32
         minimum: 0
         default: null
+      max_total_bytes:
+        description: |-
+          The most bytes the file and its rotated files take together. The oldest
+          rotated ones are deleted at each rotation, and `max_bytes` is an eighth
+          of this when unset. Unset or `0`: no limit. The file DLQ has a default of
+          its own, 1 GiB or twice `max_bytes`, unless `max_files` is set with
+          `max_bytes`.
+        type:
+        - integer
+        - "null"
+        format: uint64
+        minimum: 0
+        default: null
       naming:
         description: "How rotated files are named: `stamped` (default) or `numbered`."
         $ref: "#/$defs/RotatedNaming"
@@ -7670,7 +7697,8 @@ $defs:
       file_mode:
         description: |-
           Mode for files the writer creates, before the umask. Unset: `0666`
-          before the umask, except in the file transport, where it is `0600`.
+          before the umask, except in the file transport and the file DLQ, where it
+          is `0600`.
           Unix only: a Windows file takes its folder's ACL. Existing files keep
           theirs.
         anyOf:
@@ -7680,8 +7708,8 @@ $defs:
       dir_mode:
         description: |-
           Mode for directories the writer creates, before the umask. Unset:
-          `0777` before the umask, except in the file transport, where it is
-          `0700`. Unix only.
+          `0777` before the umask, except in the file transport and the file DLQ,
+          where it is `0700`. Unix only.
         anyOf:
         - $ref: "#/$defs/FileMode"
         - type: "null"
@@ -7746,7 +7774,8 @@ $defs:
           entries queued to Kafka, in milliseconds. Entries still unacked then
           are purged and counted as dropped. The purge adds a wait of up to 5 s
           for the purged entries' delivery reports, so `0` skips the ack wait
-          but not that one. Default 5000.
+          but not that one. Entries rejected in a shared batch are sent again
+          with a second wait as long. Default 5000.
         type: integer
         format: uint64
         minimum: 0
@@ -8220,7 +8249,6 @@ $defs:
         Development/test profile: fast iteration, low memory.
 
         Cooperative rebalancing, fast reconnects, debug logging.
-        SSL certificate verification disabled by default.
       type: string
       const: devtest
   ConsumerProtocol:
@@ -8658,8 +8686,8 @@ $defs:
         description: |-
           Let `listen` serve plaintext in production. Default `false`: the build
           refuses a production listener with no `listen_tls`, so data never
-          arrives in the clear by accident. A loopback `listen` (127.0.0.0/8,
-          `::1` or `localhost`) needs no opt-in. Set `true` only for an audited
+          arrives in the clear by accident. A loopback `listen` (127.0.0.0/8 or
+          `::1`) needs no opt-in. Set `true` only for an audited
           case, such as mesh-encrypted in-cluster traffic.
         type: boolean
         default: false
@@ -8716,7 +8744,7 @@ $defs:
       max_batch_records:
         description: |-
           Records and headers one `RouteBatch` may hold, a header counting as
-          one. The receiver refuses a message past it with `ResourceExhausted`
+          one. The receiver refuses a message past it with `OutOfRange`
           before decoding it, and the sender splits a block to stay within it.
           A Vector push counts its events, log fields, map entries, list items
           and metric tags against it the same way.
@@ -8728,7 +8756,7 @@ $defs:
         default: 1000000
       max_queued_bytes:
         description: |-
-          Payload bytes the receive queue holds before a push is refused with
+          Payload, key and header bytes the receive queue holds before a push is refused with
           `ResourceExhausted`, or `Unavailable` for a Vector push, which senders
           retry. A push into an empty queue is always taken. `0` turns it off.
           Default 64 MiB.
@@ -8763,6 +8791,18 @@ $defs:
         format: uint
         minimum: 0
         default: 10000
+      tcp_recv_buffer_bytes:
+        description: |-
+          Receive buffer (`SO_RCVBUF`) of each connection the receive server
+          accepts, in bytes. `0` leaves the size to the kernel. Unset, 128 KiB
+          with a pressure governor or memory guard attached, else the kernel's.
+          A set size caps one connection at about that much per round trip.
+        type:
+        - integer
+        - "null"
+        format: uint32
+        minimum: 0
+        default: null
       http2_keepalive_interval_ms:
         description: |-
           How often the server PINGs an idle connection, in milliseconds. `0`
@@ -8773,8 +8813,9 @@ $defs:
         default: 60000
       http2_keepalive_timeout_ms:
         description: |-
-          How long a PING may go unanswered before the server closes the
-          connection, in milliseconds. Default 20 s.
+          How long a PING may go unanswered, or a new connection go without its
+          HTTP/2 preface, before the server closes it, in milliseconds. `0` waits
+          for the preface for ever. Default 20 s.
         type: integer
         format: uint64
         minimum: 0
@@ -9044,11 +9085,13 @@ $defs:
           Let `ServiceRuntime` feed the pressure from the process: the memory
           guard's reading into the memory gate and the `scaling_memory_pressure`
           gauge once a second, and whatever the app hands to
-          `feed_component`, `feed_kafka_lag` and `feed_sink_circuit`.
+          `feed_component`, `feed_kafka_lag` and `feed_sink_circuit`. The batch
+          engine also reports a sink that has failed for 10 s.
 
           Off by default, because it changes what KEDA scales on. With it on,
           memory at `memory_gate_threshold` of the limit serves 100.0, and an open
-          sink circuit serves 0.0, which a service that never fed either did not.
+          sink circuit or a failing sink serves 0.0, which a service that fed
+          neither did not.
         type: boolean
         default: false
   OversizePolicy:

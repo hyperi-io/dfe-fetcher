@@ -39,7 +39,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use dfe_fetcher_core::autoparse::explain_duplicate;
 use dfe_fetcher_core::batch::AccumulateConfig;
 use dfe_fetcher_core::envelope::OversizePolicy;
-use dfe_fetcher_core::tls::{PEM_IN_PATH, pem_in_a_path_field};
 use dfe_fetcher_db::DbInstance;
 use dfe_fetcher_file::FileInstance;
 use dfe_fetcher_rest::RestInstance;
@@ -540,13 +539,6 @@ impl Config {
     ///
     /// Returns an error naming the first contradictory or missing setting.
     pub fn validate(&self) -> Result<()> {
-        // Disabled and unused sections too: the loaded config is logged whole.
-        for (path, tls) in self.client_tls_sections() {
-            if let Some(field) = pem_in_a_path_field(tls) {
-                return Err(Error::Config(format!("{path}.{field}: {PEM_IN_PATH}")));
-            }
-        }
-
         // A missing broker or endpoint is a contradiction only once something
         // would send to it; with nothing to send, the config is valid but empty
         // of work and the idle gate holds it (main.rs `work_state`).
@@ -788,36 +780,6 @@ impl Config {
         self.validate_instance_id()?;
 
         Ok(())
-    }
-
-    /// Every client TLS section of the config, by its path.
-    fn client_tls_sections(&self) -> Vec<(String, &scalo::tls::ClientTlsConfig)> {
-        let mut sections = vec![
-            ("rest_client.tls".to_owned(), &self.rest_client.tls),
-            ("kafka.tls".to_owned(), &self.kafka.tls.client),
-        ];
-        let output = &self.output;
-        if let Some(kafka) = &output.kafka {
-            sections.push(("output.kafka.tls".to_owned(), &kafka.tls));
-        }
-        if let Some(tls) = output.grpc.as_ref().and_then(|grpc| grpc.tls.as_ref()) {
-            sections.push(("output.grpc.tls".to_owned(), tls));
-        }
-        for (name, spec) in &output.destinations {
-            if let Some(tls) = spec.grpc.as_ref().and_then(|grpc| grpc.tls.as_ref()) {
-                sections.push((format!("output.destinations.{name}.grpc.tls"), tls));
-            }
-            if let Some(kafka) = spec.kafka.as_ref().and_then(|kafka| kafka.config.as_ref()) {
-                let path = format!("output.destinations.{name}.kafka.config.tls");
-                sections.push((path, &kafka.tls));
-            }
-        }
-        for (id, instance) in &self.sources.db {
-            if let Some(tls) = &instance.tls {
-                sections.push((format!("sources.db.{id}.tls"), tls));
-            }
-        }
-        sections
     }
 
     /// Refuse a typed block, enabled or not, whose `credential_secret` or
@@ -8075,8 +8037,8 @@ sources:
         }
     }
 
-    /// The same refusal for every client TLS section, a disabled store's
-    /// included, which the loaded-config log line would otherwise print.
+    /// A key pasted where a path belongs fails the load in every client TLS
+    /// section, a disabled store's included, and the error never prints it.
     #[test]
     fn pem_text_in_a_tls_path_field_fails_the_load_without_its_value() {
         let key = r#"{ client_key_path: "-----BEGIN PRIVATE KEY-----\nMIIsecret\n" }"#;
@@ -8109,10 +8071,14 @@ sources:
                 "sources.db.ch.tls",
             ),
         ] {
-            let want = format!("{want}.client_key_path: ");
-            let err = from_yaml(&yaml).validate().expect_err(&want).to_string();
-            assert!(err.contains(&want), "{err}");
-            assert!(!err.contains("MIIsecret"), "the value is printed: {err}");
+            let err = Config::parse_yaml(&yaml, "config.yaml")
+                .expect_err(want)
+                .to_string();
+            assert!(err.contains("it takes a file path"), "{want}: {err}");
+            assert!(
+                !err.contains("MIIsecret"),
+                "{want}: the value is printed: {err}"
+            );
         }
     }
 }
