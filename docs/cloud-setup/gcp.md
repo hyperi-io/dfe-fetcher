@@ -147,8 +147,15 @@ resource "google_organization_iam_member" "scc_viewer" {
    `storage_access`, which are OFF by default)
 
    In the console: IAM and Admin -> Audit Logs -> select the service(s) ->
-   enable `DATA_READ` / `DATA_WRITE`. Or apply an IAM policy with an
-   `auditConfigs` block, for example for all services:
+   enable `DATA_READ` / `DATA_WRITE`. Or edit the project's IAM policy.
+   `set-iam-policy` replaces the whole policy, so start from the current one:
+
+   ```bash
+   gcloud projects get-iam-policy your-project-id --format=yaml > policy.yaml
+   ```
+
+   Leave `bindings` and `etag` as they are and add an `auditConfigs` block, or
+   extend the one that's there, for example for all services:
 
    ```yaml
    auditConfigs:

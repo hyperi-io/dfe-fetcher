@@ -70,7 +70,7 @@ Notes:
   management reads. Defender alerts and Sentinel incidents do not need a
   separate `Security Reader` role.
 - `AuditLog.Read.All` (application permission ID
-  `df021288-bdef-4463-88db-98f22de89214`) covers all three Entra audit
+  `b0afded3-3588-46d8-8b3d-9842eff778da`) covers all three Entra audit
   endpoints. For least privilege when you fetch provisioning alone, the more scoped
   `ProvisioningLog.Read.All` works for `entra_provisioning`.
 - The Microsoft Graph resource app ID is always
@@ -106,7 +106,7 @@ doesn't do this, so run the manual step below or extend it):
 az ad app permission add \
   --id <azure_client_id> \
   --api 00000003-0000-0000-c000-000000000000 \
-  --api-permissions df021288-bdef-4463-88db-98f22de89214=Role
+  --api-permissions b0afded3-3588-46d8-8b3d-9842eff778da=Role
 
 az ad app permission admin-consent --id <azure_client_id>
 ```
@@ -150,7 +150,7 @@ az ad app permission admin-consent --id <azure_client_id>
    az ad app permission add \
      --id <app_id> \
      --api 00000003-0000-0000-c000-000000000000 \
-     --api-permissions df021288-bdef-4463-88db-98f22de89214=Role
+     --api-permissions b0afded3-3588-46d8-8b3d-9842eff778da=Role
 
    az ad app permission admin-consent --id <app_id>
    ```
