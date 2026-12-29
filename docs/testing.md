@@ -21,6 +21,8 @@ Full adds the container extractor tests in the `e2e` target and the batcher meas
 
 The `hana` suite (`crates/fetcher/tests/e2e/hana.rs`, feature `db-hana`) reads SAP HANA Cloud with `SAP_HANA_HOST`, `SAP_HANA_PORT`, `SAP_HANA_DB_ADMIN_USERNAME` and `SAP_HANA_DB_ADMIN_PASSWORD`, or any system through `HANA_TEST_URL`, a full `hdbsql://` or `hdbsqls://` URL. HANA Express needs 8 GB and runs on amd64 only, so no runner starts it. Run it on a host with the memory: `docker run -d --name dfe-fetcher-hxe --hostname hxehost -p 127.0.0.1:39041:39041 --ulimit nofile=1048576:1048576 --sysctl kernel.shmmax=1073741824 --sysctl kernel.shmmni=4096 --sysctl net.ipv4.ip_local_port_range='40000 60999' -v <dir>:/hana/hxeinit -v hxe-data:/hana/mounts saplabs/hanaexpress --agree-to-sap-license --passwords-url file:///hana/hxeinit/password.json`, where `<dir>/password.json` is `{"master_password": "<password>"}`. It logs `Startup finished` after a few minutes. Set `HANA_TEST_URL=hdbsql://SYSTEM:<password>@127.0.0.1:39041`, run the suite on that host, then remove the container, its volume and the password file. The suite creates one table of its own and drops it.
 
+The run needs `--features db-hana`: `cargo nextest run -p dfe-fetcher --features db-hana --test e2e --run-ignored only hana`.
+
 The `db-odbc` suites need that feature to build and the `odbc-postgresql` and `odbc-mariadb` drivers, which hyperi-ci installs on the CI runner. Each starts a database container through testcontainers.
 
 ## Shared services, one instance each per run

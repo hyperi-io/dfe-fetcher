@@ -108,7 +108,7 @@ sources:
       - name: item_usages         # /api/v2/itemusages
       - name: audit_events        # /api/v2/auditevents
     topic: "onepassword"
-    # filter: 'category != "miss"'   # optional, hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'category != "miss"'   # optional, hot-reloaded, for a block that lists `signin_attempts` alone: item usages and audit events have no `category`, so it drops them all
 ```
 
 As variables, over a config file that lists services (a source with none listed fetches nothing). This one replaces the file's list: `export DFE_FETCHER_SOURCES__ONEPASSWORD__SERVICES="[{name=signin_attempts},{name=item_usages},{name=audit_events}]"`:

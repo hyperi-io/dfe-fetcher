@@ -125,7 +125,7 @@ After the shutdown signal, or a reload that stops the source, a held batch is re
 
 In a source with several units, a unit gives the next one its turn once no output has taken a record of its batch for one interval. It fails for that tick, its position stays where it was and the next tick fetches the rows again.
 
-A transport failure that waiting won't clear (the transport closed, authorisation rejected) is not a dead letter. The tick aborts and the rows are fetched again.
+A transport failure that waiting won't clear (the transport closed, authorisation rejected) is not a dead letter. The unit fails, the source's other units read on and the next tick fetches its rows again.
 
 A flush that settles adds each sent record's fetched length to `usage_ingested_bytes_total{org_id}`. A dead-lettered or dropped record isn't counted. Nor is a flush that aborts.
 
@@ -154,7 +154,7 @@ A scalar, plain text or a binary row that isn't JSON goes out verbatim with no `
 
 ## Scaling and failure
 
-A dead letter counts once the DLQ confirms a backend holds it: on disk for the file backend, acked by the broker for Kafka. A DLQ write that is rejected or unconfirmed aborts the tick like a transport failure, so the checkpoint never passes a record nothing holds. In the default `cascade` mode a dead letter goes to the `dfe_fetcher_dlq` topic. It goes to the file spool when the output has no Kafka or the broker doesn't take it. A `dlq:` block that names no topic, routing or path keeps the fetcher's own, so dead letters still go to `dfe_fetcher_dlq`. `config-check` refuses a DLQ with no backend to write to.
+A dead letter counts once the DLQ confirms a backend holds it: on disk for the file backend, acked by the broker for Kafka. A DLQ write that is rejected or unconfirmed fails the unit like a transport failure, so the checkpoint never passes a record nothing holds. In the default `cascade` mode a dead letter goes to the `dfe_fetcher_dlq` topic. It goes to the file spool when the output has no Kafka or the broker doesn't take it. A `dlq:` block that names no topic, routing or path keeps the fetcher's own, so dead letters still go to `dfe_fetcher_dlq`. `config-check` refuses a DLQ with no backend to write to.
 
 On Kubernetes the spool is an `emptyDir`, so its dead letters go when the pod does. Mount a volume at `dlq.file.path` to keep them.
 

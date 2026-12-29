@@ -49,8 +49,8 @@ sources:
   aws:
     enabled: false
     # region may be a literal value, env:VAR_NAME, or vault:<mount>/data/<path>:<key>.
-    # A vault: spec names the KV v2 mount followed by a literal `data` segment;
-    # without `data` the whole path is read under the default `secret` mount.
+    # A vault: spec's first segment is the KV v2 mount, and a `data` segment after
+    # it is optional. A path with no `/` is read under the default `secret` mount.
     region: "us-east-1"
     # access_key_id: ""         # Prefer credential_secret in production
     # secret_access_key: ""
@@ -208,7 +208,7 @@ sources:
       - name: item_usages         # /api/v2/itemusages
       - name: audit_events        # /api/v2/auditevents
     topic: "onepassword"
-    # filter: 'category != "miss"'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'category != "miss"'  # hot-reloaded, for a block that lists `signin_attempts` alone: item usages and audit events have no `category`, so it drops them all
 
   crowdstrike:
     enabled: false

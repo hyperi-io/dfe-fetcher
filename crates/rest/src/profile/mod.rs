@@ -1635,8 +1635,8 @@ pub struct ManifestSpec {
     /// The listing request reads `checkpoint` (`checkpoint.position`, RFC 3339,
     /// and `checkpoint.key`, both empty before the first commit) and lists only
     /// the items after it, in `(position, key)` order. The cap then ends the
-    /// tick and the next one lists the rest, over the same window. Needs `key`
-    /// and `position`, no `keyset`, and a unit that is no dump.
+    /// tick and the next one lists the rest. Needs `key` and `position`, no
+    /// `keyset`, and a unit that is no dump.
     pub resume: bool,
     /// Items fetched per key per tick. A lister with `key` and `position`, or
     /// a manifest with `resume`, lists the rest on the next tick, from its
@@ -1698,9 +1698,10 @@ pub struct LookupSpec {
     pub rows: RowsSpec,
     /// Pagination of one batch's response; one page when unset.
     pub paginate: Option<PaginateSpec>,
-    /// Page ceiling per batch. A batch with pages past it fails the unit: at
-    /// once when it reads a window or is a dump, else after the other batches
-    /// are read.
+    /// Page ceiling per batch. A batch with pages past it fails a dump unit at
+    /// once, and a unit that reads no window once the other batches are read. A
+    /// unit that reads a window is first read again in halves, and fails if it
+    /// can't be halved further.
     pub max_pages: Option<u32>,
     /// The one refusal passed over rather than failing the unit, as of an item
     /// deleted since the listing. Needs a `batch` of 1 and a unit that reads no

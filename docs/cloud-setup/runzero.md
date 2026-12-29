@@ -210,7 +210,7 @@ are told apart by `_source_fetcher` (`<connection id>.<store>`) and by
    `/account/api/token`, so a healthy result proves the client id and secret.
    Neither proves a store is readable - the first tick does.
 
-2. Live tests. `crates/fetcher/tests/e2e/runzero.rs` binds the shipped profile to a self-hosted and a cloud console, streams a store through the driver into a Kafka broker and rebuilds the snapshot to the export's row count. The tests are `#[ignore]` by default and read `RUNZERO_SELFHOSTED_CONSOLE_URL`, `RUNZERO_SELFHOSTED_EXPORT_TOKEN`, `RUNZERO_SELFHOSTED_CLIENT_ID`, `RUNZERO_SELFHOSTED_CLIENT_SECRET`, `RUNZERO_SELFHOSTED_ORG_ID`, `RUNZERO_CLOUD_CONSOLE_URL`, `RUNZERO_CLOUD_CLIENT_ID`, `RUNZERO_CLOUD_CLIENT_SECRET` and, optionally, `RUNZERO_CLOUD_TOKEN_ENDPOINT` from the environment, with `.env-cloud` and then `.env` at the repo root loaded over it:
+2. Live tests. `crates/fetcher/tests/e2e/runzero.rs` binds the shipped profile to a self-hosted and a cloud console, streams a store through the driver into a Kafka broker and rebuilds the snapshot to the export's row count. The tests are `#[ignore]` by default and read `RUNZERO_SELFHOSTED_CONSOLE_URL`, `RUNZERO_SELFHOSTED_EXPORT_TOKEN`, `RUNZERO_SELFHOSTED_CLIENT_ID`, `RUNZERO_SELFHOSTED_CLIENT_SECRET`, `RUNZERO_SELFHOSTED_ORG_ID`, `RUNZERO_CLOUD_CONSOLE_URL`, `RUNZERO_CLOUD_CLIENT_ID`, `RUNZERO_CLOUD_CLIENT_SECRET` and, optionally, `RUNZERO_CLOUD_TOKEN_ENDPOINT` from the environment, with `.env-cloud` and then `.env` at the repo root loaded over it. The cloud client is an account-level one with no inventory grant: the cloud test lists organisations and expects its asset export to be rejected.
 
    ```bash
    cargo nextest run -p dfe-fetcher --test e2e --run-ignored only runzero
@@ -233,7 +233,8 @@ are told apart by `_source_fetcher` (`<connection id>.<store>`) and by
    - `400` with an OAuth2 client: `vars.org_id` is unset.
    - A store lands as an empty snapshot (`begin` then `end` with `row_count`
      0): the export answered no rows, which is the store's state, not a
-     failure.
+     failure. `row_count` is also 0 when the instance's `filter` retracted every
+     row, and the tick's `filtered` count says which.
 
 ## Cost
 

@@ -188,7 +188,7 @@ Move files into these folders, not whole folders: a folder moved in keeps its fi
 
 `**` enters no linked folder, because links that lead to each other would never end. A linked folder inside the folder `**` starts in is read where it really is. One elsewhere is not read, and a warning for each pattern gives the count and names the first. Give that folder its own entry in `paths`.
 
-A tick reads only the files changed before its listing started, so one that lands or changes later waits for the next tick. That start time is this host's clock, so a file server needs its clock in step with it. The saved position is one change time and path. A file that lands after the listing started is missed when it has the change time of the last file read and a path that sorts before it.
+A tick reads only the files changed before its listing started, so one that lands or changes later waits for the next tick. That start time is this host's clock, so a file server needs its clock in step with it. The saved position is one change time and path. That position covers every pattern, so a path added to a dump that has already run reads only its files past it. A file that lands after the listing started is missed when it has the change time of the last file read and a path that sorts before it.
 
 A file tail follows growing files through rotation and truncation on Vector's file tailer, behind the `file-tail` feature. It follows symbolic links wherever they lead because Kubernetes's `/var/log/containers` is made of them. A tail knows a file by a checksum of its first line, so two files that open the same count as one. `fingerprint.strategy: device_and_inode` tells them apart. The engines and their drivers are in [reference/db-drivers.md](reference/db-drivers.md).
 

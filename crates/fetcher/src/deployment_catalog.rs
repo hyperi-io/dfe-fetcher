@@ -145,7 +145,7 @@ pub(crate) fn aws() -> Capability {
             )),
             service(
                 "config",
-                "AWS Config rule evaluations: each rule's current result for every resource it judges.",
+                "AWS Config rule evaluations: each rule's current result for every resource it judges. Rules an AWS service made are skipped.",
             ),
             service(
                 "cloudwatch_logs",

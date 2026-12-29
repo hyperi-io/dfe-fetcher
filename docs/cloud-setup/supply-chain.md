@@ -26,7 +26,7 @@ No source needs authentication. The one "setup" step is
 deciding which packages you own and listing them. Each source accepts an `api_url_override` so you can point at an internal mirror or a
 test server.
 
-The three sources are the shipped `pypi`, `crates_io` and `go_modules` profiles (`crates/fetcher/profiles/`) and each typed block below maps onto an instance of its profile at load. A 404 for a configured name is an empty answer and the other names still land. A 5xx or 429 on one name is retried with backoff. A name that still fails after the retries, or that the registry rejects, fails the tick. The names after it aren't fetched until it answers or is taken off the list.
+The three sources are the shipped `pypi`, `crates_io` and `go_modules` profiles (`crates/fetcher/profiles/`) and each typed block below maps onto an instance of its profile at load. A 404 for a configured name is an empty answer and the other names still land. A 5xx or 429 on one name is retried with backoff. A name that still fails after the retries, or that the registry rejects, fails that unit's tick. The unit doesn't fetch the names after it until it answers or is taken off the list. `crates_io` has two units, `metadata` and `versions`, and each walks the list on its own.
 
 The Go source fetches at most 100 versions' `.info` per module per tick in list order. A version whose `.info` answers 404 is left out of the row. The proxy's list isn't in version order, so the versions past the 100 aren't the oldest. For a module with more, the fetcher logs a warning with the `skipped` count and the first 20 skipped versions. `dfe_fetcher_manifest_items_skipped_total` counts every one.
 

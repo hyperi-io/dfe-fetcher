@@ -670,8 +670,9 @@ $defs:
       credential_secret:
         description: |-
           Secret source for credentials.
-          Format: `vault:<mount>/data/<path>:<key>` (e.g. `vault:kv/data/aws:credentials`);
-          the literal `data` segment names the KV v2 mount.
+          Format: `vault:<mount>/<path>:<key>` (e.g. `vault:kv/data/aws:credentials`),
+          where the first segment is the KV v2 mount and a `data` segment after it is
+          optional.
         type:
         - string
         - "null"
@@ -1288,8 +1289,8 @@ $defs:
       token:
         description: |-
           Personal Access Token, fine-grained PAT, or GitHub App installation
-          token. Required scope: `read:audit_log` (org) or `read:enterprise`
-          (enterprise). Always redacted on serialisation.
+          token. Required scope: `read:audit_log`. Enterprise audit logs take a
+          classic PAT only. Always redacted on serialisation.
         type:
         - string
         - "null"
@@ -5203,9 +5204,10 @@ $defs:
         default: null
       max_pages:
         description: |-
-          Page ceiling per batch. A batch with pages past it fails the unit: at
-          once when it reads a window or is a dump, else after the other batches
-          are read.
+          Page ceiling per batch. A batch with pages past it fails a dump unit at
+          once, and a unit that reads no window once the other batches are read. A
+          unit that reads a window is first read again in halves, and fails if it
+          can't be halved further.
         type:
         - integer
         - "null"
@@ -5340,8 +5342,8 @@ $defs:
           The listing request reads `checkpoint` (`checkpoint.position`, RFC 3339,
           and `checkpoint.key`, both empty before the first commit) and lists only
           the items after it, in `(position, key)` order. The cap then ends the
-          tick and the next one lists the rest, over the same window. Needs `key`
-          and `position`, no `keyset`, and a unit that is no dump.
+          tick and the next one lists the rest. Needs `key` and `position`, no
+          `keyset`, and a unit that is no dump.
         type: boolean
         default: false
       max_items:

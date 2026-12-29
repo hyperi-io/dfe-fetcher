@@ -62,7 +62,7 @@ Salesforce API) - no `full` or write scope.
 | Service | sObject / endpoint | Integration-user permission | Add-on |
 | --- | --- | --- | --- |
 | `setup_audit_trail` | `SetupAuditTrail` (SOQL) | API Enabled + View Setup and Configuration | None (every org) |
-| `login_history` | `LoginHistory` (SOQL) | API Enabled + Manage Users (or View All Users) | None (every org) |
+| `login_history` | `LoginHistory` (SOQL) | API Enabled + Monitor Login History (or Manage Users) | None (every org) |
 | `event_log_file` | `EventLogFile` (SOQL + LogFile download) | API Enabled + View Event Log Files | Free event types with limited retention. The full event-type set and longer retention require Event Monitoring / Shield |
 
 ## Source-Side Setup
@@ -114,7 +114,7 @@ Copy the **Consumer Key** (this is `client_id`) and, for client credentials, the
 
 Use a dedicated least-privilege user (a Salesforce Integration license is ideal).
 Assign a permission set / profile granting the permissions from the table above:
-API Enabled, View Setup and Configuration, Manage Users or View All Users, and View
+API Enabled, View Setup and Configuration, Monitor Login History, and View
 Event Log Files.
 
 ### 4. Wire the chosen auth flow

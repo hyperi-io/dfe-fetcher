@@ -729,7 +729,7 @@ when it renders one, with its host held to the rule under
 
 ### Lookup units
 
-- A batch with pages past `max_pages` fails the unit: at once when it reads a window or is a dump, else once the other batches are read.
+- A batch with pages past `max_pages` fails a dump unit at once, and a unit that reads no window once the other batches are read. A unit that reads a window is first read again in halves, and fails if it can't be halved further.
 - `skip_refused` is the one answer passed over, as for an item deleted since the listing: `status`, `body_contains` (the provider's error code) and `name` (what the log calls the item, such as `"{{ ids[0].name }}"`). Each is counted in `dfe_fetcher_lookups_refused_total`. It needs a `batch` of 1 and a unit that reads no window and is no dump. The unit still fails when every batch is passed over.
 - The `config_evaluation` builder needs a `batch` of 1 too.
 - A lookup with a request that reads `key` flushes its ids before the next key.
@@ -871,4 +871,4 @@ The load names the first of these by its field path and counts the rest:
 - an `expose` entry naming a credential
 - a malformed or unmatched credential placement ([More than one credential on a request](#more-than-one-credential-on-a-request))
 
-A value that fails when it is rendered stops the source at its start, such as an `allow_hosts` entry that renders no absolute URL.
+A value that fails when it is rendered means the source can't be built. At startup that stops the process, and on a reload the running set keeps its previous state, such as for an `allow_hosts` entry that renders no absolute URL.

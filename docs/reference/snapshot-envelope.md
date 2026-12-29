@@ -22,7 +22,7 @@ incompleteness signal. The writer and a reference reassembler live in
 | --- | --- | --- |
 | `begin` | First frame of a dump. When it opens depends on the source ([Scope and topics](#scope-and-topics)) | `total`, optional |
 | `row` | One provider record | `record`, the row |
-| `oversize` | A record that exceeded the transport limit or whose JSON was rejected, replaced by a stub | `bytes`, the size of the record not sent. `row_key`, its identity per the unit's `row_key` when it had one |
+| `oversize` | A record over `oversize.max_record_bytes` or whose JSON was rejected, replaced by a stub | `bytes`, the size of the record not sent. `row_key`, its identity per the unit's `row_key` when it had one |
 | `end` | Last frame of a dump | `row_count`, rows and stubs emitted. `completed_at`, when the dump finished |
 
 ## Fields

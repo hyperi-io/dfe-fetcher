@@ -178,7 +178,9 @@ sources:
 
 - Health check. The profile's probe calls
   `GET {tenant_url}/api/v1/users/me` with the configured auth header, and a 2xx
-  confirms the token + scheme + tenant URL are correct and reachable.
+  confirms the token + scheme + tenant URL are correct and reachable. `me` means
+  the current session user, and a service app's client-credentials token has
+  none, so this probe doesn't check the OAuth path.
 - e2e smoke test. `crates/fetcher/tests/e2e/smoke_remote.rs` has `#[ignore]`-gated live tests. Export credentials, or put them in `.env-cloud` or `.env` at the repo root (both are loaded over the environment, `.env` last), then run:
 
   ```bash

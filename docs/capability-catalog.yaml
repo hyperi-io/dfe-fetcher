@@ -59,7 +59,7 @@
         status unless set.
   - kind: service
     name: config
-    description: "AWS Config rule evaluations: each rule's current result for every resource it judges."
+    description: "AWS Config rule evaluations: each rule's current result for every resource it judges. Rules an AWS service made are skipped."
   - kind: service
     name: cloudwatch_logs
     description: CloudWatch Logs events for a named log group.

@@ -1997,8 +1997,9 @@ pub struct AwsSourceConfig {
     pub assume_role_arn: Option<String>,
 
     /// Secret source for credentials.
-    /// Format: `vault:<mount>/data/<path>:<key>` (e.g. `vault:kv/data/aws:credentials`);
-    /// the literal `data` segment names the KV v2 mount.
+    /// Format: `vault:<mount>/<path>:<key>` (e.g. `vault:kv/data/aws:credentials`),
+    /// where the first segment is the KV v2 mount and a `data` segment after it is
+    /// optional.
     #[serde(deserialize_with = "empty_is_unset")]
     pub credential_secret: Option<SensitiveString>,
 
@@ -2611,8 +2612,8 @@ pub struct GithubSourceConfig {
     pub enterprise: Option<String>,
 
     /// Personal Access Token, fine-grained PAT, or GitHub App installation
-    /// token. Required scope: `read:audit_log` (org) or `read:enterprise`
-    /// (enterprise). Always redacted on serialisation.
+    /// token. Required scope: `read:audit_log`. Enterprise audit logs take a
+    /// classic PAT only. Always redacted on serialisation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<SensitiveString>,
 

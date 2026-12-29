@@ -114,7 +114,7 @@ Outside the profile grammar, a key inside one of the fetcher's sections of the n
 
 A source's credential fields, the identity fields of the typed blocks (tenant, account, client id and the like), `ingest.auth_token` and a container extractor's `env` values take a spec: `vault:<mount>/<path>:<key>` (or its `bao:` and `openbao:` spellings), `env:NAME`, `file:<path>` or a literal. `credential_secret` and `private_key_secret` reject a literal.
 
-These are used as written: the Kafka SASL fields, a Pub/Sub subscription's `project_id`, everything in a service's `config` map, and under `sources.rest.<id>` the `vars` and the identifiers in `auth` (`client_id`, `username`, `key_id`, `private_key_id`, `scope`, `assume_role_arn`).
+These are used as written: the Kafka SASL fields, a Pub/Sub subscription's `project_id` and `subscription_id`, everything in a service's `config` map, and under `sources.rest.<id>` the `vars` and the identifiers in `auth` (`client_id`, `username`, `key_id`, `private_key_id`, `scope`, `assume_role_arn`).
 
 An enabled source's identity fields resolve at startup. One that can't be resolved stops the process, and `config-check` reports it before a deploy. A provider secret resolves on first use and is held until its source is rebuilt or the process restarts. Rotating the secret alone triggers neither, so restart the fetcher.
 

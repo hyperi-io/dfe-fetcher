@@ -39,10 +39,11 @@ A field AWS sends as JSON text in a CloudTrail, GuardDuty or Config row (`reques
 
 ## Required Permissions
 
-Grant the actions for the services you configure, and no others. None support
-resource-level ARN scoping for these read operations, so use
-`"Resource": "*"`. The health check's `sts:GetCallerIdentity` needs no
-permission.
+Grant the actions for the services you configure, and no others. The policy
+below uses `"Resource": "*"`, though `logs:FilterLogEvents` can be scoped to a
+log group ARN, and `securityhub:GetFindings` and
+`config:GetComplianceDetailsByConfigRule` to a hub or rule ARN. The health
+check's `sts:GetCallerIdentity` needs no permission.
 
 | Service | IAM Actions | Notes |
 | --- | --- | --- |
@@ -279,6 +280,8 @@ Notes: `inspector` calls the Inspector v2 REST API (`inspector2`), and
 
 Elastic's CloudWatch metrics and AWS Health pipelines read fields Metricbeat builds (`aws.dimensions`, `aws.awshealth.end_time`). A `health` row is AWS's own record and the fetcher builds a `cloudwatch_metrics` row, so those pipelines fill no field on either.
 
+In the default `json` output a `cloudwatch_metrics` row is one data point: `namespace`, `metric_name`, `dimensions`, `unit`, `timestamp`, `value` and `stat`.
+
 A CloudWatch metric that AWS answers with `InternalError` or `Forbidden` fails its tick and is asked for again on the next one, so narrow `metric_names` past one that never completes.
 
 Pattern: `DFE_FETCHER_SOURCES__AWS__<FIELD>` (double underscores).
@@ -338,6 +341,7 @@ sources:
         mode: sigv4
         access_key_id: "env:AWS_ACCESS_KEY_ID"
         secret_access_key: "env:AWS_SECRET_ACCESS_KEY"
+        # assume_role_arn: "arn:aws:iam::123456789012:role/dfe-reader"  # carry it over when the block sets one
       vars: { region: "ap-southeast-2" }
       units:
         cloudtrail: { enabled: false }

@@ -138,8 +138,15 @@ resource "google_organization_iam_member" "scc_viewer" {
    `storage_access`, which are OFF by default)
 
    In the console: IAM and Admin -> Audit Logs -> select the service(s) ->
-   enable `DATA_READ` / `DATA_WRITE`. Or apply an IAM policy with an
-   `auditConfigs` block, for example for all services:
+   enable `DATA_READ` / `DATA_WRITE`. Or read the project's IAM policy into a
+   file:
+
+   ```bash
+   gcloud projects get-iam-policy your-project-id --format=yaml > policy.yaml
+   ```
+
+   Add an `auditConfigs` block to that file and keep its `bindings` and `etag`,
+   for example for all services:
 
    ```yaml
    auditConfigs:
@@ -148,6 +155,8 @@ resource "google_organization_iam_member" "scc_viewer" {
      - logType: DATA_READ
      - logType: DATA_WRITE
    ```
+
+   Then set it, which replaces the project's current policy with the file:
 
    ```bash
    gcloud projects set-iam-policy your-project-id policy.yaml
@@ -266,7 +275,7 @@ For multiple projects, run one dfe-fetcher per project with a distinct `instance
 2. **Env-gated smoke tests.** Live tests live in [`crates/fetcher/tests/e2e/smoke_remote.rs`](../../crates/fetcher/tests/e2e/smoke_remote.rs), all `#[ignore]`'d. They read `GCP_PROJECT_ID` and `GCP_SERVICE_ACCOUNT_KEY` from the environment, with `.env-cloud` and then `.env` at the repo root loaded over it, and `GCP_ORGANIZATION_ID` for the SCC test. `GCP_SERVICE_ACCOUNT_KEY` is the path of the key file, which must exist from the directory the test runs in, so give an absolute path. A refusal fails its test rather than passing with zero records.
 
    ```bash
-   cargo nextest run -p dfe-fetcher --test e2e --run-ignored only gcp_
+   cargo nextest run -p dfe-fetcher --test e2e --run-ignored only gcp_fetch_ gcp_health
    ```
 
 3. **Common failures.**

@@ -204,11 +204,13 @@ The ingest server checks the token and that the fetcher is ready, then reads the
 
 A body of several JSON objects goes out as one record per object, and the memory for that is reserved before the split. A body that needs more than 5/8 of the fetcher's memory limit is answered `413`, so send fewer objects in one request. One that fits but has no room now is answered `503` with `Retry-After`. From a Vector push or a container's stdout, a record past the 5/8 goes to the DLQ whole and one with no room waits up to `self_regulation.max_hold_secs`.
 
-The Vector receiver speaks cleartext gRPC unless `extractors.vector.listen_tls` is set, so a proxy in front of it must speak h2c. In production (`APP_ENV=production`) a cleartext listener off loopback is rejected at load unless `extractors.vector.allow_insecure_transport` is `true`, for traffic a mesh or a TLS proxy already protects. Both keys cover every Vector listener.
+The Vector receiver speaks cleartext gRPC unless `extractors.vector.listen_tls` is set, so a proxy in front of it must speak h2c. The chart declares the published port `kubernetes.io/h2c` even with `listen_tls` on. In production (`APP_ENV=production`) a cleartext listener off loopback is rejected at load unless `extractors.vector.allow_insecure_transport` is `true`, for traffic a mesh or a TLS proxy already protects. Both keys cover every Vector listener.
 
 `listen_tls` takes scalo's server TLS section: a certificate, a key and the `cnsa2` profile, with an exception for a sender that can't meet it. The listeners take no credential and each logs a warning at start, because anything that reaches one can write to its topic. `client_auth: required` with a client CA ends both.
 
 A Vector push names no instance, so the listener it arrives on decides its topic, whatever key scalo's native push carries. The shared `extractors.vector.grpc_bind_address`, the one port the chart publishes, takes at most one instance and lands on its `topic`, or on `vector` when none shares it. Every other instance names a separate `grpc_bind_address`. Two instances sharing a listener are rejected at load.
+
+A daemon that doesn't share the fetcher's filesystem can't mount an inline `vector_config`, so give that instance a `vector_config_path` that exists on the daemon's host.
 
 ## Scaling and failure
 
@@ -222,7 +224,9 @@ What each mode guarantees its sender:
 
 At shutdown a held batch is re-sent for 6 s ([Emitter](delivery.md#how-it-works)), and the whole drain has 20 s before the outputs close. A Vector or ingest listener that can't bind fails the process at startup. The pod restarts rather than stay Ready with a dead intake.
 
-A reload never stops the process. An intake that can't start on its new settings logs an error and goes back to its last working ones, and the sources and other intakes carry on. Where the reload changed its token, `allow_unauthenticated`, `listen_tls` or `allow_insecure_transport` it doesn't go back, because that would serve what the reload replaced. There, and where the last working ones fail too or the intake was off before the reload, it stays stopped and is tried again every 30 s. While an `ingest.auth_token` doesn't resolve, a listener that has a token keeps it and one that ran without a token is stopped. It is tried again every 30 s and the other intakes take the reload.
+A reload never stops the process. An intake that can't start on its new settings logs an error and goes back to its last working ones, and the sources and other intakes carry on. That covers opening its listeners. A container is pulled and run afterwards, so a failure there is retried on the new settings.
+
+Where the reload changed its token, `allow_unauthenticated`, `listen_tls` or `allow_insecure_transport` it doesn't go back, because that would serve what the reload replaced. There, and where the last working ones fail too or the intake was off before the reload, it stays stopped and is tried again every 30 s. While an `ingest.auth_token` doesn't resolve, a listener that has a token keeps it and one that ran without a token is stopped. It is tried again every 30 s and the other intakes take the reload.
 
 `timeout_secs` bounds how long a scheduled container runs once its image is pulled. A line the outputs can't take can hold the run open longer. At the timeout the container is killed, again each second for up to 5 minutes while the runtime rejects the kill. Its client has the rest of those 5 minutes to pass on what the container wrote while a line is held, then is killed too. After that the run fails with a warning that names the container it may leave. Stopping a container extractor has the same limit and a managed Vector container gets 15 s, so a hung client can't keep a reload from starting the replacement.
 
