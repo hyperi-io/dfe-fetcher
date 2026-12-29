@@ -76,7 +76,7 @@ snapshot that reassembles.
 
 ## Oversize rows
 
-A row longer than `oversize.max_record_bytes` (the deployment's `oversize:` block in `config.example.yaml`) becomes an `oversize` stub that takes the next `seq`, so the count still reconciles, and the row goes to the dead-letter queue as fetched, with the reason. Only Kafka's copy is cut ([delivery.md](../delivery.md#how-it-works), step 4). An oversize row of an incremental unit (no envelope) goes to the DLQ and is skipped. With no DLQ configured the row can never be sent, and holding the checkpoint for it would stall the unit for ever, so it is dropped: counted in `pipeline_dead_letters_dropped_total{reason="too_large"}` and logged as an error naming the row (at most one line every 10 seconds a connection). The tick's `oversize` count includes it.
+A row longer than `oversize.max_record_bytes` (the deployment's `oversize:` block in `config.example.yaml`) becomes an `oversize` stub that takes the next `seq` so the count still reconciles. The row goes to the dead-letter queue with the reason, its nested JSON unwrapped where `unwrap_nested_json` applies. By default only Kafka's copy is cut ([delivery.md](../delivery.md#how-it-works), step 4). An oversize row of an incremental unit (no envelope) goes to the DLQ and is skipped. With no DLQ configured the row is dropped because holding the checkpoint for it would stall the unit for ever. It's counted in `pipeline_dead_letters_dropped_total{reason="too_large"}` and logged as an error naming the row (at most one line every 10 seconds a connection). The tick's `oversize` count includes it.
 
 ## Rejected rows
 
