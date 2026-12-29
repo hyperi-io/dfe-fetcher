@@ -108,12 +108,14 @@ sources:
       - name: item_usages         # /api/v2/itemusages
       - name: audit_events        # /api/v2/auditevents
     topic: "onepassword"
-    # filter: 'category != "miss"'   # optional, hot-reloaded, for a block that lists `signin_attempts` alone: item usages and audit events have no `category`, so it drops them all
+    # filter: 'category != "success"'   # optional, hot-reloaded, drops successful sign-ins. For a block that lists `signin_attempts` alone: item usages and audit events have no `category`, so it drops them all
 ```
 
-As variables, over a config file that lists services (a source with none listed fetches nothing). This one replaces the file's list: `export DFE_FETCHER_SOURCES__ONEPASSWORD__SERVICES="[{name=signin_attempts},{name=item_usages},{name=audit_events}]"`:
+As variables, over a config file that lists services. A source with none listed fetches nothing.
 
 ```bash
+# Replaces the file's list:
+# export DFE_FETCHER_SOURCES__ONEPASSWORD__SERVICES="[{name=signin_attempts},{name=item_usages},{name=audit_events}]"
 export DFE_FETCHER_SOURCES__ONEPASSWORD__ENABLED="true"
 export DFE_FETCHER_SOURCES__ONEPASSWORD__TOKEN="your-events-reporting-bearer-jwt"
 # Outside the US:

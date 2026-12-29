@@ -121,9 +121,11 @@ sources:
     # filter: 'action != "user_login"'   # optional, hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
-As environment variables, over a config file that lists the service (a source with none listed fetches nothing). This one replaces the file's list: `export DFE_FETCHER_SOURCES__SLACK__SERVICES="[{name=audit_logs}]"`:
+As environment variables, over a config file that lists the service. A source with none listed fetches nothing.
 
 ```bash
+# Replaces the file's list:
+# export DFE_FETCHER_SOURCES__SLACK__SERVICES="[{name=audit_logs}]"
 export DFE_FETCHER_SOURCES__SLACK__ENABLED="true"
 export DFE_FETCHER_SOURCES__SLACK__TOKEN="xoxp-your-org-user-token"
 ```

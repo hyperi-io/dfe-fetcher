@@ -36,7 +36,7 @@ Services (each emits source tag `salesforce.<service>`):
 - `login_history` - SOQL against `LoginHistory`, login events.
 - `event_log_file` - two-stage: SOQL lists `EventLogFile` rows in the window, then each row's `LogFile` body is downloaded and parsed from CSV to one record per line. Each record has `_dfe_fetcher_event_type` and `_dfe_fetcher_log_date` added.
 
-Files are listed by `CreatedDate` (200 a tick) and the next tick resumes after the last one read. A tick that leaves files waiting logs a warning and adds one to `dfe_fetcher_pages_truncated_total`. The unit's window stays where it was. Losing the unit's checkpoint alone before the backlog clears has files read twice, none skipped. Losing the whole cursor store is a [cold start](../internals.md#scaling-and-failure), which skips older files. A daily file that Salesforce delivers again covers the whole day with a new `CreatedDate`, so its records arrive twice.
+Files are listed by `CreatedDate` (200 a tick) and the next tick resumes after the last one read. A tick that leaves files waiting logs a warning and adds one to `dfe_fetcher_pages_truncated_total`. The unit's window stays where it was. If only the unit's checkpoint is lost before the backlog clears, some files are read twice and none skipped. Losing the whole cursor store is a [cold start](../internals.md#scaling-and-failure), which skips older files. A daily file that Salesforce delivers again covers the whole day with a new `CreatedDate`. Its records arrive twice.
 
 Every unit's window ends at least five minutes before now. A row or file visible later than that after its timestamp can be missed.
 
@@ -143,11 +143,15 @@ sf org login jwt \
   --instance-url https://yourco.my.salesforce.com
 ```
 
-Client credentials (raw token call, against your org's My Domain host). The
-consumer secret is read from stdin, so it stays off the command line:
+Client credentials (raw token call to your My Domain host). Run `read` alone and paste the consumer secret:
 
 ```bash
 read -rs CONSUMER_SECRET
+```
+
+Then send it:
+
+```bash
 printf '%s' "$CONSUMER_SECRET" |
   curl -s https://yourco.my.salesforce.com/services/oauth2/token \
     -d grant_type=client_credentials \
@@ -198,6 +202,7 @@ export DFE_FETCHER_SOURCES__SALESFORCE__CLIENT_ID="your-consumer-key"
 export DFE_FETCHER_SOURCES__SALESFORCE__USERNAME="integration@yourco.com"
 export DFE_FETCHER_SOURCES__SALESFORCE__PRIVATE_KEY="$(cat salesforce_dfe.key)"   # real newlines, not \n
 # or client credentials:
+export DFE_FETCHER_SOURCES__SALESFORCE__LOGIN_URL="https://yourco.my.salesforce.com"
 export DFE_FETCHER_SOURCES__SALESFORCE__CLIENT_SECRET="your-consumer-secret"
 ```
 
@@ -214,6 +219,7 @@ sources:
     username: "integration@yourco.com"
     private_key_secret: "vault:kv/data/dfe/salesforce:private_key"    # JWT bearer
     # credential_secret: "vault:kv/data/dfe/salesforce:client_secret" # client credentials
+    # login_url: "https://yourco.my.salesforce.com"                   # client credentials
     services:
       - name: setup_audit_trail
       - name: login_history

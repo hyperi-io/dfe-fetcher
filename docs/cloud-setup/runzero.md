@@ -217,7 +217,7 @@ are told apart by `_source_fetcher` (`<connection id>.<store>`) and by
    ```
 
 3. Watch the first tick. The driver logs `unit tick complete` per store
-   with `rows`, `filtered`, `oversize` and `flushes`. The
+   with `rows`, `filtered`, `oversize`, `refused` and `flushes`. The
    `dfe_fetcher_snapshots_total{store,status}` counter increments `complete`
    per store per tick, and the console's usage headers surface as the
    `dfe_fetcher_api_quota_usage_today` and `dfe_fetcher_api_quota_usage_total`

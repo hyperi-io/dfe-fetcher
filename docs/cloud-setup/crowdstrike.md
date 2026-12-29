@@ -119,9 +119,11 @@ sources:
     # filter: 'severity >= 70'  # hot-reloaded CEL expression. A filtered record is gone, and so is one without the field
 ```
 
-As environment variables, over a config file that lists the services (a source with none listed fetches nothing). This one replaces the file's list: `export DFE_FETCHER_SOURCES__CROWDSTRIKE__SERVICES="[{name=alerts}]"`:
+As environment variables, over a config file that lists the services. A source with none listed fetches nothing.
 
 ```bash
+# Replaces the file's list:
+# export DFE_FETCHER_SOURCES__CROWDSTRIKE__SERVICES="[{name=alerts}]"
 export DFE_FETCHER_SOURCES__CROWDSTRIKE__ENABLED="true"
 export DFE_FETCHER_SOURCES__CROWDSTRIKE__API_URL_OVERRIDE="https://api.eu-1.crowdstrike.com"
 export DFE_FETCHER_SOURCES__CROWDSTRIKE__CLIENT_ID="your-oauth2-client-id"

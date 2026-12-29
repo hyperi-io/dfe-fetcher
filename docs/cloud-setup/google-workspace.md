@@ -168,9 +168,11 @@ sources:
 impersonated admin belongs to - correct for single-tenant deployments. Set an
 explicit C-prefixed ID for reseller scenarios alone.
 
-As environment variables, over a config file that lists the services (a source with none listed fetches nothing). This one replaces the file's list, so `meet` keeps its `config` only if the variable carries it: `export DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__SERVICES="[{name=login},{name=admin},{name=drive},{name=token},{name=groups},{name=meet,config={event_name=call_ended}}]"`:
+As environment variables, over a config file that lists the services. A source with none listed fetches nothing.
 
 ```bash
+# Replaces the file's list (meet keeps its config only if it's in here):
+# export DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__SERVICES="[{name=login},{name=admin},{name=drive},{name=token},{name=groups},{name=meet,config={event_name=call_ended}}]"
 export DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__ENABLED="true"
 export DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__SERVICE_ACCOUNT_KEY="/etc/workspace/workspace-sa.json"
 export DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__ADMIN_EMAIL="audit-admin@example.com"

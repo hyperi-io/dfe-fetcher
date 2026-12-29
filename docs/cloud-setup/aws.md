@@ -282,7 +282,7 @@ Elastic's CloudWatch metrics and AWS Health pipelines read fields Metricbeat bui
 
 In the default `json` output a `cloudwatch_metrics` row is one data point: `namespace`, `metric_name`, `dimensions`, `unit`, `timestamp`, `value` and `stat`.
 
-A CloudWatch metric that AWS answers with `InternalError` or `Forbidden` fails its tick and is asked for again on the next one, so narrow `metric_names` past one that never completes.
+A CloudWatch metric that AWS answers with `InternalError` or `Forbidden` fails the whole `cloudwatch_metrics` unit for that tick and the next tick asks again. Narrow `metric_names` to leave out one that never completes.
 
 Pattern: `DFE_FETCHER_SOURCES__AWS__<FIELD>` (double underscores).
 
@@ -352,6 +352,8 @@ sources:
         inspector: { enabled: false }
         health: { enabled: false }
 ```
+
+Its rows are tagged `aws_config.config` instead of `aws.config`. The `sources.aws` `filter` doesn't apply to them.
 
 Raw resource configuration (`SelectResourceConfig`) isn't fetched.
 

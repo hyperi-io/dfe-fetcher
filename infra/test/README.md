@@ -14,7 +14,7 @@ reads cost nothing.
 | AWS | IAM user `dfe-fetcher-test` + access key | SigV4-signed CloudTrail and CloudWatch reads |
 | Azure | App registration `dfe-fetcher-test` + client secret + Reader role | OAuth2 Activity Log reads |
 | Microsoft 365 | A second app registration + client secret | The M365 live tests |
-| GCP | Service account `dfe-fetcher-test` + JSON key + Logs Viewer role | JWT-signed Cloud Logging reads |
+| GCP | Service account `dfe-fetcher-test` + JSON key + Private Logs Viewer role | JWT-signed Cloud Logging reads |
 
 ## Prerequisites
 
@@ -44,12 +44,17 @@ The `.env` file and `.tmp/gcp-sa-key.json` are gitignored.
 
 ## Run the Live Tests
 
+Before the first run:
+
+1. Grant the M365 app admin consent: `az ad app permission admin-consent --id <m365_client_id>`.
+2. In `.env`, make `GCP_SERVICE_ACCOUNT_KEY` an absolute path. The tests run from `crates/fetcher`.
+
 ```bash
 cd ../..
-cargo nextest run -p dfe-fetcher --test e2e --run-ignored only aws_health_check aws_fetch_cloudtrail aws_fetch_cloudwatch azure_ m365_ gcp_health_check gcp_fetch_
+cargo nextest run -p dfe-fetcher --test e2e --run-ignored only aws_health_check aws_fetch_cloudtrail aws_fetch_cloudwatch_metrics azure_health_check azure_fetch_activity_log m365_ gcp_health_check gcp_fetch_cloud_logging gcp_fetch_admin_activity gcp_fetch_data_access gcp_fetch_system_event gcp_fetch_policy_denied gcp_fetch_vpc_flow_logs gcp_fetch_dns_queries gcp_fetch_storage_access
 ```
 
-The other AWS tests need permissions this IAM user lacks. `aws_fetch_cloudwatch_logs` reads `AWS_CLOUDWATCH_LOG_GROUP` (`vpc_flow_logs` by default), a log group nothing here creates.
+The other AWS, Azure and GCP tests need access or resources this module doesn't create. For example, `aws_fetch_cloudwatch_logs` needs an existing log group, named in `AWS_CLOUDWATCH_LOG_GROUP`.
 
 ## Teardown
 
