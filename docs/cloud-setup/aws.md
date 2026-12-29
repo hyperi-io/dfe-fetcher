@@ -39,10 +39,11 @@ A field AWS sends as JSON text in a CloudTrail, GuardDuty or Config row (`reques
 
 ## Required Permissions
 
-Grant the actions for the services you configure, and no others. None support
-resource-level ARN scoping for these read operations, so use
-`"Resource": "*"`. The health check's `sts:GetCallerIdentity` needs no
-permission.
+Grant the actions for the services you configure, and no others. The policy
+below uses `"Resource": "*"`, though `logs:FilterLogEvents` can be scoped to a
+log group ARN, and `securityhub:GetFindings` and
+`config:GetComplianceDetailsByConfigRule` to a hub or rule ARN. The health
+check's `sts:GetCallerIdentity` needs no permission.
 
 | Service | IAM Actions | Notes |
 | --- | --- | --- |
@@ -266,7 +267,7 @@ sources:
         config:
           max_results: 100                       # per page, max 100
     topic: "aws"
-    # filter: 'eventName != "ConsoleLogin"'      # CEL, hot-reloaded
+    # filter: 'eventName != "ConsoleLogin"'      # CEL, hot-reloaded. A filtered record is gone, and so is one without the field
     # connections:                               # several accounts from one block
     #   - id: aws-acct-123
     #     region: us-east-1
@@ -277,15 +278,19 @@ Notes: `inspector` calls the Inspector v2 REST API (`inspector2`), and
 `health` is region-locked to `us-east-1` regardless of the configured
 `region`. [AWS Config Evaluations](#aws-config-evaluations) covers `config`.
 
-Elastic's CloudWatch metrics and AWS Health pipelines read fields Metricbeat builds (`aws.dimensions`, `aws.awshealth.end_time`). A `cloudwatch_metrics` or `health` row is AWS's own record, so those pipelines fill no field on it.
+Elastic's CloudWatch metrics and AWS Health pipelines read fields Metricbeat builds (`aws.dimensions`, `aws.awshealth.end_time`). A `health` row is AWS's own record and the fetcher builds a `cloudwatch_metrics` row, so those pipelines fill no field on either.
+
+In the default `json` output a `cloudwatch_metrics` row is one data point: `namespace`, `metric_name`, `dimensions`, `unit`, `timestamp`, `value` and `stat`.
+
+A CloudWatch metric that AWS answers with `InternalError` or `Forbidden` fails its tick and is asked for again on the next one, so narrow `metric_names` past one that never completes.
 
 Pattern: `DFE_FETCHER_SOURCES__AWS__<FIELD>` (double underscores).
 
 ```bash
-DFE_FETCHER_SOURCES__AWS__ENABLED="true"
-DFE_FETCHER_SOURCES__AWS__REGION="ap-southeast-2"
-DFE_FETCHER_SOURCES__AWS__ACCESS_KEY_ID="AKIA..."
-DFE_FETCHER_SOURCES__AWS__SECRET_ACCESS_KEY="wJalrXUtnFEMI..."
+export DFE_FETCHER_SOURCES__AWS__ENABLED="true"
+export DFE_FETCHER_SOURCES__AWS__REGION="ap-southeast-2"
+export DFE_FETCHER_SOURCES__AWS__ACCESS_KEY_ID="AKIA..."
+export DFE_FETCHER_SOURCES__AWS__SECRET_ACCESS_KEY="wJalrXUtnFEMI..."
 ```
 
 ### Secrets Manager
@@ -336,6 +341,7 @@ sources:
         mode: sigv4
         access_key_id: "env:AWS_ACCESS_KEY_ID"
         secret_access_key: "env:AWS_SECRET_ACCESS_KEY"
+        # assume_role_arn: "arn:aws:iam::123456789012:role/dfe-reader"  # carry it over when the block sets one
       vars: { region: "ap-southeast-2" }
       units:
         cloudtrail: { enabled: false }
@@ -360,7 +366,7 @@ Raw resource configuration (`SelectResourceConfig`) isn't fetched.
    cargo nextest run -p dfe-fetcher --test e2e --run-ignored only aws_health_check
    ```
 
-2. Live fetch tests. The env-gated tests in [`crates/fetcher/tests/e2e/smoke_remote.rs`](../../crates/fetcher/tests/e2e/smoke_remote.rs) hit live AWS APIs. They are `#[ignore]` by default and read credentials from the environment, with `.env-cloud` and then `.env` at the repo root loaded over it: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` (optional, `ap-southeast-2` by default) and `AWS_CLOUDWATCH_LOG_GROUP` (optional). A refusal fails its test rather than passing with zero records.
+2. Live fetch tests. The env-gated tests in [`crates/fetcher/tests/e2e/smoke_remote.rs`](../../crates/fetcher/tests/e2e/smoke_remote.rs) hit live AWS APIs. They are `#[ignore]` by default and read credentials from the environment, with `.env-cloud` and then `.env` at the repo root loaded over it: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` (optional, `ap-southeast-2` by default) and `AWS_CLOUDWATCH_LOG_GROUP` (optional). A refusal fails its test rather than passing with zero records, and `aws_fetch_config` also fails in an account with no rule of its own that has an evaluation.
 
    ```bash
    cargo nextest run -p dfe-fetcher --test e2e --run-ignored only aws_
@@ -371,10 +377,8 @@ Raw resource configuration (`SelectResourceConfig`) isn't fetched.
    - Empty results from GuardDuty / SecurityHub / Inspector: the service is
      not enabled, or there is no detector / scan target. This is normal on a
      fresh account.
-   - `AccessDeniedException` on Config: `config:DescribeConfigRules` or
-     `config:GetComplianceDetailsByConfigRule` is not granted.
-   - No rows from Config: the account has no rule of its own (a rule an AWS
-     service made is skipped), or AWS Config isn't recording in the region.
+   - `AccessDeniedException` on Config: `config:DescribeConfigRules` or `config:GetComplianceDetailsByConfigRule` is not granted.
+   - No rows from Config: the account has no rule of its own (a rule an AWS service made is skipped), or AWS Config isn't recording in the region.
    - `SubscriptionRequiredException` on Health: account is below Business
      support tier.
    - ``sources.aws: `cloudwatch_logs log_group_name` is required`` or ``sources.aws: `cloudwatch_metrics` needs `namespaces` in its config``: the per-service `config` block is missing a required key, and the config is rejected at load.

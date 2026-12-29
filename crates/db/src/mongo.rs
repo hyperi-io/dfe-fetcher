@@ -325,7 +325,8 @@ impl MongoStore {
     ///
     /// A tick that emits no event ends with a mark-only row carrying the
     /// stream's post-batch resume token, so a quiet collection still moves the
-    /// committed position forward.
+    /// committed position forward. A stream opened with no `after` ends with
+    /// that row alone.
     fn change_stream_rows(&self, after: Option<Value>, limit: u32) -> RowStream<'_> {
         /// Where one tick of the stream is up to.
         struct Tick {
@@ -358,9 +359,11 @@ impl MongoStore {
                 .map_err(|e| change_stream_error(&e, &self.unit))?
                 .with_type();
             tracing::debug!(unit = %self.unit, resumed = after.is_some(), "change stream open");
+            // Events read before the first token is committed are lost when their delivery fails.
+            let only_token = after.is_none() && stream.resume_token().is_some();
             let tick = Tick {
                 stream,
-                remaining: limit,
+                remaining: if only_token { 0 } else { limit },
                 empties: 0,
                 emitted: false,
                 committed: after,

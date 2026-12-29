@@ -13,7 +13,7 @@ dfe-fetcher can read audit-log events from the Slack Audit Logs API.
 
 ## Overview
 
-dfe-fetcher pulls organization-wide audit events from the Slack Audit Logs
+dfe-fetcher pulls organisation-wide audit events from the Slack Audit Logs
 API at `https://api.slack.com/audit/v1/logs`. Each entry describes an actor,
 an action, an entity and a context (the API is read-only and doesn't expose
 message content). dfe-fetcher authenticates with an org-level user bearer
@@ -30,7 +30,7 @@ doesn't advance the fetch window. A missing token is rejected at load, naming
 
 ## Prerequisites
 
-- A **Slack Enterprise Grid** organization (marketed as Enterprise+).
+- A **Slack Enterprise Grid** organisation (marketed as Enterprise+).
   The Audit Logs API is not available on Free, Pro, or Business+ plans.
 - The setup must be performed by an **Organization Owner** - the app must be installed at the org level and only an Org Owner sees the org install option.
 - No paid add-on beyond the Enterprise Grid plan.
@@ -44,7 +44,7 @@ doesn't advance the fetch window. A missing token is rejected at load, naming
 
 The token produced is a **user token** (`xoxp-...`), not a bot token. It must
 come from installing the app on the **Enterprise organization**, not on an
-individual workspace - a workspace-scoped token will not authorize Audit Logs
+individual workspace - a workspace-scoped token will not authorise Audit Logs
 API calls.
 
 ## Source-Side Setup
@@ -85,15 +85,19 @@ API calls.
 
 6. Copy the token
 
-   After authorization you return to **OAuth & Permissions**. Under **OAuth
+   After authorisation you return to **OAuth & Permissions**. Under **OAuth
    Tokens**, copy the **User OAuth Token** (starts with `xoxp-`). This is the
    value for `token` below.
 
-   Verify the token from a shell. It is typed at the prompt and reaches curl
-   through `--config -`. Neither the history nor the process list has it:
+   Verify the token from a shell. It is typed at the prompt and reaches curl through `--config -`. Neither the history nor the process list has it. Run `read` on its own and paste the token at the silent prompt:
 
    ```bash
    read -rs SLACK_TOKEN
+   ```
+
+   Then send it:
+
+   ```bash
    printf 'header = "Authorization: Bearer %s"\n' "$SLACK_TOKEN" |
      curl -sS --config - "https://api.slack.com/audit/v1/logs?limit=1"
    ```
@@ -111,19 +115,17 @@ sources:
       - name: audit_logs
         # config:
         #   action: "user_login"   # optional: filter to one action
-        #   entity: "user"         # optional: filter to one entity type
+        #   entity: "W123AB456"    # optional: ID of the user, channel, file, app or workspace acted on
         #   limit: 200             # per-page, default 200, max 1000
     topic: "slack"
-    # filter: 'action != "user_login"'   # optional, hot-reloaded
+    # filter: 'action != "user_login"'   # optional, hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
-As environment variables, over a config file that lists the service (a source with none
-listed fetches nothing). This one replaces the file's list:
-`DFE_FETCHER_SOURCES__SLACK__SERVICES="[{name=audit_logs}]"`:
+As environment variables, over a config file that lists the service (a source with none listed fetches nothing). This one replaces the file's list: `export DFE_FETCHER_SOURCES__SLACK__SERVICES="[{name=audit_logs}]"`:
 
 ```bash
-DFE_FETCHER_SOURCES__SLACK__ENABLED="true"
-DFE_FETCHER_SOURCES__SLACK__TOKEN="xoxp-your-org-user-token"
+export DFE_FETCHER_SOURCES__SLACK__ENABLED="true"
+export DFE_FETCHER_SOURCES__SLACK__TOKEN="xoxp-your-org-user-token"
 ```
 
 ### Secrets Manager

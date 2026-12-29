@@ -28,6 +28,7 @@ use std::time::Duration;
 use dfe_fetcher_core::UnitShape;
 use dfe_fetcher_core::autoparse::AutoparseConfig;
 use dfe_fetcher_core::batch::AccumulateConfig;
+use dfe_fetcher_core::checkpoint::normalize_cursor_key;
 use dfe_fetcher_core::frame::xml::{self, XmlConfig};
 use scalo::SensitiveString;
 use serde::{Deserialize, Serialize};
@@ -1164,9 +1165,9 @@ pub fn parse_duration(text: &str) -> Result<Duration, String> {
         .map_err(|_| format!("duration `{text}` must be <number><s|m|h|d>"))?;
     let secs = match unit {
         "s" => count,
-        "m" => count * 60,
-        "h" => count * 3600,
-        "d" => count * 86_400,
+        "m" => count.saturating_mul(60),
+        "h" => count.saturating_mul(3600),
+        "d" => count.saturating_mul(86_400),
         _ => return Err(format!("duration `{text}` must end in s, m, h or d")),
     };
     if secs == 0 {
@@ -1257,11 +1258,25 @@ impl InstanceWindow {
     }
 }
 
+/// The longest a `window` duration may be, 100 years.
+const MAX_WINDOW: Duration = Duration::from_hours(876_000);
+
 impl WindowSpec {
-    /// Why the block leaves no window to fetch: every start is moved up past
-    /// every end.
+    /// Why the block gives no window to fetch: a duration over [`MAX_WINDOW`],
+    /// or every start moved up past every end.
     #[must_use]
     pub(crate) fn issue(&self) -> Option<Issue> {
+        for (field, length) in [
+            ("window.step", self.step),
+            ("window.lookback", Some(self.lookback)),
+            ("window.delay", self.delay),
+            ("window.overlap", self.overlap),
+            ("window.retention", self.retention),
+        ] {
+            if length.is_some_and(|d| d.0 > MAX_WINDOW) {
+                return Some(Issue::new(field, "must be at most 36500d (100 years)"));
+            }
+        }
         let of = |d: Option<DurationText>| d.map_or(Duration::ZERO, |d| d.0);
         let retention = self.retention?.0;
         let unread = of(self.delay)
@@ -1444,9 +1459,10 @@ pub struct RowsSpec {
     /// What the rows are made of, `json`, `json_verbatim` (its string fields
     /// are never unwrapped) or `binary`, as a template rendered
     /// once when the unit is bound (so a builder whose output a var decides
-    /// can say `{{ vars.output_format == 'otlp' ? 'binary' : 'json' }}`); a
-    /// binary row is emitted verbatim, never enriched, filtered, routed or
-    /// unwrapped, and a dump unit cannot be binary.
+    /// can say `{{ vars.output_format == 'otlp' ? 'binary' : 'json' }}`). A
+    /// binary row is never filtered, routed or unwrapped, and is emitted
+    /// verbatim unless it holds JSON, which is enriched or refused as a `json`
+    /// row is. A dump unit cannot be binary.
     pub content: String,
 }
 
@@ -1619,8 +1635,8 @@ pub struct ManifestSpec {
     /// The listing request reads `checkpoint` (`checkpoint.position`, RFC 3339,
     /// and `checkpoint.key`, both empty before the first commit) and lists only
     /// the items after it, in `(position, key)` order. The cap then ends the
-    /// tick and the next one lists the rest, over the same window. Needs `key`
-    /// and `position`, no `keyset`, and a unit that is no dump.
+    /// tick and the next one lists the rest. Needs `key` and `position`, no
+    /// `keyset`, and a unit that is no dump.
     pub resume: bool,
     /// Items fetched per key per tick. A lister with `key` and `position`, or
     /// a manifest with `resume`, lists the rest on the next tick, from its
@@ -1682,9 +1698,10 @@ pub struct LookupSpec {
     pub rows: RowsSpec,
     /// Pagination of one batch's response; one page when unset.
     pub paginate: Option<PaginateSpec>,
-    /// Page ceiling per batch. A batch with pages past it fails the unit: at
-    /// once when it reads a window or is a dump, else after the other batches
-    /// are read.
+    /// Page ceiling per batch. A batch with pages past it fails a dump unit at
+    /// once, and a unit that reads no window once the other batches are read. A
+    /// unit that reads a window is first read again in halves, and fails if it
+    /// can't be halved further.
     pub max_pages: Option<u32>,
     /// The one refusal passed over rather than failing the unit, as of an item
     /// deleted since the listing. Needs a `batch` of 1 and a unit that reads no
@@ -1697,7 +1714,7 @@ pub struct LookupSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SkipRefusedSpec {
-    /// The status the refusal carries.
+    /// The 4xx or 5xx status the refusal carries.
     pub status: u16,
     /// The provider's error code, or other text only this refusal has.
     pub body_contains: String,
@@ -1737,12 +1754,12 @@ pub struct ConstructSpec {
     pub queue: Option<QueueSpec>,
 }
 
-/// The provider's documented rate limit for one unit's requests.
+/// The provider's documented rate limit.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RateSpec {
-    /// Requests a second this unit may send; a fraction expresses a limit
-    /// slower than one a second.
+    /// Requests a second, shared by the units on the one rate; a fraction
+    /// expresses a limit slower than one a second.
     pub requests_per_sec: f64,
 }
 
@@ -1777,7 +1794,7 @@ pub struct EndpointDefaults {
     pub paginate: Option<PaginateSpec>,
     /// Page ceiling per key per window step, and pulls per tick on a queue unit.
     pub max_pages: Option<u32>,
-    /// Rate limit of every endpoint that sets none.
+    /// One rate limit shared by every endpoint that sets none.
     pub rate: Option<RateSpec>,
     /// Bytes a page-bounded decoder may buffer.
     pub max_page_bytes: Option<usize>,
@@ -1835,6 +1852,10 @@ pub struct EndpointSpec {
     pub method: Option<Method>,
     /// Path template appended to `base_url`; the defaults' when unset.
     pub path: String,
+    /// Write each capital letter a template renders into `path`, or into a
+    /// manifest's `item_request.path`, as `!` and the small letter, the form
+    /// a Go module proxy takes.
+    pub escape_path_case: bool,
     /// Query parameter templates; an empty rendering is omitted.
     pub query: BTreeMap<String, String>,
     /// Header templates.
@@ -1853,8 +1874,8 @@ pub struct EndpointSpec {
     /// Page ceiling per key per window step, and pulls per tick on a queue unit.
     pub max_pages: Option<u32>,
     /// The provider's rate limit for this unit's requests, held to across
-    /// its pages, window steps and ticks; the defaults' when unset, and
-    /// unpaced when neither sets one.
+    /// its pages, window steps and ticks. When unset the unit shares the
+    /// defaults' rate, and is unpaced when neither sets one.
     pub rate: Option<RateSpec>,
     /// Fields added to every row: a value is a template, or a JSON object
     /// or array whose string leaves are templates. One that reads `key` is
@@ -1899,6 +1920,7 @@ impl Default for EndpointSpec {
             vars: BTreeMap::new(),
             method: None,
             path: String::new(),
+            escape_path_case: false,
             query: BTreeMap::new(),
             headers: BTreeMap::new(),
             body: None,
@@ -1996,6 +2018,12 @@ pub struct RestProfile {
     pub endpoints: Vec<EndpointSpec>,
     /// Default `vars` an instance may override.
     pub vars: BTreeMap<String, serde_json::Value>,
+}
+
+fn same_unit(unit: &str, first: &str) -> String {
+    format!(
+        "`{unit}` is declared twice, first as `{first}` (unit names compare without case, like cursor keys)"
+    )
 }
 
 fn pointer_issue(field: &str, pointer: &str) -> Option<Issue> {
@@ -2900,16 +2928,15 @@ impl RestProfile {
         if self.endpoints.is_empty() {
             issues.push(Issue::new("endpoints", "must list at least one unit"));
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen: BTreeMap<String, &str> = BTreeMap::new();
         for (i, endpoint) in self.endpoints.iter().enumerate() {
             let at = |f: &str| format!("endpoints[{i}].{f}");
             if endpoint.unit.trim().is_empty() {
                 issues.push(Issue::new(at("unit"), "is required"));
-            } else if !seen.insert(endpoint.unit.as_str()) {
-                issues.push(Issue::new(
-                    at("unit"),
-                    format!("`{}` is declared twice", endpoint.unit),
-                ));
+            } else if let Some(first) =
+                seen.insert(normalize_cursor_key(&endpoint.unit), &endpoint.unit)
+            {
+                issues.push(Issue::new(at("unit"), same_unit(&endpoint.unit, first)));
             }
             let path = self.path_of(endpoint);
             if path.trim().is_empty() {
@@ -3023,6 +3050,7 @@ impl RestProfile {
                 &rows,
             ));
             issues.extend(rows_issues(&at("rows"), &rows));
+            issues.extend(lookup_builder_issue(&at("rows"), &rows));
             if endpoint.shape.unwrap_or(self.shape) == UnitShape::Dump
                 && self.content_of(endpoint).trim() == "binary"
             {
@@ -3236,6 +3264,12 @@ fn construct_issues(field: &str, construct: &ConstructSpec) -> Vec<Issue> {
         }
         if let Some(refusal) = &lookup.skip_refused {
             issues.extend(template_issue(&lat("skip_refused.name"), &refusal.name));
+            if !(400..600).contains(&refusal.status) {
+                issues.push(Issue::new(
+                    lat("skip_refused.status"),
+                    format!("{} is not a 4xx or 5xx status code", refusal.status),
+                ));
+            }
             if refusal.body_contains.trim().is_empty() {
                 issues.push(Issue::new(
                     lat("skip_refused.body_contains"),
@@ -3253,6 +3287,7 @@ fn construct_issues(field: &str, construct: &ConstructSpec) -> Vec<Issue> {
             Some(&manifest.rows),
         ));
         issues.extend(rows_issues(&mat("rows"), &manifest.rows));
+        issues.extend(lookup_builder_issue(&mat("rows"), &manifest.rows));
         match (&manifest.key, &manifest.position) {
             (Some(key), Some(position)) => {
                 issues.extend(template_issue(&mat("key"), key));
@@ -3351,6 +3386,18 @@ fn rows_issues(field: &str, rows: &RowsSpec) -> Vec<Issue> {
         Ok(_) => {}
     }
     issues
+}
+
+/// The problem with rows that are not a lookup's, at `field`, under a builder
+/// that reads what its lookup asked about.
+fn lookup_builder_issue(field: &str, rows: &RowsSpec) -> Option<Issue> {
+    (rows.builder == Some(RowBuilderKind::ConfigEvaluation)).then(|| {
+        Issue::new(
+            format!("{field}.builder"),
+            "`config_evaluation` reads the rule its lookup asked about; it goes under \
+             `construct.lookup.rows`",
+        )
+    })
 }
 
 /// Whether any string leaf of a JSON value with template leaves reads
@@ -4029,8 +4076,22 @@ impl RestInstance {
         {
             issues.push(Issue::new("accumulate", e.to_string()));
         }
+        let runs = |name: &str| self.units.get(name).is_none_or(|u| u.enabled);
+        let mut running: BTreeMap<String, &str> = profile
+            .unit_names()
+            .into_iter()
+            .filter(|name| runs(name))
+            .map(|name| (normalize_cursor_key(name), name))
+            .collect();
         for (name, unit) in &self.units {
             let declared = profile.endpoints.iter().any(|e| e.unit == *name);
+            if unit.enabled
+                && !declared
+                && unit.endpoint.is_some()
+                && let Some(first) = running.insert(normalize_cursor_key(name), name)
+            {
+                issues.push(Issue::new(format!("units.{name}"), same_unit(name, first)));
+            }
             match &unit.endpoint {
                 None if !declared => issues.push(Issue::new(
                     format!("units.{name}"),
@@ -5343,6 +5404,35 @@ endpoints:
                 );
             }
         }
+        for (status, taken) in [
+            (399, false),
+            (400, true),
+            (404, true),
+            (599, true),
+            (600, false),
+        ] {
+            let issues = parse(&format!(
+                "{}        skip_refused: {{ status: {status}, body_contains: gone, name: x }}\n",
+                yaml.replace("batch: 1000", "batch: 1")
+            ))
+            .validate();
+            assert_eq!(
+                !issues
+                    .iter()
+                    .any(|i| i.field.ends_with("skip_refused.status")),
+                taken,
+                "{status}: {issues:?}"
+            );
+        }
+        // The unit's own rows come from the listing, which asks about no rule.
+        let listing = parse(&yaml.replacen(
+            "at: /resources }",
+            "at: /resources, builder: config_evaluation }",
+            1,
+        ));
+        let issues = listing.validate();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].field, "endpoints[0].rows.builder");
         let any_refusal = format!(
             "{}        skip_refused: {{ status: 404, body_contains: \"\", name: x }}\n",
             yaml.replace("batch: 1000", "batch: 1")
@@ -5847,20 +5937,47 @@ units: { assets: { query: { fields: "id,alive" } }, nope: {} }
     }
 
     /// A retention no longer than the delay and the overlap leaves no window,
-    /// so it is refused in a profile and once an instance has set its own.
+    /// and a duration can be too long to count back from now. Either is refused
+    /// in a profile and once an instance has set its own.
     #[test]
-    fn a_retention_that_leaves_no_window_is_refused() {
+    fn a_window_that_cannot_be_fetched_is_refused() {
         let with = |window: &str| parse(&GITHUB.replace("lookback: 1h }", window)).validate();
         assert_eq!(with("lookback: 1h, retention: 7d }"), Vec::new());
         assert_eq!(with("lookback: 1h, retention: 4m, delay: 2m }"), Vec::new());
         for none_left in [
             "lookback: 1h, retention: 3m, delay: 2m }",
             "lookback: 1h, retention: 4m, delay: 2m, overlap: 1m }",
-            "lookback: 1h, retention: 4m, delay: 18446744073709551615s }",
         ] {
             let issues = with(none_left);
             assert_eq!(issues.len(), 1, "{issues:?}");
             assert_eq!(issues[0].field, "window.retention");
+        }
+        assert_eq!(
+            with("lookback: 36500d, delay: 36500d, overlap: 36500d }"),
+            Vec::new()
+        );
+        for (over, field) in [
+            ("lookback: 36501d }", "window.lookback"),
+            (
+                "lookback: 1h, delay: 18446744073709551615s }",
+                "window.delay",
+            ),
+            (
+                "lookback: 1h, delay: 18446744073709551615d }",
+                "window.delay",
+            ),
+            (
+                "lookback: 1h, retention: 4m, delay: 36501d }",
+                "window.delay",
+            ),
+            ("lookback: 1h, overlap: 36501d }", "window.overlap"),
+            ("lookback: 1h, step: 36501d }", "window.step"),
+            ("lookback: 1h, retention: 36501d }", "window.retention"),
+        ] {
+            let issues = with(over);
+            assert_eq!(issues.len(), 1, "{issues:?}");
+            assert_eq!(issues[0].field, field);
+            assert!(issues[0].message.contains("36500d"), "{issues:?}");
         }
 
         let profile = parse(&GITHUB.replace("lookback: 1h }", "lookback: 1h, retention: 1d }"));
@@ -5874,6 +5991,8 @@ units: { assets: { query: { fields: "id,alive" } }, nope: {} }
             bound::bind(&profile, &instance, "github").map(drop)
         };
         bound("1h").unwrap();
+        let refused = bound("36501d").unwrap_err().to_string();
+        assert!(refused.contains("window.overlap"), "{refused}");
         let refused = bound("1d").unwrap_err().to_string();
         assert!(refused.contains("window.retention"), "{refused}");
     }
@@ -6445,6 +6564,58 @@ units: { assets: { query: { fields: "id,alive" } }, nope: {} }
             "{:?}",
             blank.validate(&profile)
         );
+    }
+
+    /// Unit names key the cursors without case, so two that run and differ
+    /// only in case would share one position.
+    #[test]
+    fn unit_names_that_differ_only_in_case_are_refused() {
+        let units = |units: &str| -> Vec<Issue> {
+            let yaml = format!(
+                "profile: github\ntopic: t\nauth: {{ mode: bearer, token: x }}\nunits: {units}\n"
+            );
+            let instance: RestInstance =
+                scalo::yaml::from_str(&yaml, "profile.yaml", scalo::yaml::Profile::Config).unwrap();
+            instance.validate(&parse(GITHUB))
+        };
+        for (yaml, named) in [
+            (
+                "{ Acme: { endpoint: audit_log }, acme: { endpoint: audit_log } }",
+                Some(["`Acme`", "`acme`"]),
+            ),
+            (
+                "{ Audit_Log: { endpoint: audit_log } }",
+                Some(["`Audit_Log`", "`audit_log`"]),
+            ),
+            (
+                "{ Audit_Log: { endpoint: audit_log }, audit_log: { enabled: false } }",
+                None,
+            ),
+            (
+                "{ Acme: { endpoint: audit_log, enabled: false }, acme: { endpoint: audit_log } }",
+                None,
+            ),
+        ] {
+            let issues = units(yaml);
+            let Some(named) = named else {
+                assert!(issues.is_empty(), "{yaml}: {issues:?}");
+                continue;
+            };
+            assert_eq!(issues.len(), 1, "{yaml}: {issues:?}");
+            for name in named {
+                assert!(issues[0].message.contains(name), "{yaml}: {issues:?}");
+            }
+        }
+
+        let mut profile = parse(GITHUB);
+        let mut again = profile.endpoints[0].clone();
+        again.unit = again.unit.to_uppercase();
+        profile.endpoints.push(again);
+        let issues = profile.validate();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        for unit in ["`AUDIT_LOG`", "`audit_log`"] {
+            assert!(issues[0].message.contains(unit), "{issues:?}");
+        }
     }
 
     /// A misspelt unit name is refused with the names the profile declares,

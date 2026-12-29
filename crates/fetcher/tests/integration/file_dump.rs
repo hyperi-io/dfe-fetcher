@@ -390,7 +390,7 @@ async fn a_read_file_is_never_re_read_and_a_new_one_is_read_next_tick_across_a_r
         .await
         .unwrap()
         .expect("committed after the acks");
-    let Some(CheckpointValue::Item { key, .. }) = cursor.checkpoint() else {
+    let Some(CheckpointValue::Item { key, .. }) = cursor.checkpoint().unwrap() else {
         panic!("a file marker");
     };
     assert!(key.ends_with("first.jsonl"), "{key}");
@@ -469,7 +469,7 @@ async fn a_file_failing_before_its_first_row_closes_and_commits_the_file_before_
         .await
         .unwrap()
         .expect("a.jsonl was read whole and committed before b failed");
-    let Some(CheckpointValue::Item { key, .. }) = cursor.checkpoint() else {
+    let Some(CheckpointValue::Item { key, .. }) = cursor.checkpoint().unwrap() else {
         panic!("a file marker");
     };
     assert!(key.ends_with("a.jsonl"), "{key}");
@@ -529,7 +529,7 @@ async fn a_truncated_gzip_aborts_only_its_snapshot_and_leaves_earlier_files_comp
         .await
         .unwrap()
         .expect("the complete file was committed before the bad one was read");
-    let Some(CheckpointValue::Item { key, .. }) = cursor.checkpoint() else {
+    let Some(CheckpointValue::Item { key, .. }) = cursor.checkpoint().unwrap() else {
         panic!("a file marker");
     };
     assert!(
@@ -570,7 +570,7 @@ async fn a_truncated_gzip_aborts_only_its_snapshot_and_leaves_earlier_files_comp
         "only the replaced file"
     );
     let cursor = store.get("inst.exp.assets").await.unwrap().unwrap();
-    let Some(CheckpointValue::Item { key, .. }) = cursor.checkpoint() else {
+    let Some(CheckpointValue::Item { key, .. }) = cursor.checkpoint().unwrap() else {
         panic!("a file marker");
     };
     assert!(key.ends_with("cut.jsonl.gz"), "{key}");
@@ -621,7 +621,7 @@ async fn an_xml_file_lands_its_records_and_a_fault_file_fails_the_tick_as_soap_f
         .await
         .unwrap()
         .expect("a.xml was read whole and committed before b failed");
-    let Some(CheckpointValue::Item { key, .. }) = cursor.checkpoint() else {
+    let Some(CheckpointValue::Item { key, .. }) = cursor.checkpoint().unwrap() else {
         panic!("a file marker");
     };
     assert!(key.ends_with("a.xml"), "{key}");

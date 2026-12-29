@@ -161,22 +161,20 @@ sources:
         config:
           event_name: "call_ended"   # optional single-event filter
     topic: "google_workspace"
-    # filter: 'id.applicationName == "login"'   # hot-reloaded
+    # filter: 'id.applicationName == "login"'   # hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
 `customer_id` defaults to `my_customer`, which resolves to the tenant the
 impersonated admin belongs to - correct for single-tenant deployments. Set an
 explicit C-prefixed ID for reseller scenarios alone.
 
-As environment variables, over a config file that lists the services (a source with none
-listed fetches nothing). This one replaces the file's list:
-`DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__SERVICES="[{name=login},{name=admin},{name=drive},{name=token},{name=groups},{name=meet}]"`:
+As environment variables, over a config file that lists the services (a source with none listed fetches nothing). This one replaces the file's list, so `meet` keeps its `config` only if the variable carries it: `export DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__SERVICES="[{name=login},{name=admin},{name=drive},{name=token},{name=groups},{name=meet,config={event_name=call_ended}}]"`:
 
 ```bash
-DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__ENABLED="true"
-DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__SERVICE_ACCOUNT_KEY="/etc/workspace/workspace-sa.json"
-DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__ADMIN_EMAIL="audit-admin@example.com"
-DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__CUSTOMER_ID="my_customer"
+export DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__ENABLED="true"
+export DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__SERVICE_ACCOUNT_KEY="/etc/workspace/workspace-sa.json"
+export DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__ADMIN_EMAIL="audit-admin@example.com"
+export DFE_FETCHER_SOURCES__GOOGLE_WORKSPACE__CUSTOMER_ID="my_customer"
 ```
 
 `service_account_key` takes the key JSON itself as well: a value that opens with `{` is the key, anything else the path of its file.

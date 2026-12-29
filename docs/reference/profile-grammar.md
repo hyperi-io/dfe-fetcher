@@ -20,7 +20,7 @@ parses and does nothing.
 The grammar as built is `crates/rest/src/profile/mod.rs`, and the generated
 JSON Schema of the whole config surface (this grammar included) is
 `docs/config-schema.yaml`. The shipped profiles under
-`crates/fetcher/profiles/` are worked examples of every entry.
+`crates/fetcher/profiles/` are worked examples of most entries.
 `config.example.yaml` shows an instance of one and an inline profile. A default is
 given where it changes what you would write. The rest are in the grammar's
 `Default` impls.
@@ -613,7 +613,7 @@ renders a JSON number.
 Each entry of `endpoints` is one unit of the source. `defaults` has the
 same keys (except `unit`, `shape`, `base_url`, `allow_hosts`, `auth`, `window`,
 `vars`, `row_key`, `fail_when`, `add_fields`, `fold`, `lister`, `ignore_status`,
-`timeout_secs`) and
+`escape_path_case`, `timeout_secs`) and
 every endpoint inherits them unless it sets them. A `defaults.body` reaches
 POST endpoints and no others, and an endpoint's `prelude: []` or `construct: {}`
 opts out of the defaults'.
@@ -647,6 +647,7 @@ opts out of the defaults'.
 | `construct` | How the unit's requests are multiplied ([Constructs and prelude](#constructs-and-prelude)) |
 | `prelude` | Requests sent once per tick before the first page |
 | `ignore_status` | Non-2xx statuses answered as an empty page instead of a failure |
+| `escape_path_case` | Write each capital a template renders into `path` or a manifest's `item_request.path` as `!` and the small letter, as a Go module proxy takes it |
 
 </details>
 
@@ -668,7 +669,7 @@ The `rows` block of an endpoint, a lookup or a manifest:
 
 ### Row content
 
-- `json_verbatim` leaves every string that holds JSON a string whatever `unwrap_nested_json` says, for a reader that wants the text. These use it: aws `cloudtrail`, `guardduty` and `config`, azure `activity_log`, `defender`, `entra_provisioning` and `log_analytics`, the gcp audit units and `cloud_logging`, `gcp_pubsub`, the `object_store` JSON units, `okta` and the `m365` audit units.
+- `json_verbatim` turns off the `unwrap_nested_json` pass for the unit, for a reader that wants JSON held in a string left as text. A `builder` still runs first, so aws `cloudtrail` lands the event inside `CloudTrailEvent`. These use it: aws `cloudtrail`, `guardduty` and `config`, azure `activity_log`, `defender`, `entra_provisioning` and `log_analytics`, the gcp audit units and `cloud_logging`, `gcp_pubsub`, the `object_store` JSON units, `okta` and the `m365` audit units.
 - `binary` emits a row verbatim, never filtered, routed or unwrapped. A row that is JSON is still stamped, or rejected, as any other is. A dump unit can't be binary. aws `cloudwatch_metrics` emits OTLP this way when a var asks for it.
 
 ### XML rows
@@ -728,7 +729,7 @@ when it renders one, with its host held to the rule under
 
 ### Lookup units
 
-- A batch with pages past `max_pages` fails the unit: at once when it reads a window or is a dump, else once the other batches are read.
+- A batch with pages past `max_pages` fails a dump unit at once, and a unit that reads no window once the other batches are read. A unit that reads a window is first read again in halves, and fails if it can't be halved further.
 - `skip_refused` is the one answer passed over, as for an item deleted since the listing: `status`, `body_contains` (the provider's error code) and `name` (what the log calls the item, such as `"{{ ids[0].name }}"`). Each is counted in `dfe_fetcher_lookups_refused_total`. It needs a `batch` of 1 and a unit that reads no window and is no dump. The unit still fails when every batch is passed over.
 - The `config_evaluation` builder needs a `batch` of 1 too.
 - A lookup with a request that reads `key` flushes its ids before the next key.
@@ -739,7 +740,7 @@ when it renders one, with its host held to the rule under
 
 What happens at `max_items` depends on the unit:
 
-- A lister with `key` and `position`, or a manifest with `resume`, ends its tick at the cap and lists the rest on the next one from its committed item checkpoint. The unit's window stays where it was, so a lost checkpoint repeats items and skips none.
+- A lister with `key` and `position`, or a manifest with `resume`, ends its tick at the cap and lists the rest on the next one from its committed item checkpoint. The unit's window stays where it was, so a lost checkpoint repeats items and skips none. The listing must answer oldest first by `position`, then `key`: the checkpoint keeps the greatest pair, so a newest-first listing cut at the cap skips the rest.
 - Any other unit that reads the window or is a dump fails.
 - Any other unit that reads no window stops paging at the cap. It logs a warning with the count of items left on that page and the first 20 ids, and adds the count to `dfe_fetcher_manifest_items_skipped_total`. Later pages aren't counted.
 
@@ -840,11 +841,11 @@ place of the instance's), `query` and `headers` (merged over the endpoint's),
 | Field | Meaning |
 | --- | --- |
 | `enabled` | `false` by default |
-| `candidates` | The formats to detect, by name. Unset detects `syslog`, `cef`, `leef` and `xml` on a plain-text line and `gelf` on an NDJSON line. A set list applies to both, and an empty list or a name this build lacks fails the load with the names it has |
+| `candidates` | The formats to detect, by name. Unset detects `syslog`, `cef`, `leef` and `xml` on a plain-text line and `gelf` on an NDJSON line. A set list applies to both. With `enabled: true`, an empty list or a name this build lacks fails the load |
 
 - It runs on a REST unit's `lines` and `ndjson` rows, a file tail's lines and an NDJSON dump's lines.
 - It never runs on a unit's listing pages when the unit has a `lookup` or `manifest` (those rows are ids or items), on a `queue` message (it holds the ack id) or on a `quoted` row.
-- A JSON line under a text decoder is left alone, so `{"line": ...}` stays the row for it.
+- A JSON line under a text decoder stays `{"line": ...}` unless `candidates` names `gelf`.
 - A syslog line carrying CEF is reported as `syslog`, with the CEF fields nested under `cef`.
 - The plan is built once per source when its config loads or reloads.
 - `dfe_fetcher_autoparse_hits_total{source,format}` and `dfe_fetcher_autoparse_misses_total{source}` count the lines. The format is a metric label, never a row field.
@@ -870,4 +871,4 @@ The load names the first of these by its field path and counts the rest:
 - an `expose` entry naming a credential
 - a malformed or unmatched credential placement ([More than one credential on a request](#more-than-one-credential-on-a-request))
 
-A value that fails when it is rendered stops the source at its start, such as an `allow_hosts` entry that renders no absolute URL.
+A value that fails when it is rendered means the source can't be built. At startup that stops the process, and on a reload the running set keeps its previous state, such as for an `allow_hosts` entry that renders no absolute URL.

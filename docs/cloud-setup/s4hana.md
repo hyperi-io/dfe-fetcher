@@ -75,8 +75,8 @@ Rows land on `<topic>` tagged `<connection>.<unit>`.
 
 ## Reading a Window
 
-- The filter is `time_field ge <start> and time_field lt <end>`, both bounds cut to the second, so a row falls in exactly one window. `time_type: datetimeoffset` sends `datetimeoffset'2026-11-20T01:00:00Z'` and `datetime` sends `datetime'2026-11-20T01:00:00'`. Both literal forms are from the [OData V2 overview](https://www.odata.org/documentation/odata-version-2-0/overview/).
-- A window ends 5 minutes before now, and each tick reads 5 minutes back from its start. A row that becomes visible within `delay` plus `overlap` of its timestamp (10 minutes by default) is read, and the rows read twice arrive twice. A row that appears later is never read. Neither 5-minute default is confirmed against a live SAP system. Set your system's own with `window: { delay: 20m, overlap: 20m }` on the instance.
+- The filter is `time_field ge <start> and time_field lt <end>`, both bounds cut to the second. `time_type: datetimeoffset` sends `datetimeoffset'2026-11-20T01:00:00Z'` and `datetime` sends `datetime'2026-11-20T01:00:00'`. Both literal forms are from the [OData V2 overview](https://www.odata.org/documentation/odata-version-2-0/overview/).
+- A window ends 5 minutes before now, and each tick reads 5 minutes back from its start. A row that becomes visible within `delay` plus `overlap` of its timestamp (10 minutes by default) is read, and the rows read twice arrive twice. A row that appears later may not be read. Neither 5-minute default is confirmed against a live SAP system. Set your system's own with `window: { delay: 20m, overlap: 20m }` on the instance.
 - Rows come back ordered by `time_field` then `key_field`. `key_field` has no default and must be unique per row, so rows with equal timestamps page in a fixed order. Without one every tick fails before its first request.
 - A date-only property (an `Edm.DateTime` shown as a date) holds no time of day. Its rows fall in the window that contains midnight, so rows created after that window closed are never read. Use a time-of-day property.
 - A window that runs past 100 pages is read again in halves inside the same tick (down to one second). A one-second window that still runs past 100 pages fails the tick. Delivery is at least once: a window read again after a failed page or the page limit can deliver a row twice. Deduplicate downstream on `key_field`.
@@ -111,7 +111,7 @@ dfe-fetcher only reads. Each tick is one call per page, so size `interval_secs` 
 2. Start the fetcher and watch the first tick. The driver logs `unit tick complete` per unit with `rows`, or `unit tick failed` with SAP's own message.
 
 3. Common failures.
-   - `401` with `Logon failed`: wrong user, password or client. A 401 or 403 is never retried.
+   - `401` with `Logon failed`: wrong user, password or client. A 401 or 403 is not retried inside a tick.
    - `404` on the entity set: the service is not active on the Gateway, or the name is wrong.
    - `400` on the filter: the property isn't filterable or `time_type` doesn't match its OData type.
    - A tick failing with a host name from `__next`: see [Paging](#paging).

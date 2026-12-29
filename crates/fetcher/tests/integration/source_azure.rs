@@ -1018,3 +1018,42 @@ async fn test_azure_health_check_token_failure() {
         Ok(true)
     ));
 }
+
+/// Log Analytics answers a query that ran in part with a 200 holding the rows
+/// it has and a `PartialError`, which fails the tick with its message.
+#[tokio::test]
+async fn a_partial_log_analytics_answer_fails_the_tick() {
+    let server = MockServer::start().await;
+    mount_token(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/workspaces/ws-1/query"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tables": [{
+                "name": "PrimaryResult",
+                "columns": [{"name": "Computer", "type": "string"}],
+                "rows": [["web-1"]]
+            }],
+            "error": {"code": "PartialError", "message": "There were some errors when processing your query."}
+        })))
+        .mount(&server)
+        .await;
+    let mut cfg = tenant_config(&server, &[]);
+    cfg.services = vec![service(
+        "log_analytics",
+        &[
+            ("workspace_id", json!("ws-1")),
+            ("kql", json!("Heartbeat | take 10")),
+        ],
+    )];
+    let config = config(cfg);
+    let mut built = crate::builtin_run::built_instance(&config, "azure").unwrap();
+    built
+        .instance
+        .vars
+        .insert("log_analytics_url".into(), Value::String(server.uri()));
+
+    let (outcome, rows) = Box::pin(crate::builtin_run::run_instance(config, &built, None)).await;
+    let err = outcome.expect_err("the rows are not all there");
+    assert!(err.contains("There were some errors"), "{err}");
+    assert!(rows.is_empty());
+}

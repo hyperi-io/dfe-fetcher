@@ -65,7 +65,7 @@ impl Bounds {
         let position = match (cursor, failed) {
             (Some(cursor), _) => position(cursor, unit),
             (None, Some(failed)) => failed.position,
-            (None, None) => self.now - self.max_span,
+            (None, None) => before(self.now, self.max_span),
         };
         let span = failed.map_or(self.max_span, |f| {
             (f.window.end - f.window.start).min(self.max_span)
@@ -84,6 +84,20 @@ impl Bounds {
             window: settled(&window_from(start, span, self.now), self.now, self.delay),
         }
     }
+}
+
+impl UnitWindow {
+    /// The same window, reaching back over at least `lookback` before `now`.
+    pub(super) fn reaching_back(mut self, lookback: Duration, now: DateTime<Utc>) -> Self {
+        self.window.start = self.window.start.min(before(now, lookback));
+        self
+    }
+}
+
+/// `span` before `at`, or the earliest time there is.
+fn before(at: DateTime<Utc>, span: Duration) -> DateTime<Utc> {
+    at.checked_sub_signed(span)
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
 }
 
 /// Where `unit` has read to. A unit the cursor does not name is at its oldest
@@ -134,7 +148,7 @@ fn window_from(start: DateTime<Utc>, span: Duration, now: DateTime<Utc>) -> Fetc
 /// it starts after that moment.
 fn settled(window: &FetchWindow, now: DateTime<Utc>, delay: std::time::Duration) -> FetchWindow {
     let end = Duration::from_std(delay)
-        .map_or(window.start, |delay| window.end.min(now - delay))
+        .map_or(window.start, |delay| window.end.min(before(now, delay)))
         .max(window.start);
     FetchWindow {
         start: window.start,
@@ -154,8 +168,8 @@ mod tests {
     use scalo::transport::{MemoryConfig, MemoryTransport};
     use tokio_util::sync::CancellationToken;
 
-    use super::super::Scheduler;
     use super::super::tests::{seed_cursor, settle, test_config_no_jitter};
+    use super::super::{DRIVER_STOP_TIMEOUT, Scheduler};
     use super::*;
     use crate::config::{SchedulerConfig, SharedConfig};
     use crate::cursor::CursorStore;
@@ -183,6 +197,10 @@ mod tests {
         retention: Option<StdDuration>,
         /// How long the provider takes to answer, in real time.
         takes: StdDuration,
+        /// The units that answer with their current state, whatever the window.
+        windowless: &'static [&'static str],
+        /// The oldest record an answer leaves for a later one.
+        held: Option<DateTime<Utc>>,
     }
 
     impl RowSource for Provider {
@@ -194,6 +212,12 @@ mod tests {
         }
         fn units(&self) -> &[UnitSpec] {
             &self.units
+        }
+        fn reads_window(&self, unit: &UnitSpec) -> bool {
+            !self.windowless.contains(&&*unit.name)
+        }
+        fn held_from(&self, _unit: &UnitSpec) -> Option<DateTime<Utc>> {
+            self.held
         }
         fn window_retention(&self, _unit: &UnitSpec) -> Option<StdDuration> {
             self.retention
@@ -216,6 +240,15 @@ mod tests {
         }
     }
 
+    /// An output that takes one row and is full from then on.
+    fn one_row_output() -> Arc<MemoryTransport> {
+        let config = MemoryConfig {
+            buffer_size: 1,
+            ..MemoryConfig::default()
+        };
+        Arc::new(MemoryTransport::new(&config).unwrap())
+    }
+
     /// One connection's cursor store and provider, across restarts.
     struct Source {
         store: Arc<FileCursorStore>,
@@ -224,15 +257,23 @@ mod tests {
         output: Option<Arc<MemoryTransport>>,
         retention: Option<StdDuration>,
         takes: StdDuration,
+        windowless: &'static [&'static str],
+        held: Option<DateTime<Utc>>,
         _dir: tempfile::TempDir,
     }
 
     impl Source {
         /// A source with every unit's position at `last_end`.
         async fn at(last_end: DateTime<Utc>) -> Self {
+            let source = Self::new();
+            seed_cursor(&source.store, "test.provider", last_end).await;
+            source
+        }
+
+        /// A source that has never run.
+        fn new() -> Self {
             let dir = tempfile::TempDir::new().unwrap();
             let store = Arc::new(FileCursorStore::new(dir.path().to_str().unwrap()));
-            seed_cursor(&store, "test.provider", last_end).await;
             Self {
                 store,
                 refused: Arc::default(),
@@ -240,6 +281,8 @@ mod tests {
                 output: None,
                 retention: None,
                 takes: StdDuration::ZERO,
+                windowless: &[],
+                held: None,
                 _dir: dir,
             }
         }
@@ -277,6 +320,8 @@ mod tests {
                     rows: self.output.is_some(),
                     retention: self.retention,
                     takes: self.takes,
+                    windowless: self.windowless,
+                    held: self.held,
                 }),
                 connection_id: "provider".into(),
                 instance_id: "test".into(),
@@ -302,9 +347,11 @@ mod tests {
                 tokio::time::advance(StdDuration::from_secs(1)).await;
                 settle(&self.store).await;
             }
+            // A reload cancels the source's token alone.
             shutdown.cancel();
+            let stopped = tokio::time::timeout(DRIVER_STOP_TIMEOUT, task).await;
             state.shutdown().cancel();
-            task.await.expect("source task");
+            stopped.expect("stopped in time").expect("source task");
         }
 
         /// The windows `unit` was asked for so far, as hours past `from`.
@@ -354,6 +401,37 @@ mod tests {
         );
     }
 
+    /// A new source keeps the start of its first window until each unit has
+    /// read from it, whether that tick failed or was stopped half way.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_keeps_the_first_start_of_a_unit_that_has_not_read() {
+        let starts = |source: &Source, unit: &str| {
+            let asked = source.asked.lock().unwrap();
+            asked
+                .iter()
+                .filter(|(asked, _)| &**asked == unit)
+                .map(|(_, window)| window.start)
+                .collect::<Vec<_>>()
+        };
+        for stopped in [false, true] {
+            let mut source = Source::new();
+            if stopped {
+                source.output = Some(one_row_output());
+            } else {
+                source.refuse(&["a", "b"]);
+            }
+            source.run(&["a", "b"], 1).await;
+            let first = starts(&source, "b");
+
+            source.output = None;
+            source.refuse(&[]);
+            source.run(&["a", "b"], 1).await;
+            let after = starts(&source, "b");
+            assert_eq!(after.len(), 2, "stopped: {stopped}");
+            assert_eq!(after[1], first[0], "stopped: {stopped}");
+        }
+    }
+
     /// A unit that leaves the source leaves its cursor, so neither the stored
     /// position nor the age metric waits for it.
     #[tokio::test(start_paused = true)]
@@ -375,6 +453,43 @@ mod tests {
         source.run(&["a"], 1).await;
         assert_eq!(source.stored(from).await, (4, vec![]));
         assert!((age_hours() - 7.0).abs() < f64::EPSILON);
+    }
+
+    /// A unit that reads no window is current as soon as it succeeds, so it
+    /// stops holding the source's oldest position on the tick it recovers.
+    #[tokio::test(start_paused = true)]
+    async fn a_unit_with_no_window_is_current_once_it_succeeds() {
+        let from = Utc::now() - Duration::hours(10);
+        let mut source = Source::at(from).await;
+        source.windowless = &["state"];
+        source.refuse(&["state"]);
+        source.run(&["events", "state"], 2).await;
+        assert_eq!(source.stored(from).await, (0, vec![("events".into(), 2)]));
+
+        source.refuse(&[]);
+        source.run(&["events", "state"], 1).await;
+        assert_eq!(source.stored(from).await, (3, vec![("state".into(), 10)]));
+    }
+
+    /// A unit that reads no window starts from the window only when it has no
+    /// checkpoint, so its window reaches back over the lookback however recent
+    /// its position is, and never starts after that position or after a record
+    /// the last read left behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_unit_with_no_window_is_always_offered_its_lookback() {
+        for (behind, held, want) in [
+            (0, false, &[(-1, 0)][..]),
+            (10, false, &[(0, 1)]),
+            (10, true, &[(0, 1), (0, 1)]),
+        ] {
+            let from = Utc::now() - Duration::hours(behind);
+            let mut source = Source::at(from).await;
+            source.windowless = &["state"];
+            source.held = held.then_some(from);
+            source.run(&["state"], want.len()).await;
+            let asked = source.asked("state", from);
+            assert_eq!(asked, want, "{behind} hours behind, held: {held}");
+        }
     }
 
     /// A unit added to a source starts at its oldest position, whether or not
@@ -399,15 +514,33 @@ mod tests {
     async fn a_stop_before_the_acknowledgement_records_no_position_past_it() {
         let from = Utc::now() - Duration::hours(10);
         let mut source = Source::at(from).await;
-        let one_row = MemoryConfig {
-            buffer_size: 1,
-            ..MemoryConfig::default()
-        };
-        source.output = Some(Arc::new(MemoryTransport::new(&one_row).unwrap()));
+        source.output = Some(one_row_output());
 
         source.run(&["landed", "held"], 1).await;
         assert_eq!(source.asked("held", from), [(0, 1)], "its row was fetched");
         assert_eq!(source.stored(from).await, (0, vec![("landed".into(), 1)]));
+    }
+
+    /// A unit whose rows no output takes gives its turn up after one interval
+    /// and keeps its position. A source's only unit has nothing to give way to,
+    /// so it holds its rows and is not asked for them again.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_unit_gives_the_next_one_its_turn() {
+        let from = Utc::now() - Duration::hours(10);
+        let mut source = Source::at(from).await;
+        source.output = Some(one_row_output());
+        source.run(&["landed", "held", "after"], 6).await;
+        for (unit, times) in [("held", 2), ("after", 1)] {
+            let asked = source.asked(unit, from);
+            assert!(asked.len() >= times, "{unit}: {asked:?}");
+            assert!(asked.iter().all(|w| *w == (0, 1)), "{unit}: {asked:?}");
+        }
+        assert_eq!(source.stored(from).await, (0, vec![("landed".into(), 1)]));
+
+        let mut alone = Source::at(from).await;
+        alone.output = Some(one_row_output());
+        alone.run(&["landed"], 6).await;
+        assert_eq!(alone.asked("landed", from), [(0, 1), (1, 2)]);
     }
 
     /// A unit's limit is read when its turn comes, not when the tick is
@@ -515,6 +648,24 @@ mod tests {
         ] {
             assert_eq!(oldest(&cursor, units.iter().copied()), want, "{units:?}");
         }
+    }
+
+    /// An `interval_secs` has no upper limit, so the span it gives a tick can
+    /// reach back past the earliest time.
+    #[test]
+    fn a_span_past_the_earliest_time_starts_there() {
+        let now = Utc::now();
+        let bounds = Bounds {
+            now,
+            max_span: Duration::MAX,
+            delay: StdDuration::ZERO,
+        };
+        let planned = bounds.plan(None, "unit", None, None);
+        assert_eq!(planned.window.start, DateTime::<Utc>::MIN_UTC);
+        assert_eq!(
+            planned.reaching_back(Duration::MAX, now).window.start,
+            DateTime::<Utc>::MIN_UTC
+        );
     }
 
     /// A start the provider no longer serves moves up to a minute inside its

@@ -14,7 +14,7 @@ takeover of the packages your organisation owns.
 
 ## Overview
 
-These three sources poll public, unauthenticated registry APIs. On each tick the fetcher reads the metadata of every configured package and emits the records in the table below. Downstream tooling compares ticks to detect unexpected publications, yanks, ownership changes or commit-hash drift - the classic indicators of a hijacked package.
+These three sources poll public, unauthenticated registry APIs. On each tick the fetcher reads the metadata of every configured package and emits the records in the table below. Downstream tooling compares ticks to detect unexpected publications, yanks or commit-hash drift - the classic indicators of a hijacked package.
 
 | Source | Endpoint(s) | Record unit | Auth |
 | --- | --- | --- | --- |
@@ -26,9 +26,9 @@ No source needs authentication. The one "setup" step is
 deciding which packages you own and listing them. Each source accepts an `api_url_override` so you can point at an internal mirror or a
 test server.
 
-The three sources are the shipped `pypi`, `crates_io` and `go_modules` profiles (`crates/fetcher/profiles/`) and each typed block below maps onto an instance of its profile at load. A 404 for a configured name is an empty answer and the other names still land. A 5xx or 429 on one name is retried with backoff. A name that still fails after the retries, or that the registry rejects, fails the tick. The names after it aren't fetched until it answers or is taken off the list.
+The three sources are the shipped `pypi`, `crates_io` and `go_modules` profiles (`crates/fetcher/profiles/`) and each typed block below maps onto an instance of its profile at load. A 404 for a configured name is an empty answer and the other names still land. A 5xx or 429 on one name is retried with backoff. A name that still fails after the retries, or that the registry rejects, fails that unit's tick. The unit doesn't fetch the names after it until it answers or is taken off the list. `crates_io` has two units, `metadata` and `versions`, and each walks the list on its own.
 
-The Go source fetches at most 100 versions' `.info` per module per tick in list order. A retracted version (a 404 on its `.info`) is left out of the row. The proxy's list isn't in version order, so the versions past the 100 aren't the oldest. For a module with more, the fetcher logs a warning with the `skipped` count and the first 20 skipped versions. `dfe_fetcher_manifest_items_skipped_total` counts every one.
+The Go source fetches at most 100 versions' `.info` per module per tick in list order. A version whose `.info` answers 404 is left out of the row. The proxy's list isn't in version order, so the versions past the 100 aren't the oldest. For a module with more, the fetcher logs a warning with the `skipped` count and the first 20 skipped versions. `dfe_fetcher_manifest_items_skipped_total` counts every one.
 
 ## Prerequisites
 
@@ -95,7 +95,7 @@ sources:
       - "hyperi-ci"
     # api_url_override: "https://pypi.org"   # default
     topic: "pypi"
-    # filter: 'info.yanked != false'         # hot-reloaded
+    # filter: 'info.yanked != false'         # hot-reloaded. A filtered record is gone, and so is one without the field
 
   crates_io:
     enabled: true
@@ -103,7 +103,7 @@ sources:
       - "scalo"
     # api_url_override: "https://crates.io"   # default
     topic: "crates_io"
-    # filter: 'yanked == true'                # yanked versions, drops the crate rows too
+    # filter: 'yanked == true'                # yanked versions, drops the crate rows too. A filtered record is gone, and so is one without the field
 
   go_modules:
     enabled: true
@@ -111,7 +111,7 @@ sources:
       - "github.com/hyperi-io/some-go-tool"
     # api_url_override: "https://proxy.golang.org"  # default
     topic: "go_modules"
-    # filter: 'versions.size() > 0'           # hot-reloaded
+    # filter: 'versions.size() > 0'           # hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
 Field reference (identical fields across all three):
@@ -133,15 +133,15 @@ Scalar fields follow the
 `DFE_FETCHER_SOURCES__<SOURCE>__<FIELD>` pattern (double underscores):
 
 ```bash
-DFE_FETCHER_INSTANCE_ID="supply-chain"    # required with several sources and no aws, azure, m365 or gcp
-DFE_FETCHER_SOURCES__PYPI__ENABLED="true"
-DFE_FETCHER_SOURCES__PYPI__TOPIC="pypi"
+export DFE_FETCHER_INSTANCE_ID="supply-chain"    # required with several sources and no aws, azure, m365 or gcp
+export DFE_FETCHER_SOURCES__PYPI__ENABLED="true"
+export DFE_FETCHER_SOURCES__PYPI__TOPIC="pypi"
 
-DFE_FETCHER_SOURCES__CRATES_IO__ENABLED="true"
-DFE_FETCHER_SOURCES__CRATES_IO__TOPIC="crates_io"
+export DFE_FETCHER_SOURCES__CRATES_IO__ENABLED="true"
+export DFE_FETCHER_SOURCES__CRATES_IO__TOPIC="crates_io"
 
-DFE_FETCHER_SOURCES__GO_MODULES__ENABLED="true"
-DFE_FETCHER_SOURCES__GO_MODULES__TOPIC="go_modules"
+export DFE_FETCHER_SOURCES__GO_MODULES__ENABLED="true"
+export DFE_FETCHER_SOURCES__GO_MODULES__TOPIC="go_modules"
 ```
 
 The name lists (`packages`, `crates`, `modules`) are sequences and are cleanest to define in the config file. If you must set one through the environment, give the whole list as one value, e.g. `DFE_FETCHER_SOURCES__PYPI__PACKAGES="[scalo, hyperi-ci]"`. An indexed name such as `DFE_FETCHER_SOURCES__PYPI__PACKAGES__0` is read as a map and rejected at load (`sources.pypi.packages: found a map, expected a sequence`). Prefer the config file for anything more than a couple of names.

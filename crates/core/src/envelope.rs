@@ -41,7 +41,8 @@ pub enum Kind {
     Begin,
     /// One provider record under `record`.
     Row,
-    /// A record too large for the transport, replaced by its size and key.
+    /// A record too large for the transport or whose JSON was rejected, replaced
+    /// by its size and key.
     Oversize,
     /// Last frame of a dump; carries the emitted row count.
     End,
@@ -105,7 +106,8 @@ pub enum Envelope {
         /// The record as the provider sent it.
         record: serde_json::Value,
     },
-    /// A record replaced by a stub because it exceeded the transport limit.
+    /// A record replaced by a stub because it exceeded the transport limit or
+    /// its JSON was rejected.
     Oversize {
         /// Common fields.
         #[serde(flatten)]
@@ -253,14 +255,14 @@ impl Snapshot {
         Bytes::from(b)
     }
 
-    /// Give back the `seq` of the last row when the filter dropped it, so the
-    /// next emitted row takes it and `seq` stays contiguous over what lands.
+    /// Give back the `seq` of the last row when it is dropped or refused, so the
+    /// next frame takes it and `seq` stays contiguous over what lands.
     pub fn retract(&mut self) {
         self.seq = self.seq.saturating_sub(1);
     }
 
-    /// The stub for a record that exceeded the transport limit; takes the next
-    /// `seq` so the count still reconciles.
+    /// The stub for a record that exceeded the transport limit or whose JSON was
+    /// rejected; takes the next `seq` so the count still reconciles.
     pub fn oversize(&mut self, row_key: Option<&str>, bytes: usize) -> Bytes {
         let key_literal = row_key.map(|k| serde_json::Value::String(k.to_owned()).to_string());
         let mut b = self.frame(
@@ -294,22 +296,19 @@ impl Snapshot {
     }
 }
 
-/// When a row is too large to send, and how much of it the dead-letter copy keeps.
+/// When a row is too large to send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct OversizePolicy {
     /// A row longer than this becomes an oversize stub. Default sits under
     /// librdkafka's 1,000,000-byte `message.max.bytes`.
     pub max_record_bytes: usize,
-    /// How many leading bytes of an oversize row the dead-letter copy keeps.
-    pub max_dlq_bytes: usize,
 }
 
 impl Default for OversizePolicy {
     fn default() -> Self {
         Self {
             max_record_bytes: 900 * 1024,
-            max_dlq_bytes: 64 * 1024,
         }
     }
 }
@@ -319,12 +318,6 @@ impl OversizePolicy {
     #[must_use]
     pub fn is_oversize(&self, payload: &Bytes) -> bool {
         payload.len() > self.max_record_bytes
-    }
-
-    /// The dead-letter copy of an oversize payload: its first `max_dlq_bytes`.
-    #[must_use]
-    pub fn truncate(&self, payload: &Bytes) -> Bytes {
-        payload.slice(..payload.len().min(self.max_dlq_bytes))
     }
 }
 
@@ -678,14 +671,8 @@ mod tests {
     fn oversize_policy_decides_by_payload_length() {
         let policy = OversizePolicy {
             max_record_bytes: 8,
-            max_dlq_bytes: 4,
         };
         assert!(!policy.is_oversize(&Bytes::from_static(b"12345678")));
         assert!(policy.is_oversize(&Bytes::from_static(b"123456789")));
-        assert_eq!(
-            policy.truncate(&Bytes::from_static(b"123456789")),
-            &b"1234"[..]
-        );
-        assert_eq!(policy.truncate(&Bytes::from_static(b"12")), &b"12"[..]);
     }
 }

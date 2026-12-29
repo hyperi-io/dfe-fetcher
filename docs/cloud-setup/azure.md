@@ -204,7 +204,7 @@ sources:
             | where EventID == 4625
             | project TimeGenerated, Account, IpAddress, FailureReason
     topic: "azure"
-    # filter: 'level == "Critical" || level == "Error"'   # CEL, hot-reloaded
+    # filter: 'level == "Critical" || level == "Error"'   # CEL, hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
 Notes: `sentinel` falls back to `default` for `resource_group` /
@@ -214,14 +214,17 @@ name), and the fetcher injects the time window as the server-side
 `timespan`, so the KQL should NOT include a `where TimeGenerated ...`
 clause.
 
+A Log Analytics query that Azure answers in part fails its tick and is asked
+for again on the next one, so narrow a query that never completes.
+
 Pattern: `DFE_FETCHER_SOURCES__AZURE__<FIELD>` (double underscores).
 
 ```bash
-DFE_FETCHER_SOURCES__AZURE__ENABLED="true"
-DFE_FETCHER_SOURCES__AZURE__TENANT_ID="your-tenant-uuid"
-DFE_FETCHER_SOURCES__AZURE__CLIENT_ID="your-client-uuid"
-DFE_FETCHER_SOURCES__AZURE__CLIENT_SECRET="your-client-secret"
-DFE_FETCHER_SOURCES__AZURE__SUBSCRIPTION_ID="your-subscription-uuid"
+export DFE_FETCHER_SOURCES__AZURE__ENABLED="true"
+export DFE_FETCHER_SOURCES__AZURE__TENANT_ID="your-tenant-uuid"
+export DFE_FETCHER_SOURCES__AZURE__CLIENT_ID="your-client-uuid"
+export DFE_FETCHER_SOURCES__AZURE__CLIENT_SECRET="your-client-secret"
+export DFE_FETCHER_SOURCES__AZURE__SUBSCRIPTION_ID="your-subscription-uuid"
 ```
 
 ### Secrets Manager

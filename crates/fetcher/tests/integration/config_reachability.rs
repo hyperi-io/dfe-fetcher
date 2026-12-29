@@ -525,7 +525,7 @@ fn no_sasl_block_means_no_sasl() {
 #[test]
 fn tls_without_sasl_selects_the_ssl_protocol() {
     let mut kafka = KafkaConfig::default();
-    kafka.tls.enabled = true;
+    kafka.tls.enabled = Some(true);
     kafka.tls.client.ca_paths = vec!["/certs/ca.pem".into()];
     kafka.sasl = Some(SaslConfig {
         enabled: false,

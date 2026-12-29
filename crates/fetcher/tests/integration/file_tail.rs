@@ -158,7 +158,7 @@ async fn tailed_lines_land_incrementally_and_offsets_are_committed_after_the_ack
         .await
         .unwrap()
         .expect("committed after the acks");
-    let Some(CheckpointValue::Lines(files)) = cursor.checkpoint() else {
+    let Some(CheckpointValue::Lines(files)) = cursor.checkpoint().unwrap() else {
         panic!("line offsets");
     };
     assert_eq!(files.len(), 1);
@@ -300,7 +300,7 @@ async fn a_failed_tick_loses_no_lines_on_the_next_tick_of_the_same_driver() {
         "n=3 lands twice (once uncommitted), n=4 once, nothing skipped"
     );
     let cursor = store.get("inst.app.logs").await.unwrap().unwrap();
-    let Some(CheckpointValue::Lines(files)) = cursor.checkpoint() else {
+    let Some(CheckpointValue::Lines(files)) = cursor.checkpoint().unwrap() else {
         panic!("line offsets");
     };
     assert_eq!(files[0].1, 32, "offset just past the fourth line");

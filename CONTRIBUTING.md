@@ -141,7 +141,7 @@ The app depends on `dfe-fetcher-core` directly as well, and links all four crate
 
 Rules the crate graph holds:
 
-- `dfe-fetcher-core` depends on no other workspace crate, and on scalo for `expression` and `rules` alone. It names no HTTP client, transport or file. tokio is linked for its clock types and once-cell, and never spawns a task there.
+- `dfe-fetcher-core` depends on no other workspace crate, and on scalo for `expression`, `rules`, `secrets`, `tls`, `config-schema`, `parse` and `grippo-*` alone. It names no HTTP client, transport or file. tokio is linked for its clock types and once-cell, and never spawns a task there.
 - `rest`, `db` and `file` depend on `core` and never on each other or the app. None sends to a transport, writes a cursor or reads the config cascade. Each receives bound units and yields rows.
 - The app never re-implements a source, pager, decoder or auth mode. There is no per-provider Rust in it: a provider is a profile, and what a profile can't say is a hook on an axis in `crates/rest`.
 - No crate depends on a Vector crate from a registry. The tailer is the copy under `third-party/`, depended on by path from `dfe-fetcher-file` alone.

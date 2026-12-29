@@ -450,7 +450,7 @@ async fn run(
 async fn a_refused_unit_does_not_hold_the_units_beside_it() {
     assert_eq!(
         Box::pin(held(true)).await,
-        Vec::<&str>::new(),
+        Vec::<String>::new(),
         "held at one window"
     );
 }
@@ -460,22 +460,22 @@ async fn a_refused_unit_does_not_hold_the_units_beside_it() {
 async fn every_unit_moves_when_none_is_refused() {
     assert_eq!(
         Box::pin(held(false)).await,
-        Vec::<&str>::new(),
+        Vec::<String>::new(),
         "held at one window"
     );
 }
 
-/// The sources whose healthy unit repeated a window or a row, or whose other
-/// unit moved while refused or stayed while allowed.
-async fn held(refusing: bool) -> Vec<&'static str> {
+/// The sources whose healthy unit repeated a window or a row or lost a row, or
+/// whose other unit moved while refused or stayed while allowed.
+async fn held(refusing: bool) -> Vec<String> {
     let sources = 0..cases("").len();
     let runs = sources.map(|n| held_source(n, refusing));
     let held = futures::future::join_all(runs).await;
     held.into_iter().flatten().collect()
 }
 
-/// The source of the `n`th case, when it is held.
-async fn held_source(n: usize, refusing: bool) -> Option<&'static str> {
+/// The `n`th case's source and what it did, when it is held.
+async fn held_source(n: usize, refusing: bool) -> Option<String> {
     let server = MockServer::start().await;
     let base = server.uri();
     let case = cases(&base).remove(n);
@@ -488,9 +488,6 @@ async fn held_source(n: usize, refusing: bool) -> Option<&'static str> {
         .await;
     let (windows, refused, landed) =
         Box::pin(run(&server, case, chrono::Duration::hours(12))).await;
-    println!(
-        "{source}\n  healthy asked {windows:?}\n  healthy landed {landed:?}\n  refused from {refused:?}"
-    );
     assert!(windows.len() >= TICKS, "{source}: {windows:?}");
     assert!(!subscribed || refused.len() >= 2, "{source}: {refused:?}");
     let moves = windows.windows(2).all(|w| w[0].1 == w[1].0);
@@ -498,7 +495,15 @@ async fn held_source(n: usize, refusing: bool) -> Option<&'static str> {
     let mut once = landed.clone();
     once.sort();
     once.dedup();
-    (!moves || !second || once.len() != landed.len()).then_some(source)
+    // The Management Activity API's listing is empty here, and the last window
+    // may still be in flight at shutdown.
+    let lost = source != "m365"
+        && windows[..windows.len() - 1]
+            .iter()
+            .any(|w| !landed.contains(&w.0));
+    (!moves || !second || once.len() != landed.len() || lost).then(|| {
+        format!("{source}: asked {windows:?}, landed {landed:?}, refused from {refused:?}")
+    })
 }
 
 /// The Office 365 Management Activity API answers a start over seven days old

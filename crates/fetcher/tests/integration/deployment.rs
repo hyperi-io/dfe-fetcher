@@ -102,9 +102,9 @@ fn test_output_legacy_kafka_config_mapping() {
             password: scalo::config::sensitive::SensitiveString::from("pass"),
         }),
         tls: KafkaTlsConfig {
-            enabled: true,
-            client: scalo::tls_config::ClientTlsConfig {
-                trust: scalo::tls_config::TrustChoice::Bundle,
+            enabled: Some(true),
+            client: scalo::tls::ClientTlsConfig {
+                trust: scalo::tls::TrustChoice::Bundle,
                 ca_paths: vec!["/etc/ssl/ca.pem".into()],
                 ..Default::default()
             },
@@ -140,7 +140,7 @@ fn test_output_legacy_kafka_config_mapping() {
     assert_eq!(scalo.security_protocol, "sasl_ssl");
 
     // TLS
-    assert_eq!(scalo.tls.trust, scalo::tls_config::TrustChoice::Bundle);
+    assert_eq!(scalo.tls.trust, scalo::tls::TrustChoice::Bundle);
     assert_eq!(
         scalo.tls.ca_paths,
         [std::path::PathBuf::from("/etc/ssl/ca.pem")]

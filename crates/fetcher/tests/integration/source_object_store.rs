@@ -583,7 +583,7 @@ async fn objects_are_read_once_from_the_checkpoint() {
         .expect("a checkpoint per prefix once it lands data");
     assert!(
         matches!(
-            checkpoint.checkpoint(),
+            checkpoint.checkpoint().unwrap(),
             Some(dfe_fetcher_core::CheckpointValue::Item { ref key, position })
                 if key == "logs/a.jsonl" && position == a_modified
         ),

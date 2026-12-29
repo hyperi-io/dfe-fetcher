@@ -928,6 +928,11 @@ mod tailer {
                 if self.done {
                     return None;
                 }
+                if Instant::now() >= self.deadline {
+                    debug!(unit = %self.tail.unit, "file tail: tick ended at max_tick_secs");
+                    self.done = true;
+                    return None;
+                }
                 let Some(running) = self.guard.as_mut() else {
                     self.done = true;
                     return Some(Err(Error::Source(
@@ -941,11 +946,7 @@ mod tailer {
                         return None;
                     }
                     pass = running.rx.next() => pass,
-                    () = tokio::time::sleep_until(self.deadline) => {
-                        debug!(unit = %self.tail.unit, "file tail: tick ended at max_tick_secs");
-                        self.done = true;
-                        return None;
-                    }
+                    () = tokio::time::sleep_until(self.deadline) => continue,
                 };
                 let Some(mut pass) = next else {
                     self.done = true;
@@ -971,6 +972,10 @@ mod tailer {
                         running.view.update(line.file_id, 0);
                     }
                     if let Some(payload) = self.tail.decode(&line.text) {
+                        // Without a position here, a restart under `read_from: end` skips lines whose delivery failed.
+                        if running.view.get(line.file_id).is_none() {
+                            running.view.update(line.file_id, line.start_offset);
+                        }
                         running
                             .handed
                             .entry(id)
@@ -1649,6 +1654,85 @@ mod tailer_tests {
         );
         let (rows, _) = tick(&tail, cp.as_ref()).await;
         assert!(rows.is_empty(), "once committed, nothing is re-read");
+        tail.stop().await;
+    }
+
+    /// With `read_from: end`, a file that appears while the tail runs is read
+    /// from its start, and its first lines come again when the tick that handed
+    /// them out was never committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_files_first_lines_come_again_when_the_tail_reads_from_the_end() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let logs = dir.path().join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        append(&logs.join("old.log"), &["{\"old\":1}"]);
+        let from_end = TailSpec {
+            read_from: ReadFrom::End,
+            ..spec(&dir)
+        };
+        let tail = FileTail::new("logs", from_end.clone(), no_lease()).unwrap();
+        let (rows, _) = tick(&tail, None).await;
+        assert!(rows.is_empty(), "the lines already there are passed over");
+
+        append(&logs.join("new.log"), &["{\"n\":1}", "{\"n\":2}"]);
+        let (rows, _lost) = tick_until(&tail, None, 2).await;
+        assert_eq!(texts(&rows), ["{\"n\":1}", "{\"n\":2}"]);
+        let (rows, _lost) = tick(&tail, None).await;
+        assert_eq!(
+            texts(&rows),
+            ["{\"n\":1}", "{\"n\":2}"],
+            "handed out, never committed"
+        );
+
+        tail.stop().await;
+        let restarted = FileTail::new("logs", from_end, no_lease()).unwrap();
+        let (rows, cp) = tick(&restarted, None).await;
+        assert_eq!(texts(&rows), ["{\"n\":1}", "{\"n\":2}"], "after a restart");
+        let (rows, _) = tick(&restarted, cp.as_ref()).await;
+        assert!(rows.is_empty(), "once committed, nothing is re-read");
+        restarted.stop().await;
+    }
+
+    /// A file that always has another line ready still ends its tick at
+    /// `max_tick_secs`, and the next tick carries on from there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_with_lines_always_ready_ends_its_tick_at_the_deadline() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        // At a millisecond a line, more than the 10 seconds allowed below.
+        let lines: Vec<String> = (0..20_000).map(|n| format!("{{\"n\":{n}}}")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        append(&dir.path().join("logs").join("busy.log"), &lines);
+        let tail = FileTail::new(
+            "logs",
+            TailSpec {
+                max_tick_secs: 1,
+                ..spec(&dir)
+            },
+            no_lease(),
+        )
+        .unwrap();
+        let mut committed = None;
+        let mut taken = Vec::new();
+        for _ in 0..2 {
+            let slowly = async {
+                let mut folded = Checkpoint::new("k");
+                let mut rows = tail.rows(committed.as_ref());
+                while let Some(row) = rows.next().await {
+                    let row = row.expect("tick row");
+                    folded.fold(row.mark.clone().expect("a tail row carries its mark"));
+                    taken.push(row);
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                folded.value().cloned()
+            };
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(10), slowly).await;
+            let ended = ended.expect("the tick ends at its deadline");
+            assert!(ended.is_some(), "the tick took lines before it ended");
+            committed = ended;
+        }
+        assert!(taken.len() < lines.len(), "neither tick reached the end");
+        assert_eq!(texts(&taken), lines[..taken.len()], "in order, none twice");
         tail.stop().await;
     }
 

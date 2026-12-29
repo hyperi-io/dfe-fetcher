@@ -18,7 +18,9 @@
 //! `-- prod-aws.aws-acct-456.cursor.json
 //! ```
 //!
-//! In-memory cache serves reads without file I/O. Writes update the
+//! In-memory cache serves reads of a loaded key without file I/O. A key not in
+//! it is read from its file, so a file that cannot be read is an error and never
+//! a missing cursor, and nothing is written over it. Writes update the
 //! cache then persist the individual file with scalo's `write_durable`,
 //! so a crash leaves the old cursor or the new one, on the blocking pool, one
 //! write per key at a time, each writing the key's newest cached value so
@@ -28,7 +30,8 @@
 //! lost on restart.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Read as _};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -41,20 +44,24 @@ use dfe_fetcher_core::error::{Error, Result};
 /// File extension for cursor files.
 const CURSOR_EXTENSION: &str = "cursor.json";
 
-/// Largest cursor file loaded at start. A cursor is one key and its mark.
+/// Largest cursor file read or written. A cursor is one key and its mark.
 const MAX_CURSOR_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Least time between two warnings that a write was not persisted: a
 /// read-only store stays so for the life of the process.
 const READ_ONLY_WARN_EVERY_MS: u64 = 60_000;
 
+/// The write lock of one key, holding whether its file may be written over:
+/// true once it has loaded, or was found readable or absent.
+type Writer = Arc<tokio::sync::Mutex<bool>>;
+
 /// File-based cursor store -- one `.cursor.json` file per key in a directory.
 pub struct FileCursorStore {
     directory: PathBuf,
     cache: RwLock<HashMap<String, CursorValue>>,
     /// One disk write per key at a time, held until the blocking write ends.
-    writers: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Writes started and not yet on disk.
+    writers: parking_lot::Mutex<HashMap<String, Writer>>,
+    /// Reads and writes started and not yet done.
     pending: Arc<std::sync::atomic::AtomicUsize>,
     read_only: bool,
     /// When a write the read-only store could not persist was last warned of.
@@ -99,39 +106,14 @@ impl FileCursorStore {
                 if !name.ends_with(CURSOR_EXTENSION) {
                     continue;
                 }
-                if let Ok(meta) = entry.metadata()
-                    && meta.len() > MAX_CURSOR_FILE_BYTES
-                {
-                    warn!(
-                        path = %path.display(),
-                        bytes = meta.len(),
-                        "Skipping oversized cursor file"
-                    );
-                    continue;
-                }
-
-                match std::fs::read_to_string(&path) {
-                    Ok(content) => match serde_json::from_str::<CursorValue>(&content) {
-                        Ok(cursor) => {
-                            let key = normalize_cursor_key(&cursor.cursor_key);
-                            debug!(key, path = %path.display(), "Loaded cursor");
-                            cache.insert(key, cursor);
-                        }
-                        Err(e) => {
-                            warn!(
-                                path = %path.display(),
-                                error = %e,
-                                "Skipping malformed cursor file"
-                            );
-                        }
-                    },
-                    Err(e) => {
-                        warn!(
-                            path = %path.display(),
-                            error = %e,
-                            "Failed to read cursor file"
-                        );
+                match read_cursor_file(&path) {
+                    Ok(Some(cursor)) => {
+                        let key = normalize_cursor_key(&cursor.cursor_key);
+                        debug!(key, path = %path.display(), "Loaded cursor");
+                        cache.insert(key, cursor);
                     }
+                    Ok(None) => {}
+                    Err(e) => warn!(error = %e, "Cursor not loaded"),
                 }
             }
         }
@@ -158,10 +140,14 @@ impl FileCursorStore {
             "File cursor store initialised"
         );
 
+        let writers = cache
+            .keys()
+            .map(|key| (key.clone(), Arc::new(tokio::sync::Mutex::new(true))))
+            .collect();
         Self {
             directory: dir_path,
             cache: RwLock::new(cache),
-            writers: parking_lot::Mutex::new(HashMap::new()),
+            writers: parking_lot::Mutex::new(writers),
             pending: Arc::default(),
             read_only,
             read_only_warned_at: std::sync::atomic::AtomicU64::new(0),
@@ -176,34 +162,69 @@ impl FileCursorStore {
             .join(format!("{normalised_key}.{CURSOR_EXTENSION}"))
     }
 
-    /// Cursor writes started and not yet on disk, for a caller that must know
-    /// every commit has landed before it reads the files.
+    /// Cursor reads and writes started and not yet done, for a caller that must
+    /// know every commit has landed before it reads the files.
     #[must_use]
-    pub fn pending_writes(&self) -> usize {
+    pub fn pending_io(&self) -> usize {
         self.pending.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The write lock of one key.
-    fn writer(&self, normalised_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn writer(&self, normalised_key: &str) -> Writer {
         let mut writers = self.writers.lock();
         Arc::clone(writers.entry(normalised_key.to_owned()).or_default())
+    }
+
+    /// The cursor in the file of a key that is not cached, or `None` when there
+    /// is no such file.
+    async fn read_one(&self, normalised_key: &str) -> Result<Option<CursorValue>> {
+        let _pending = Pending::start(&self.pending);
+        let path = self.cursor_path(normalised_key);
+        tokio::task::spawn_blocking(move || read_cursor_file(&path))
+            .await
+            .map_err(|e| Error::Cursor(format!("cursor read task failed: {e}")))?
+    }
+
+    /// The key's turn to write, once its file is known to hold nothing that
+    /// cannot be read. Otherwise the key leaves the cache, so it goes on reading
+    /// as the error its file is.
+    async fn turn(&self, normalised_key: &str) -> Result<tokio::sync::OwnedMutexGuard<bool>> {
+        let mut turn = self.writer(normalised_key).lock_owned().await;
+        if !*turn {
+            if let Err(e) = self.read_one(normalised_key).await {
+                self.cache.write().remove(normalised_key);
+                return Err(e);
+            }
+            *turn = true;
+        }
+        Ok(turn)
     }
 
     /// Persist the key's newest cached value atomically and durably on the
     /// blocking pool, so a crash leaves either the old cursor or the new one
     /// and never an empty file that reads as a cold start.
     ///
-    /// The key's write lock moves into the blocking task, so a caller that is
-    /// cancelled mid-write still leaves the next writer waiting for this one.
-    async fn persist_one(&self, normalised_key: &str) -> Result<()> {
-        let _pending = Pending::start(&self.pending);
-        let turn = self.writer(normalised_key).lock_owned().await;
+    /// `turn` moves into the blocking task, so a caller that is cancelled
+    /// mid-write still leaves the next writer waiting for this one.
+    async fn persist_one(
+        &self,
+        normalised_key: &str,
+        turn: tokio::sync::OwnedMutexGuard<bool>,
+    ) -> Result<()> {
         let Some(value) = self.cache.read().get(normalised_key).cloned() else {
             return Ok(());
         };
         let json = serde_json::to_string_pretty(&value)
             .map_err(|e| Error::Cursor(format!("failed to serialise cursor: {e}")))?;
         let path = self.cursor_path(normalised_key);
+        if json.len() as u64 > MAX_CURSOR_FILE_BYTES {
+            return Err(Error::Cursor(format!(
+                "cursor '{}' not written: {} bytes is larger than the {MAX_CURSOR_FILE_BYTES} \
+                 a cursor file may hold",
+                path.display(),
+                json.len()
+            )));
+        }
         tokio::task::spawn_blocking(move || {
             let _turn = turn;
             scalo::io::write_durable(&path, json.as_bytes()).map_err(|e| {
@@ -237,7 +258,48 @@ impl FileCursorStore {
     }
 }
 
-/// Counts one write as pending until it is dropped.
+/// The cursor in the file at `path`, or `None` when no file is there.
+///
+/// # Errors
+///
+/// Returns [`Error::Cursor`], naming the file and why, when a file is there and
+/// does not read as a cursor.
+fn read_cursor_file(path: &Path) -> Result<Option<CursorValue>> {
+    let unreadable = |why: &dyn std::fmt::Display| {
+        Error::Cursor(format!(
+            "cursor file '{}' cannot be read: {why}. Put a good copy back, or delete it to \
+             start cold",
+            path.display()
+        ))
+    };
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        // A name too long to exist is as absent as one that does not.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(unreadable(&e)),
+    };
+    let mut content = Vec::new();
+    file.take(MAX_CURSOR_FILE_BYTES + 1)
+        .read_to_end(&mut content)
+        .map_err(|e| unreadable(&e))?;
+    if content.len() as u64 > MAX_CURSOR_FILE_BYTES {
+        return Err(unreadable(&format_args!(
+            "it is larger than {MAX_CURSOR_FILE_BYTES} bytes"
+        )));
+    }
+    serde_json::from_slice(&content)
+        .map(Some)
+        .map_err(|e| unreadable(&e))
+}
+
+/// Counts one read or write as pending until it is dropped.
 struct Pending(Arc<std::sync::atomic::AtomicUsize>);
 
 impl Pending {
@@ -257,19 +319,24 @@ impl CursorStore for FileCursorStore {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<CursorValue>>> {
         Box::pin(async move {
             let normalised = normalize_cursor_key(key);
-            let cache = self.cache.read();
-            Ok(cache.get(&normalised).cloned())
+            let cached = self.cache.read().get(&normalised).cloned();
+            match cached {
+                Some(cursor) => Ok(Some(cursor)),
+                None => self.read_one(&normalised).await,
+            }
         })
     }
 
     fn set<'a>(&'a self, key: &'a str, value: &'a CursorValue) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let normalised = normalize_cursor_key(key);
+            let _pending = Pending::start(&self.pending);
 
             {
                 let mut cache = self.cache.write();
                 cache.insert(normalised.clone(), value.clone());
             }
+            let turn = self.turn(&normalised).await?;
 
             if self.read_only {
                 if scalo::logger::log_debounced(&self.read_only_warned_at, READ_ONLY_WARN_EVERY_MS)
@@ -283,7 +350,7 @@ impl CursorStore for FileCursorStore {
                 return Ok(());
             }
 
-            self.persist_one(&normalised).await?;
+            self.persist_one(&normalised, turn).await?;
             debug!(
                 key = normalised,
                 path = %self.cursor_path(&normalised).display(),
@@ -429,6 +496,77 @@ mod tests {
         }
     }
 
+    /// A stored cursor that cannot be read is an error naming its file, for its
+    /// own key alone, and the file is left as it was until someone replaces or
+    /// deletes it.
+    #[tokio::test]
+    async fn an_unreadable_cursor_file_is_an_error_and_is_never_written_over() {
+        let oversized = " ".repeat(usize::try_from(MAX_CURSOR_FILE_BYTES).unwrap() + 1);
+        for (content, why) in [
+            ("{\"cursor_key\":", "EOF"),
+            ("", "EOF"),
+            (oversized.as_str(), "larger"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let path = tmp.path().join("inst.lost.cursor.json");
+            std::fs::write(&path, content).unwrap();
+            let store = FileCursorStore::new(tmp.path().to_str().unwrap());
+
+            let refused = store.get("inst.Lost").await.unwrap_err().to_string();
+            assert!(refused.contains(path.to_str().unwrap()), "{refused}");
+            assert!(refused.contains(why), "{refused}");
+            store
+                .set("inst.lost", &make_cursor("inst.lost"))
+                .await
+                .unwrap_err();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+
+            store
+                .set("inst.other", &make_cursor("inst.other"))
+                .await
+                .unwrap();
+            assert!(store.get("inst.other").await.unwrap().is_some());
+
+            let saved = make_cursor("inst.lost");
+            std::fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
+            assert_eq!(store.get("inst.lost").await.unwrap(), Some(saved));
+        }
+    }
+
+    /// Deleting the unreadable file is a cold start, and a path that is no
+    /// file is unreadable too.
+    #[tokio::test]
+    async fn deleting_an_unreadable_cursor_file_starts_its_key_cold() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("inst.lost.cursor.json");
+        std::fs::create_dir(&path).unwrap();
+        let store = FileCursorStore::new(tmp.path().to_str().unwrap());
+        store.get("inst.lost").await.unwrap_err();
+
+        std::fs::remove_dir(&path).unwrap();
+        assert!(store.get("inst.lost").await.unwrap().is_none());
+        store
+            .set("inst.lost", &make_cursor("inst.lost"))
+            .await
+            .unwrap();
+        assert!(path.is_file());
+    }
+
+    /// A cursor too large to load back is refused when it is written.
+    #[tokio::test]
+    async fn a_cursor_too_large_to_load_is_not_written() {
+        let tmp = TempDir::new().unwrap();
+        let store = FileCursorStore::new(tmp.path().to_str().unwrap());
+        let mut cursor = make_cursor("inst.big");
+        store.set("inst.big", &cursor).await.unwrap();
+        let path = tmp.path().join("inst.big.cursor.json");
+        let before = std::fs::read(&path).unwrap();
+
+        cursor.api_cursor = Some("x".repeat(usize::try_from(MAX_CURSOR_FILE_BYTES).unwrap()));
+        store.set("inst.big", &cursor).await.unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
     #[tokio::test]
     async fn test_key_normalisation() {
         let tmp = TempDir::new().unwrap();
@@ -561,7 +699,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_corrupted_file_skipped_on_load() {
+    async fn test_corrupted_file_does_not_stop_the_others_loading() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap();
 
@@ -581,16 +719,13 @@ mod tests {
         )
         .unwrap();
 
-        // Load again -- should not panic, should skip corrupt file
+        // Load again: the corrupt file is refused and the good one resumes.
         let store = FileCursorStore::new(dir);
         assert!(
             store.get("good.key").await.unwrap().is_some(),
             "valid cursor should survive"
         );
-        assert!(
-            store.get("bad.key").await.unwrap().is_none(),
-            "corrupt cursor should be skipped"
-        );
+        assert!(store.get("bad.key").await.is_err());
     }
 
     #[tokio::test]

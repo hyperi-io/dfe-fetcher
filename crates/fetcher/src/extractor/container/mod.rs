@@ -12,11 +12,10 @@
 //! Supports image pulling, stderr capture, timeouts, and health monitoring.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use scalo::backoff::Backoff;
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -25,9 +24,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::{Communication, ContainerExtractorConfig, ContainerMode, PullPolicy};
 use crate::error::{Error, Result};
-use crate::extractor::ExtractorSink;
 use crate::extractor::lines::{BoundedLines, Line};
 use crate::extractor::runtime::{self, Restarts};
+use crate::extractor::{Arrival, ExtractorSink, HOLD_BACKOFF};
 use crate::metrics::{ExtractorFailure, Metrics};
 use crate::pipeline::PipelineState;
 
@@ -41,9 +40,6 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 /// the extractor that replaces this one.
 const KILL_LIMIT: Duration = Duration::from_mins(5);
 
-/// The pause before a held stdout line is sent again: 1 s doubling to 30 s,
-/// spread by scalo's jitter.
-const HOLD_BACKOFF: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
 /// Least time between two warnings that a line is still held.
 const HOLD_WARN_EVERY_MS: u64 = 60_000;
 
@@ -78,8 +74,12 @@ pub struct ContainerExtractor {
     drop_samples: AtomicU64,
     /// When a held line was last warned of, for `log_debounced`.
     held_warned_at: AtomicU64,
+    /// Whether a line read from the container is still to be delivered.
+    delivering: AtomicBool,
     /// [`KILL_LIMIT`], or a test's shorter one.
     kill_limit: Duration,
+    /// [`STOP_GRACE`], or a test's shorter one.
+    stop_grace: Duration,
 }
 
 impl ContainerExtractor {
@@ -100,7 +100,9 @@ impl ContainerExtractor {
             topic,
             drop_samples: AtomicU64::new(0),
             held_warned_at: AtomicU64::new(0),
+            delivering: AtomicBool::new(false),
             kill_limit: KILL_LIMIT,
+            stop_grace: STOP_GRACE,
         }
     }
 
@@ -157,14 +159,16 @@ impl ContainerExtractor {
                     // A pipe some other process still holds open never closes.
                     () = async {
                         gone.cancelled().await;
-                        tokio::time::sleep(STOP_GRACE).await;
+                        tokio::time::sleep(self.stop_grace).await;
                     } => break,
                 };
                 match line {
                     Ok(Some(line)) => {
+                        self.delivering.store(true, Ordering::Relaxed);
                         if self.deliver_counted(&line).await {
                             delivered += 1;
                         }
+                        self.delivering.store(false, Ordering::Relaxed);
                     }
                     Ok(None) => {
                         debug!(name = %self.config.name, "Container stdout closed");
@@ -201,7 +205,13 @@ impl ContainerExtractor {
                 }
                 () = runtime::keep_killing(self.runtime_cmd(), &container) => {}
             }
-            tokio::time::sleep(STOP_GRACE).await;
+            // A client can't pass on the rest of the output while a line is held.
+            loop {
+                tokio::time::sleep(self.stop_grace).await;
+                if !self.delivering.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
         };
         self.end_client(child, kill).await;
     }
@@ -224,6 +234,7 @@ impl ContainerExtractor {
                 );
             }
         }
+        self.metrics.inc_extractor_forced_kill(&self.config.name);
         let _ = child.kill().await;
     }
 
@@ -331,8 +342,13 @@ impl ContainerExtractor {
             let topic = format!("{source}{}", self.sink.state().topic_suffix());
             tokio::select! {
                 biased;
-                sent = self.sink.deliver(&source, &self.fetcher_source, &topic, line.clone()) => {
-                    return sent;
+                sent = self.sink.deliver([Arrival {
+                    source: &source,
+                    fetcher_source: &self.fetcher_source,
+                    topic: &topic,
+                    payload: line.clone(),
+                }]) => {
+                    return sent.map(|_| ());
                 }
                 Ok(()) = topics.changed() => {}
             }
@@ -1060,6 +1076,8 @@ esac
             ),
         ] {
             for communication in [Communication::Http, Communication::Stdout] {
+                let recorder = crate::metrics::recorded::Recorder::new();
+                let _recording = recorder.install();
                 let warned = crate::logged::Events::at(
                     tracing::Level::WARN,
                     "dfe_fetcher::extractor::container",
@@ -1097,6 +1115,11 @@ esac
                 let scheduled = mode == ContainerMode::Scheduled;
                 assert_eq!(error.contains("timed out"), scheduled, "{case}: {error}");
                 assert_eq!(warned.count(), warnings, "{case}, {communication:?}");
+                assert_eq!(
+                    recorder.counter("dfe_fetcher_extractor_forced_kills_total", &[]),
+                    (kill_limit == short).then_some(1),
+                    "{case}, {communication:?}"
+                );
                 let pid = std::fs::read_to_string(dir.path().join("pid")).expect("pid");
                 let client = std::path::Path::new("/proc").join(pid.trim());
                 assert!(!client.exists(), "{case}, {communication:?}: client left");
@@ -1107,6 +1130,68 @@ esac
                 );
             }
         }
+    }
+
+    /// A run that times out while the outputs are down keeps its client until
+    /// it has passed on what the container wrote.
+    #[tokio::test]
+    async fn a_timed_out_client_outlives_an_output_outage() {
+        use scalo::transport::{MemoryConfig, MemoryTransport, TransportReceiver, TransportSender};
+
+        let recorder = crate::metrics::recorded::Recorder::new();
+        let _recording = recorder.install();
+        let runtime = r#"case "$1" in
+  run) echo '{"n":1}'; while [ ! -e killed ]; do sleep 0.1; done; sleep 1; echo '{"n":2}'; touch wrote ;;
+  kill) touch killed ;;
+esac
+"#;
+        let output = Arc::new(
+            MemoryTransport::new(&MemoryConfig {
+                buffer_size: 1,
+                ..MemoryConfig::default()
+            })
+            .expect("memory transport"),
+        );
+        // The one slot taken: every send is backpressured until it is read.
+        assert!(matches!(
+            TransportSender::send(&*output, "filler", Bytes::from_static(b"{}")).await,
+            scalo::transport::SendResult::Ok
+        ));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ContainerExtractorConfig {
+            mode: ContainerMode::Scheduled,
+            timeout_secs: Some(1),
+            communication: Communication::Stdout,
+            ..default_container_config()
+        };
+        let cancel = CancellationToken::new();
+        let mut ext = extractor_under(dir.path(), runtime, Some(&output), cancel, config);
+        ext.stop_grace = Duration::from_millis(200);
+
+        let read = async {
+            appears(&dir.path().join("wrote")).await;
+            let mut rows = Vec::new();
+            while rows.len() < 3 {
+                for record in output.recv(1).await.expect("recv").records {
+                    let row: serde_json::Value =
+                        serde_json::from_slice(&record.payload).expect("json");
+                    rows.push(row["n"].as_u64());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            rows
+        };
+        let both = Box::pin(async { tokio::join!(ext.run_scheduled(), read) });
+        let (ended, rows) = tokio::time::timeout(Duration::from_secs(30), both)
+            .await
+            .expect("both lines are delivered");
+        let error = ended.expect_err("timed out").to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert_eq!(rows, [None, Some(1), Some(2)]);
+        assert_eq!(
+            recorder.counter("dfe_fetcher_extractor_forced_kills_total", &[]),
+            None
+        );
     }
 
     /// A run counts as an error when the container, or the runtime itself on a

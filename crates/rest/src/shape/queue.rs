@@ -130,6 +130,10 @@ impl RowSource for QueueShape {
         self.rest.units()
     }
 
+    fn reads_window(&self, _: &UnitSpec) -> bool {
+        false
+    }
+
     /// Pull until a pull answers nothing or `max_pages` pulls have been
     /// sent, streaming each pull's rows as it lands.
     fn rows<'a>(&'a self, tick: TickCtx<'a>) -> RowStream<'a> {
@@ -151,11 +155,8 @@ impl RowSource for QueueShape {
                 };
                 let rows = self.pull(endpoint, queue, &ctx, bytes).await?;
                 records.increment(rows.len() as u64);
-                if rows.is_empty() {
-                    return Ok(None);
-                }
-                let pulled = stream::iter(rows.into_iter().map(Ok));
-                Ok(Some((pulled, (Some(ctx), sent + 1))))
+                let pulled = (!rows.is_empty()).then(|| stream::iter(rows.into_iter().map(Ok)));
+                Ok(pulled.map(|rows| (rows, (Some(ctx), sent + 1))))
             }
         };
         stream::try_unfold((None, 0), step).try_flatten().boxed()

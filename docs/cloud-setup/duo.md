@@ -122,18 +122,16 @@ sources:
         # config:
         #   limit: 100   # per-page size, max 1000
     topic: "duo"
-    # filter: 'result == "FRAUD"'  # hot-reloaded CEL expression
+    # filter: 'result == "FRAUD"'  # hot-reloaded CEL expression. A filtered record is gone, and so is one without the field
 ```
 
-As environment variables, over a config file that lists the services (a source with none
-listed fetches nothing). This one replaces the file's list:
-`DFE_FETCHER_SOURCES__DUO__SERVICES="[{name=authentication_logs}]"`:
+As environment variables, over a config file that lists the services (a source with none listed fetches nothing). This one replaces the file's list: `export DFE_FETCHER_SOURCES__DUO__SERVICES="[{name=authentication_logs}]"`:
 
 ```bash
-DFE_FETCHER_SOURCES__DUO__ENABLED="true"
-DFE_FETCHER_SOURCES__DUO__API_HOST="api-XXXXXXXX.duosecurity.com"
-DFE_FETCHER_SOURCES__DUO__INTEGRATION_KEY="your-ikey"
-DFE_FETCHER_SOURCES__DUO__SECRET_KEY="your-skey"
+export DFE_FETCHER_SOURCES__DUO__ENABLED="true"
+export DFE_FETCHER_SOURCES__DUO__API_HOST="api-XXXXXXXX.duosecurity.com"
+export DFE_FETCHER_SOURCES__DUO__INTEGRATION_KEY="your-ikey"
+export DFE_FETCHER_SOURCES__DUO__SECRET_KEY="your-skey"
 ```
 
 ### Secrets Manager (Production)

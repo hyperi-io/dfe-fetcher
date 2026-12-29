@@ -180,6 +180,10 @@ impl RowSource for FileShape {
         &self.units
     }
 
+    fn reads_window(&self, _: &UnitSpec) -> bool {
+        false
+    }
+
     fn rows<'a>(&'a self, tick: TickCtx<'a>) -> RowStream<'a> {
         let Some(bound) = self.bound.iter().find(|b| b.unit.name == tick.unit.name) else {
             let name = tick.unit.name.clone();

@@ -116,18 +116,16 @@ sources:
         #   limit: 100               # query page size, max 1000
         #   filter: "severity:>=70"  # extra Falcon Query Language clause
     topic: "crowdstrike"
-    # filter: 'severity >= 70'  # hot-reloaded CEL expression
+    # filter: 'severity >= 70'  # hot-reloaded CEL expression. A filtered record is gone, and so is one without the field
 ```
 
-As environment variables, over a config file that lists the services (a source with none
-listed fetches nothing). This one replaces the file's list:
-`DFE_FETCHER_SOURCES__CROWDSTRIKE__SERVICES="[{name=alerts}]"`:
+As environment variables, over a config file that lists the services (a source with none listed fetches nothing). This one replaces the file's list: `export DFE_FETCHER_SOURCES__CROWDSTRIKE__SERVICES="[{name=alerts}]"`:
 
 ```bash
-DFE_FETCHER_SOURCES__CROWDSTRIKE__ENABLED="true"
-DFE_FETCHER_SOURCES__CROWDSTRIKE__API_URL_OVERRIDE="https://api.eu-1.crowdstrike.com"
-DFE_FETCHER_SOURCES__CROWDSTRIKE__CLIENT_ID="your-oauth2-client-id"
-DFE_FETCHER_SOURCES__CROWDSTRIKE__CLIENT_SECRET="your-oauth2-client-secret"
+export DFE_FETCHER_SOURCES__CROWDSTRIKE__ENABLED="true"
+export DFE_FETCHER_SOURCES__CROWDSTRIKE__API_URL_OVERRIDE="https://api.eu-1.crowdstrike.com"
+export DFE_FETCHER_SOURCES__CROWDSTRIKE__CLIENT_ID="your-oauth2-client-id"
+export DFE_FETCHER_SOURCES__CROWDSTRIKE__CLIENT_SECRET="your-oauth2-client-secret"
 ```
 
 ### Secrets Manager (Production)

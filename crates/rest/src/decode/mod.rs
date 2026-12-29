@@ -19,10 +19,13 @@
 //! module decides which one a profile's `rows` spec selects and feeds it the
 //! response body.
 
+pub(crate) mod pick;
+#[cfg(test)]
+mod pick_equivalence;
+
 use bytes::{Bytes, BytesMut};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use serde_json::value::RawValue;
 
 use dfe_fetcher_core::autoparse::{Autoparsers, OFF};
 use dfe_fetcher_core::error::{Error, Result};
@@ -280,8 +283,8 @@ fn stream_framed<'a, F: Framer + Unpin + 'a>(body: ByteStream<'a>, framer: F) ->
     framed(body.map_ok(LeasedBlock::unleased).boxed(), framer).boxed()
 }
 
-/// Byte range of the array at a JSON pointer, without building a `Value` tree:
-/// each level is read as a map or list of raw slices.
+/// Byte range of the array at a JSON pointer, read one level at a time without
+/// building a `Value` tree.
 ///
 /// `None` for `null` there (an empty page), and for a pointer that leads
 /// nowhere under [`WhenAbsent::Empty`]; under [`WhenAbsent::Fail`] that is an error.
@@ -289,24 +292,10 @@ fn raw_at(page: &Bytes, pointer: &str, absent: WhenAbsent) -> Result<Option<(usi
     let base = page.as_ptr() as usize;
     let mut current: &[u8] = page;
     for segment in pointer.split('/').skip(1) {
-        let segment = segment.replace("~1", "/").replace("~0", "~");
         let trimmed = trim_line(current);
-        let next: Option<&RawValue> = match trimmed.first() {
-            Some(b'{') => {
-                // Owned keys: a borrowed one cannot hold a key spelled with an escape.
-                let map: std::collections::HashMap<String, &RawValue> =
-                    serde_json::from_slice(trimmed)
-                        .map_err(|e| Error::Decode(format!("json_at `{pointer}`: {e}")))?;
-                map.get(segment.as_str()).copied()
-            }
-            Some(b'[') => {
-                let list: Vec<&RawValue> = serde_json::from_slice(trimmed)
-                    .map_err(|e| Error::Decode(format!("json_at `{pointer}`: {e}")))?;
-                segment
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|i| list.get(i).copied())
-            }
+        let next = match trimmed.first() {
+            Some(b'{' | b'[') => pick::child(trimmed, &pick::unescape(segment))
+                .map_err(|e| Error::Decode(format!("json_at `{pointer}`: {e}")))?,
             _ => None,
         };
         match next {

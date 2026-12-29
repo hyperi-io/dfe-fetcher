@@ -43,9 +43,10 @@ retry:
 error:
   at: "/error/message/value"
 # `base_url`, `service`, `entity_set`, `time_field` and `key_field` have no
-# default, so an instance that leaves one out fails its tick. `key_field` is
-# the tie-break that keeps rows with equal timestamps in a fixed order across
-# pages. An empty `sap_client` or `extra_filter` is left out of the request.
+# default. An instance without a `base_url` is refused at load, and one that
+# leaves out any of the others fails its tick. `key_field` is the tie-break that
+# keeps rows with equal timestamps in a fixed order across pages. An empty
+# `sap_client` or `extra_filter` is left out of the request.
 vars:
   token_path: /sap/bc/sec/oauth2/token
   time_type: datetimeoffset

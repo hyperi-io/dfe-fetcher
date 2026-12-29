@@ -78,7 +78,23 @@ An omitted `--log-filter` routes ALL log entries - usually far more than wanted.
 Other useful filters: `severity>=WARNING`,
 `logName:"cloudaudit.googleapis.com" OR logName:"iam.googleapis.com"`.
 
-### 3. Grant the sink writer identity publish rights on the topic
+### 3. Create a pull subscription on the topic
+
+```bash
+gcloud pubsub subscriptions create dfe-audit-fetcher \
+  --topic=dfe-audit-logs \
+  --ack-deadline=60 \
+  --message-retention-duration=7d \
+  --project=your-project-id
+```
+
+Subscriptions are pull by default (no push config set), which is what
+dfe-fetcher expects.
+
+Create it before the sink can publish: a subscription receives only what is
+published after it exists.
+
+### 4. Grant the sink writer identity publish rights on the topic
 
 Creating a sink via gcloud doesn't authorise the destination - you must do it
 manually. Read the sink's writer identity, then bind `roles/pubsub.publisher` on
@@ -98,19 +114,6 @@ gcloud pubsub topics add-iam-policy-binding dfe-audit-logs \
 The writer identity looks like
 `serviceAccount:service-<num>@gcp-sa-logging.iam.gserviceaccount.com`. Routing
 of newly ingested entries begins as soon as this binding exists.
-
-### 4. Create a pull subscription on the topic
-
-```bash
-gcloud pubsub subscriptions create dfe-audit-fetcher \
-  --topic=dfe-audit-logs \
-  --ack-deadline=60 \
-  --message-retention-duration=7d \
-  --project=your-project-id
-```
-
-Subscriptions are pull by default (no push config set), which is what
-dfe-fetcher expects.
 
 ### 5. Create the fetcher service account and key
 
@@ -157,14 +160,14 @@ sources:
         max_messages: 1000          # default; REST cap is 1000
         return_immediately: true    # default; single-shot per tick
     topic: "gcp_pubsub"
-    # filter: '_dfe_fetcher_pubsub.subscription.contains("audit")'   # hot-reloaded
+    # filter: '_dfe_fetcher_pubsub.subscription.contains("audit")'   # hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
 ### Environment Variables
 
 ```bash
-DFE_FETCHER_SOURCES__GCP_PUBSUB__ENABLED="true"
-DFE_FETCHER_SOURCES__GCP_PUBSUB__SERVICE_ACCOUNT_KEY="/etc/gcp/pubsub-sa.json"
+export DFE_FETCHER_SOURCES__GCP_PUBSUB__ENABLED="true"
+export DFE_FETCHER_SOURCES__GCP_PUBSUB__SERVICE_ACCOUNT_KEY="/etc/gcp/pubsub-sa.json"
 ```
 
 `service_account_key` takes the key JSON itself as well: a value that opens with `{` is the key, anything else the path of its file.
@@ -212,7 +215,7 @@ Common failures:
 - `404` on `:pull` - wrong `project_id`/`subscription_id`, or the subscription
   was never created.
 - Pull succeeds but returns nothing - the sink writer identity was not granted
-  `roles/pubsub.publisher` on the topic (step 3), the `--log-filter` matches no
+  `roles/pubsub.publisher` on the topic (step 4), the `--log-filter` matches no
   entries, or the window is quiet. Verify routing with the Cloud
   console's log-sink view.
 - `service account key is not JSON` or ``service account key has no `private_key` `` - the key JSON is malformed or the wrong file.

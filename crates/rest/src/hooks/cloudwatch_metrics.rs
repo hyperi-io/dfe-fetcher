@@ -46,6 +46,8 @@ struct MetricDataResult {
     timestamps: Vec<f64>,
     #[serde(rename = "Values", default)]
     values: Vec<f64>,
+    #[serde(rename = "StatusCode", default)]
+    status: String,
 }
 
 #[derive(Deserialize)]
@@ -105,7 +107,8 @@ pub(super) fn queries(descriptors: &[Value], ctx: &TemplateCtx) -> Vec<Value> {
 }
 
 /// The rows one `GetMetricData` response holds, joined onto the batch's
-/// descriptors (`ids` in the context) by query id.
+/// descriptors (`ids` in the context) by query id. A result CloudWatch could
+/// not answer is an error.
 pub(super) fn expand(response: &[u8], ctx: &TemplateCtx) -> Result<Vec<Bytes>> {
     let response: MetricDataResponse = serde_json::from_slice(response).map_err(|e| {
         Error::Decode(format!(
@@ -126,6 +129,14 @@ pub(super) fn expand(response: &[u8], ctx: &TemplateCtx) -> Result<Vec<Bytes>> {
                     quoted(&result.id)
                 ))
             })?;
+        if matches!(result.status.as_str(), "InternalError" | "Forbidden") {
+            let text = |field: &str| descriptor[field].as_str().unwrap_or_default();
+            return Err(Error::Source(format!(
+                "cloudwatch_metrics: CloudWatch answered {} for `{}`",
+                result.status,
+                quoted(&format!("{} {}", text("Namespace"), text("MetricName")))
+            )));
+        }
         for (timestamp, value) in result.timestamps.iter().zip(&result.values) {
             points.push(Point {
                 descriptor,
@@ -376,6 +387,32 @@ mod tests {
             expand(br#"{"MetricDataResults": []}"#, &ctx(json!({}), vec![])).unwrap(),
             [] as [bytes::Bytes; 0]
         );
+    }
+
+    #[test]
+    fn a_result_cloudwatch_could_not_answer_fails_the_response() {
+        let ids = vec![
+            descriptor("CPUUtilization", Some("Percent")),
+            descriptor("NetworkIn", None),
+        ];
+        let answer = |status: &str| {
+            let response = json!({"MetricDataResults": [
+                {"Id": "q0", "Timestamps": [1_709_424_000.0], "Values": [1.0], "StatusCode": "Complete"},
+                {"Id": "q1", "Timestamps": [], "Values": [], "StatusCode": status, "Messages": [{"Code": "Why", "Value": "try again"}]}
+            ]});
+            expand(
+                &serde_json::to_vec(&response).unwrap(),
+                &ctx(json!({}), ids.clone()),
+            )
+        };
+        for status in ["InternalError", "Forbidden"] {
+            let err = answer(status).expect_err(status).to_string();
+            assert!(err.contains(status), "{err}");
+            assert!(err.contains("AWS/EC2 NetworkIn"), "{err}");
+        }
+        for status in ["Complete", "PartialData"] {
+            assert_eq!(answer(status).unwrap().len(), 1, "{status}");
+        }
     }
 
     /// A `GetMetricData` answer as AWS sends it, fractional epoch seconds and

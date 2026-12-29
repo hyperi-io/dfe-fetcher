@@ -274,6 +274,8 @@ struct Job {
     sql: String,
     params: Vec<Value>,
     batch: BatchSpec,
+    /// The driver's limit in seconds on a query that has not answered.
+    query_timeout: Option<usize>,
     lease: Arc<dyn Lease>,
     unit: Arc<str>,
     /// Shared with the store: the streaming-knob warning is a fact about the
@@ -314,7 +316,7 @@ impl Job {
             .map(parameter_of)
             .collect::<Result<_>>()?;
         let Some(cursor) = conn
-            .execute(&self.sql, &params[..], None)
+            .execute(&self.sql, &params[..], self.query_timeout)
             .map_err(odbc_error)?
         else {
             debug!(unit = %self.unit, "query produced no result set");
@@ -360,6 +362,7 @@ pub struct OdbcStore {
     unit: Arc<str>,
     /// Set once the streaming-knob warning has been logged for this store.
     warned_streaming: Arc<AtomicBool>,
+    query_timeout: Option<usize>,
 }
 
 impl OdbcStore {
@@ -388,7 +391,16 @@ impl OdbcStore {
             lease,
             unit: Arc::from(unit),
             warned_streaming: Arc::new(AtomicBool::new(false)),
+            query_timeout: None,
         }
+    }
+
+    /// Ask the driver to fail a query that has not answered after `secs`;
+    /// `None` leaves it no limit.
+    #[must_use]
+    pub fn with_query_timeout(mut self, secs: Option<u64>) -> Self {
+        self.query_timeout = secs.map(|secs| usize::try_from(secs).unwrap_or(usize::MAX));
+        self
     }
 
     /// The tail statement for this store.
@@ -419,6 +431,7 @@ impl OdbcStore {
                 sql,
                 params,
                 batch: self.batch,
+                query_timeout: self.query_timeout,
                 lease: Arc::clone(&self.lease),
                 unit: Arc::clone(&self.unit),
                 warned_streaming: Arc::clone(&self.warned_streaming),

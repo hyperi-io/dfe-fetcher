@@ -41,6 +41,8 @@ vars:
 endpoints:
   - unit: metadata
     path: "/{{ key }}/@v/list"
+    # The proxy answers 404 for a path with a capital letter in it.
+    escape_path_case: true
     rows: { decoder: lines }
     ignore_status: [404]
     fold: go_module_aggregate

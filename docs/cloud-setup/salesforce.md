@@ -36,7 +36,7 @@ Services (each emits source tag `salesforce.<service>`):
 - `login_history` - SOQL against `LoginHistory`, login events.
 - `event_log_file` - two-stage: SOQL lists `EventLogFile` rows in the window, then each row's `LogFile` body is downloaded and parsed from CSV to one record per line. Each record has `_dfe_fetcher_event_type` and `_dfe_fetcher_log_date` added.
 
-Files are listed by `CreatedDate` (200 a tick) and the next tick resumes after the last one read. A tick that leaves files waiting logs a warning and adds one to `dfe_fetcher_pages_truncated_total`. The unit's window stays where it was. A checkpoint lost before the backlog clears has files read twice, none skipped. A daily file that Salesforce delivers again covers the whole day with a new `CreatedDate`, so its records arrive twice.
+Files are listed by `CreatedDate` (200 a tick) and the next tick resumes after the last one read. A tick that leaves files waiting logs a warning and adds one to `dfe_fetcher_pages_truncated_total`. The unit's window stays where it was. Losing the unit's checkpoint alone before the backlog clears has files read twice, none skipped. Losing the whole cursor store is a [cold start](../internals.md#scaling-and-failure), which skips older files. A daily file that Salesforce delivers again covers the whole day with a new `CreatedDate`, so its records arrive twice.
 
 Every unit's window ends at least five minutes before now. A row or file visible later than that after its timestamp can be missed.
 
@@ -62,7 +62,7 @@ Salesforce API) - no `full` or write scope.
 | Service | sObject / endpoint | Integration-user permission | Add-on |
 | --- | --- | --- | --- |
 | `setup_audit_trail` | `SetupAuditTrail` (SOQL) | API Enabled + View Setup and Configuration | None (every org) |
-| `login_history` | `LoginHistory` (SOQL) | API Enabled + Manage Users (or View All Users) | None (every org) |
+| `login_history` | `LoginHistory` (SOQL) | API Enabled + Monitor Login History (or Manage Users) | None (every org) |
 | `event_log_file` | `EventLogFile` (SOQL + LogFile download) | API Enabled + View Event Log Files | Free event types with limited retention. The full event-type set and longer retention require Event Monitoring / Shield |
 
 ## Source-Side Setup
@@ -114,7 +114,7 @@ Copy the **Consumer Key** (this is `client_id`) and, for client credentials, the
 
 Use a dedicated least-privilege user (a Salesforce Integration license is ideal).
 Assign a permission set / profile granting the permissions from the table above:
-API Enabled, View Setup and Configuration, Manage Users or View All Users, and View
+API Enabled, View Setup and Configuration, Monitor Login History, and View
 Event Log Files.
 
 ### 4. Wire the chosen auth flow
@@ -143,13 +143,16 @@ sf org login jwt \
   --instance-url https://yourco.my.salesforce.com
 ```
 
-Client credentials (raw token call):
+Client credentials (raw token call, against your org's My Domain host). The
+consumer secret is read from stdin, so it stays off the command line:
 
 ```bash
-curl -s https://login.salesforce.com/services/oauth2/token \
-  -d grant_type=client_credentials \
-  -d client_id=<CONSUMER_KEY> \
-  -d client_secret=<CONSUMER_SECRET>
+read -rs CONSUMER_SECRET
+printf '%s' "$CONSUMER_SECRET" |
+  curl -s https://yourco.my.salesforce.com/services/oauth2/token \
+    -d grant_type=client_credentials \
+    -d client_id=<CONSUMER_KEY> \
+    --data-urlencode client_secret@-
 ```
 
 A success response has `access_token` and `instance_url`. `invalid_grant`
@@ -178,25 +181,24 @@ sources:
       - name: event_log_file
         config:
           interval: "Daily"          # or "Hourly"
-          event_types: ["Login", "Logout", "ApiTotalUsage", "ReportExport"]
+          event_types: ["Login", "Logout", "ApiTotalUsage", "ReportExport"]  # downloads these types alone
     topic: "salesforce"
-    # filter: 'EventType == "Login"'   # CEL, hot-reloaded
 ```
 
-Client credentials: replace `username` + `private_key` with `client_secret`.
+Client credentials: replace `username` + `private_key` with `client_secret`, and set `login_url` to your My Domain URL.
 
 Top-level fields: `enabled`, `login_url`, `api_version`, `client_id`, `username`, `private_key`, `private_key_secret`, `client_secret`, `credential_secret`, `instance_url_override`, `interval_secs`, `services`, `topic`, `filter`, `connections`. The `event_log_file` service config accepts `interval` (`Daily`/`Hourly`) and `event_types` (an allow-list, omitted to pull every available type).
 
 Pattern: `DFE_FETCHER_SOURCES__SALESFORCE__<FIELD>` (double underscores), over a config file that lists the services. A source with none listed fetches nothing.
 
 ```bash
-DFE_FETCHER_SOURCES__SALESFORCE__ENABLED="true"
-DFE_FETCHER_SOURCES__SALESFORCE__CLIENT_ID="your-consumer-key"
+export DFE_FETCHER_SOURCES__SALESFORCE__ENABLED="true"
+export DFE_FETCHER_SOURCES__SALESFORCE__CLIENT_ID="your-consumer-key"
 # JWT bearer:
-DFE_FETCHER_SOURCES__SALESFORCE__USERNAME="integration@yourco.com"
-DFE_FETCHER_SOURCES__SALESFORCE__PRIVATE_KEY="$(cat salesforce_dfe.key)"   # real newlines, not \n
+export DFE_FETCHER_SOURCES__SALESFORCE__USERNAME="integration@yourco.com"
+export DFE_FETCHER_SOURCES__SALESFORCE__PRIVATE_KEY="$(cat salesforce_dfe.key)"   # real newlines, not \n
 # or client credentials:
-DFE_FETCHER_SOURCES__SALESFORCE__CLIENT_SECRET="your-consumer-secret"
+export DFE_FETCHER_SOURCES__SALESFORCE__CLIENT_SECRET="your-consumer-secret"
 ```
 
 ### Secrets Manager
@@ -241,9 +243,9 @@ Sandboxes: set `login_url: "https://test.salesforce.com"`. My Domain: token exch
      (JWT) or `client_secret` (client credentials).
    - `invalid_grant` (JWT): user not pre-authorised, cert/key mismatch, or wrong
      `aud`/`login_url` (sandbox vs production).
-   - SOQL `403`/`INVALID_TYPE`: integration user lacks a
-     read permission (View Event Log Files).
-   - `event_log_file` empty: Salesforce publishes log files late (up to ~24h for `Daily` and ~1h for `Hourly`). A published file is read once it's five minutes old, over several ticks for a backlog. A new source never reads files older than `cursor.default_window_hours`.
+   - SOQL `403`/`INVALID_TYPE`: integration user lacks the service's
+     permission in [Required Permissions](#required-permissions).
+   - `event_log_file` empty: Salesforce publishes log files late (up to ~24h for `Daily` and ~1h for `Hourly`). A published file is read once it's five minutes old, over several ticks for a backlog. A new source never reads files created before its first window, which looks back `cursor.default_window_hours`, or `interval_secs` where that is longer.
 
 ## Cost
 

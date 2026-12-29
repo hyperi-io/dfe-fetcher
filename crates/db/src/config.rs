@@ -268,6 +268,11 @@ pub struct DbInstance {
     /// production. Default `false`: production refuses it, because the login
     /// and the rows would cross the network in the clear.
     pub allow_insecure_transport: bool,
+    /// `clickhouse` and `odbc` only: how many seconds a server may send nothing
+    /// before the read fails. Unset, `clickhouse` waits 600 seconds and `odbc`
+    /// without limit. `odbc` sets it as the driver's query timeout, which some
+    /// drivers don't support.
+    pub read_timeout_secs: Option<u64>,
     /// Fetch interval; the scheduler default when unset.
     pub interval_secs: Option<u64>,
     /// Topic base; dump units land on `<topic>-<unit>`, tails on `<topic>`.
@@ -295,6 +300,7 @@ impl Default for DbInstance {
             connection_string: SensitiveString::default(),
             tls: None,
             allow_insecure_transport: false,
+            read_timeout_secs: None,
             interval_secs: None,
             topic: String::new(),
             topic_per_dump_unit: true,
@@ -542,6 +548,16 @@ impl DbInstance {
         if self.allow_insecure_transport && self.engine != Engine::Clickhouse {
             issues.push("allow_insecure_transport: is read by the clickhouse engine only".into());
         }
+        if let Some(secs) = self.read_timeout_secs {
+            if secs == 0 {
+                issues.push("read_timeout_secs: must be at least 1".into());
+            }
+            if !matches!(self.engine, Engine::Clickhouse | Engine::Odbc) {
+                issues.push(
+                    "read_timeout_secs: is read by the clickhouse and odbc engines only".into(),
+                );
+            }
+        }
         if let (Some(dialect), Some(literal)) = (self.dialect(), self.literal_connection_string())
             && let Some(knob) = dialect.streaming_knob()
             && !literal
@@ -782,6 +798,33 @@ stores:
                 found, refused,
                 "{url} production {production} allow {allow}: {issues:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_read_timeout_is_positive_and_for_an_engine_that_reads_it() {
+        for (engine, secs, refused) in [
+            ("clickhouse", 30, None),
+            ("odbc", 30, None),
+            ("clickhouse", 0, Some("must be at least 1")),
+            ("mongodb", 30, Some("clickhouse and odbc engines only")),
+            ("hana", 30, Some("clickhouse and odbc engines only")),
+        ] {
+            let issues = instance(&format!(
+                "engine: {engine}\nread_timeout_secs: {secs}\ntopic: t\nstores: [{{ unit: a, query: 'SELECT 1' }}]\n"
+            ))
+            .validate();
+            let found: Vec<&String> = issues
+                .iter()
+                .filter(|i| i.starts_with("read_timeout_secs"))
+                .collect();
+            match refused {
+                None => assert!(found.is_empty(), "{engine} {secs}: {found:?}"),
+                Some(why) => assert!(
+                    found.len() == 1 && found[0].contains(why),
+                    "{engine} {secs}: {found:?}"
+                ),
+            }
         }
     }
 

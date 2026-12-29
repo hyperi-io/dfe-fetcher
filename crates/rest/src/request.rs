@@ -281,9 +281,9 @@ fn same_origin_only(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::A
     }
 }
 
-/// The pace one unit's requests are held to: a slot every `min_interval`,
-/// claimed in arrival order, so the pages of a window, the window steps and
-/// the ticks after them all draw from one sequence.
+/// The pace requests are held to: a slot every `min_interval`, claimed in
+/// arrival order, so the pages, window steps and ticks of every unit on the
+/// gate all draw from one sequence.
 #[derive(Debug)]
 pub struct RateGate {
     min_interval: Duration,
@@ -347,7 +347,8 @@ pub struct Sending<'a> {
     pub idempotent: bool,
     /// Statuses that are the caller's expected answer rather than a failure.
     pub ignore: &'a [u16],
-    /// The unit's rate gate, which every attempt claims a slot from.
+    /// The unit's rate gate, its own or the shared one, which every attempt
+    /// claims a slot from.
     pub rate: Option<&'a RateGate>,
 }
 

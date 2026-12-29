@@ -8,25 +8,25 @@
 
 # Bitwarden Setup for dfe-fetcher
 
-What a Bitwarden organization owner needs to configure so dfe-fetcher can
-read organization event logs from the Bitwarden Public API.
+What a Bitwarden organisation owner needs to configure so dfe-fetcher can
+read organisation event logs from the Bitwarden Public API.
 
 ## Overview
 
-dfe-fetcher pulls organization event logs from the Bitwarden Public API at
+dfe-fetcher pulls organisation event logs from the Bitwarden Public API at
 `/public/events` - member, collection, group, vault, and policy actions
-across the organization. The endpoint is poll-based (Bitwarden offers no
-outbound webhooks). dfe-fetcher authenticates with the organization API key
+across the organisation. The endpoint is poll-based (Bitwarden offers no
+outbound webhooks). dfe-fetcher authenticates with the organisation API key
 using the OAuth2 client_credentials flow: it exchanges `client_id` + `client_secret` (scope `api.organization`) at the identity server's `/connect/token` for a bearer token, then GETs `/public/events` with a `start`/`end` window and follows the `continuationToken` for pagination.
 
 The source is the shipped `bitwarden` profile (`crates/fetcher/profiles/bitwarden.yaml`), and the `sources.bitwarden` block below maps onto an instance of it at load. The token is cached per instance and refreshed shortly before it expires. A 429 or 5xx is retried with backoff (honouring `Retry-After`), a rejected exchange or a 401 or 403 ends the tick, and a tick that fails doesn't advance the fetch window. A missing client id or secret is rejected at load, naming `sources.bitwarden`.
 
 ## Prerequisites
 
-- A **Bitwarden Teams or Enterprise** organization (the Public API is
+- A **Bitwarden Teams or Enterprise** organisation (the Public API is
   available to Teams and Enterprise plans, not Free or Families).
-- The setup must be done by an organization **Owner** - no other role can
-  view or rotate the organization API key.
+- The setup must be done by an organisation **Owner** - no other role can
+  view or rotate the organisation API key.
 - Works on Bitwarden Cloud (US or EU) and self-hosted servers.
 - No paid add-on beyond the Teams/Enterprise subscription.
 
@@ -37,16 +37,16 @@ The source is the shipped `bitwarden` profile (`crates/fetcher/profiles/bitwarde
 | Identity | `/connect/token` on the identity host | grant_type `client_credentials`, scope `api.organization` | Token lives ~60 min, and dfe-fetcher caches and refreshes it |
 | Public API | `/public/events` | Organization API key | Read-only event log, GET with `start`/`end`/`continuationToken` |
 
-The credential is the **organization** API key. Its `client_id` has the
+The credential is the **organisation** API key. Its `client_id` has the
 form `organization.<uuid>`. A personal API key (`user.<uuid>`) will not work
 against the Public API. Access is read-only.
 
 ## Source-Side Setup
 
-1. Retrieve the organization API key
+1. Retrieve the organisation API key
 
    In the Bitwarden web vault, open the **Admin Console** for the
-   organization. Go to **Settings** -> **Organization info** and scroll to
+   organisation. Go to **Settings** -> **Organization info** and scroll to
    the **API key** section, then select **View API Key** (you may be prompted
    to re-enter your master password). Copy the **client_id** (format
    `organization.<uuid>`) and **client_secret**. To rotate, use **Rotate API
@@ -54,8 +54,8 @@ against the Public API. Access is read-only.
 
 2. Confirm event logging is on
 
-   Event logs are an organization feature, so check events are enabled for the
-   organization (Admin Console -> Settings). If `/public/events` returns 403,
+   Event logs are an organisation feature, so check events are enabled for the
+   organisation (Admin Console -> Settings). If `/public/events` returns 403,
    verify the account permissions and that the Events feature is enabled.
 
 3. Identify your region / host
@@ -99,20 +99,18 @@ sources:
     services:
       - name: events
     topic: "bitwarden"
-    # filter: 'type < 1500'   # optional, hot-reloaded
+    # filter: 'type < 1500'   # optional, hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
-As environment variables, over a config file that lists the services (a source with none
-listed fetches nothing). This one replaces the file's list:
-`DFE_FETCHER_SOURCES__BITWARDEN__SERVICES="[{name=events}]"`:
+As environment variables, over a config file that lists the services (a source with none listed fetches nothing). This one replaces the file's list: `export DFE_FETCHER_SOURCES__BITWARDEN__SERVICES="[{name=events}]"`:
 
 ```bash
-DFE_FETCHER_SOURCES__BITWARDEN__ENABLED="true"
-DFE_FETCHER_SOURCES__BITWARDEN__CLIENT_ID="organization.<uuid>"
-DFE_FETCHER_SOURCES__BITWARDEN__CLIENT_SECRET="your-organization-api-client-secret"
+export DFE_FETCHER_SOURCES__BITWARDEN__ENABLED="true"
+export DFE_FETCHER_SOURCES__BITWARDEN__CLIENT_ID="organization.<uuid>"
+export DFE_FETCHER_SOURCES__BITWARDEN__CLIENT_SECRET="your-organization-api-client-secret"
 # Cloud EU or self-hosted only:
-DFE_FETCHER_SOURCES__BITWARDEN__API_URL_OVERRIDE="https://api.bitwarden.eu"
-DFE_FETCHER_SOURCES__BITWARDEN__IDENTITY_URL_OVERRIDE="https://identity.bitwarden.eu/connect/token"
+export DFE_FETCHER_SOURCES__BITWARDEN__API_URL_OVERRIDE="https://api.bitwarden.eu"
+export DFE_FETCHER_SOURCES__BITWARDEN__IDENTITY_URL_OVERRIDE="https://identity.bitwarden.eu/connect/token"
 ```
 
 ### Secrets Manager
@@ -152,7 +150,7 @@ Common failure modes:
 - 401 on token exchange / health check fails - wrong `client_id` or
   `client_secret`, a rotated secret, or a personal (`user.<uuid>`) key.
 - 403 on `/public/events` - account lacks permission or event logging is
-  not enabled for the organization.
+  not enabled for the organisation.
 - Wrong region - EU tenant left on the US default. Set both
   `api_url_override` and `identity_url_override`.
 - HTTP 429 - rate limited. dfe-fetcher retries with backoff and
@@ -165,7 +163,7 @@ Common failure modes:
 
 dfe-fetcher never writes. The Public API and `/public/events` reads add no
 separate charge, but access may require a paid Bitwarden plan (the
-Events/Public API is an organization feature). Fair-use server-side rate
+Events/Public API is an organisation feature). Fair-use server-side rate
 limits apply. Confirm any cost implications against your Bitwarden
 plan.
 

@@ -75,7 +75,8 @@ If the predefined logging roles are too broad, a custom role needs at least:
 ```text
 logging.logEntries.list
 logging.logs.list
-logging.views.access      # required to read Data Access (private) logs
+logging.privateLogEntries.list   # Data Access (private) logs
+logging.views.access
 ```
 
 ## Source-Side Setup
@@ -84,8 +85,8 @@ logging.views.access      # required to read Data Access (private) logs
 
 The test infrastructure lives in
 [`infra/test/main.tf`](../../infra/test/main.tf) (GCP section). It creates a
-service account, binds `roles/logging.viewer` on the project, and emits a JSON
-key.
+service account, binds `roles/logging.privateLogViewer` on the project, and emits
+a JSON key.
 
 ```bash
 cd infra/test
@@ -97,17 +98,7 @@ tofu apply
 tofu output -json | python3 gen-env.py > ../../.env
 ```
 
-The provided module grants `roles/logging.viewer` and nothing else. To read Data Access
-logs, raise the binding to `roles/logging.privateLogViewer`:
-
-```hcl
-resource "google_project_iam_member" "private_logs_viewer" {
-  project = var.gcp_project_id
-  role    = "roles/logging.privateLogViewer"
-  member  = "serviceAccount:${google_service_account.fetcher_test.email}"
-}
-```
-
+The module's one role covers every logging-backed service, Data Access logs included.
 For SCC, add an organisation-level binding:
 
 ```hcl
@@ -165,6 +156,8 @@ resource "google_organization_iam_member" "scc_viewer" {
      - logType: DATA_WRITE
    ```
 
+   Then set it:
+
    ```bash
    gcloud projects set-iam-policy your-project-id policy.yaml
    ```
@@ -215,7 +208,7 @@ sources:
         config:
           organization_id: "123456789"
     topic: "gcp"
-    # filter: 'severity != "INFO"'   # CEL, hot-reloaded
+    # filter: 'severity != "INFO"'   # CEL, hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
 Recognised top-level fields: `enabled`, `project_id`, `service_account_key`,
@@ -230,9 +223,9 @@ Logging and the Security Command Center hosts at one URL.
 Pattern: `DFE_FETCHER_SOURCES__GCP__<FIELD>` (double underscores).
 
 ```bash
-DFE_FETCHER_SOURCES__GCP__ENABLED="true"
-DFE_FETCHER_SOURCES__GCP__PROJECT_ID="your-project-id"
-DFE_FETCHER_SOURCES__GCP__SERVICE_ACCOUNT_KEY="/etc/gcp/sa-key.json"
+export DFE_FETCHER_SOURCES__GCP__ENABLED="true"
+export DFE_FETCHER_SOURCES__GCP__PROJECT_ID="your-project-id"
+export DFE_FETCHER_SOURCES__GCP__SERVICE_ACCOUNT_KEY="/etc/gcp/sa-key.json"
 ```
 
 `service_account_key` takes the key JSON itself as well as the path of its file: a value that opens with `{` is the key. So a Kubernetes Secret entry holding the contents of `sa-key.json`, set as `DFE_FETCHER_SOURCES__GCP__SERVICE_ACCOUNT_KEY` through the chart's `extraEnv`, works without a mounted file. The chart side is under [Credentials in Kubernetes](README.md#credentials-in-kubernetes).
@@ -282,7 +275,7 @@ For multiple projects, run one dfe-fetcher per project with a distinct `instance
 2. **Env-gated smoke tests.** Live tests live in [`crates/fetcher/tests/e2e/smoke_remote.rs`](../../crates/fetcher/tests/e2e/smoke_remote.rs), all `#[ignore]`'d. They read `GCP_PROJECT_ID` and `GCP_SERVICE_ACCOUNT_KEY` from the environment, with `.env-cloud` and then `.env` at the repo root loaded over it, and `GCP_ORGANIZATION_ID` for the SCC test. `GCP_SERVICE_ACCOUNT_KEY` is the path of the key file, which must exist from the directory the test runs in, so give an absolute path. A refusal fails its test rather than passing with zero records.
 
    ```bash
-   cargo nextest run -p dfe-fetcher --test e2e --run-ignored only gcp_
+   cargo nextest run -p dfe-fetcher --test e2e --run-ignored only gcp_fetch_ gcp_health
    ```
 
 3. **Common failures.**

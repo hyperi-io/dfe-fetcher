@@ -24,9 +24,8 @@ pub const API_DURATION_SECONDS: &str = "dfe_fetcher_api_duration_seconds";
 pub const API_ERRORS_TOTAL: &str = "dfe_fetcher_api_errors_total";
 /// Pages requested, labelled `source`.
 pub const PAGES_FETCHED_TOTAL: &str = "dfe_fetcher_pages_fetched_total";
-/// Page sequences cut at `max_pages` with more to fetch, by `source` and
-/// `unit`: an event-window unit is fetched again over narrower windows, a
-/// dump or a listing is cut short.
+/// Reads cut at `max_pages` or `max_items` with more to fetch, by `source` and
+/// `unit`.
 pub const PAGES_TRUNCATED_TOTAL: &str = "dfe_fetcher_pages_truncated_total";
 /// Manifest items past `max_items` that a unit reading no window did not
 /// fetch, by `source` and `unit`.
@@ -37,8 +36,8 @@ pub const LOOKUPS_REFUSED_TOTAL: &str = "dfe_fetcher_lookups_refused_total";
 /// Listed object keys not read because a `.` or `..` segment makes their URL
 /// another object's, by `source` and `unit`, counted at every listing.
 pub const OBJECT_KEYS_REFUSED_TOTAL: &str = "dfe_fetcher_object_keys_refused_total";
-/// Event windows split in two because a unit hit `max_pages` inside them, by
-/// `source` and `unit`.
+/// Event windows split in two because a unit hit `max_pages` or `max_items`
+/// inside them, by `source` and `unit`.
 pub const WINDOWS_NARROWED_TOTAL: &str = "dfe_fetcher_windows_narrowed_total";
 /// The span a unit skipped because its provider no longer serves records that
 /// old, once each time, by `source` and `unit`.

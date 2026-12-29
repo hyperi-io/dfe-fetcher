@@ -99,7 +99,14 @@ async fn test_startup_pipeline_state_no_output() {
 
     // Deliver should fail gracefully (no output configured)
     let sink = dfe_fetcher::extractor::ExtractorSink::new(state, metrics);
-    let result = sink.deliver("test", "test.source", "test-topic", raw).await;
+    let result = sink
+        .deliver([dfe_fetcher::extractor::Arrival {
+            source: "test",
+            fetcher_source: "test.source",
+            topic: "test-topic",
+            payload: raw,
+        }])
+        .await;
     assert!(
         result.is_err(),
         "deliver should fail without output transport"

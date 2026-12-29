@@ -77,7 +77,7 @@ one explicitly. Turning Audit Trail on is a different permission again,
 
 An application key can be scoped as well, which narrows it and never widens it.
 Datadog's API specification lists `security_monitoring_signals_read` among the
-authorization scopes a key can have and lists no scope for the audit
+authorisation scopes a key can have and lists no scope for the audit
 endpoint. Leave the key unscoped, or confirm `audit_events` still answers
 before relying on a scoped one.
 
@@ -136,10 +136,7 @@ rather than a hostname one.
 
 ## dfe-fetcher Configuration
 
-The instance lives under `sources.rest` and is keyed by its connection id,
-which is the cursor key, the metric and log label, and the `_source_fetcher`
-prefix (`datadog.audit_events`). Both units are incremental, so their rows
-land on the instance's `topic` and are told apart by `_source_fetcher`.
+The instance lives under `sources.rest` and is keyed by its connection id, which is the cursor key, the metric and log label, and the `_source_fetcher` prefix (`datadog.audit_events`). Both units are incremental, so their rows land on the instance's `topic` plus `output.topic_suffix` (`datadog_land` by default) and are told apart by `_source_fetcher`.
 
 ### Config File
 
@@ -177,8 +174,8 @@ Scalar fields follow the `DFE_FETCHER_SOURCES__REST__<ID>__<FIELD>` pattern
 (double underscores, nested keys joined the same way):
 
 ```bash
-DFE_FETCHER_SOURCES__REST__DATADOG__ENABLED="true"
-DFE_FETCHER_SOURCES__REST__DATADOG__VARS__API_URL="https://api.datadoghq.eu"
+export DFE_FETCHER_SOURCES__REST__DATADOG__ENABLED="true"
+export DFE_FETCHER_SOURCES__REST__DATADOG__VARS__API_URL="https://api.datadoghq.eu"
 ```
 
 Define the instance in the config file and inject the credentials through the

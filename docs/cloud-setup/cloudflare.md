@@ -99,15 +99,15 @@ sources:
           action_type: "login"             # optional, filter by action category
           per_page: 100                     # default 100, max 1000
     topic: "cloudflare"
-    # filter: 'action.type != "view"'   # CEL, hot-reloaded
+    # filter: 'action.type != "view"'   # CEL, hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
 Pattern is `DFE_FETCHER_SOURCES__CLOUDFLARE__<FIELD>` (double underscores).
 
 ```bash
-DFE_FETCHER_SOURCES__CLOUDFLARE__ENABLED="true"
-DFE_FETCHER_SOURCES__CLOUDFLARE__ACCOUNT_ID="0123456789abcdef0123456789abcdef"
-DFE_FETCHER_SOURCES__CLOUDFLARE__TOKEN="cfut_your_api_token_here"
+export DFE_FETCHER_SOURCES__CLOUDFLARE__ENABLED="true"
+export DFE_FETCHER_SOURCES__CLOUDFLARE__ACCOUNT_ID="0123456789abcdef0123456789abcdef"
+export DFE_FETCHER_SOURCES__CLOUDFLARE__TOKEN="cfut_your_api_token_here"
 ```
 
 Keep the token out of the config file with `credential_secret`, which

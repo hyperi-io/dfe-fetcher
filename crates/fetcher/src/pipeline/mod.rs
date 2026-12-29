@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use dfe_fetcher_core::batch::{Outbound, Refusal, Tenancy};
-use dfe_fetcher_core::frame::split_array;
+use dfe_fetcher_core::frame::{count_objects, split_array};
 use scalo::dlq::{Dlq, DlqConfig, DlqEntry};
 use scalo::framing::{DecodeLimits, Framing, JsonConcat};
 use scalo::grippo::json::{Edit, Members, Park, Spliced, Text, read_keys};
@@ -115,6 +115,12 @@ impl<'a> Stamp<'a> {
             source_literal: json_string_literal(source),
             org_literal: json_string_literal(org),
         }
+    }
+
+    /// The most bytes the stamp adds to one record.
+    fn added_bytes(&self) -> usize {
+        // 86 bytes of key text and two timestamps of at most 20 digits fit in 160.
+        160 + self.dfe_source_literal.len() + self.source_literal.len() + self.org_literal.len()
     }
 }
 
@@ -247,15 +253,7 @@ fn stamp_object(raw: &[u8], now_ms: u64, stamp: &Stamp<'_>, strict: bool) -> Opt
 /// closing brace it ends in.
 fn append_stamp(raw: &[u8], empty: bool, now_ms: u64, stamp: &Stamp<'_>) -> Vec<u8> {
     let insert_pos = raw.len() - 1;
-    // 86 bytes of key text and two timestamps of at most 20 digits fit in
-    // 160, so with the escaped literals this is the fast path's only allocation.
-    let mut buf = Vec::with_capacity(
-        raw.len()
-            + 160
-            + stamp.dfe_source_literal.len()
-            + stamp.source_literal.len()
-            + stamp.org_literal.len(),
-    );
+    let mut buf = Vec::with_capacity(raw.len() + stamp.added_bytes());
     buf.extend_from_slice(&raw[..insert_pos]);
     if !empty {
         buf.push(b',');
@@ -286,44 +284,133 @@ fn opens_object(text: &[u8]) -> bool {
         .is_some_and(|rest| matches!(rest.trim_ascii_start().first(), Some(b'"' | b'}')))
 }
 
-/// Whether a line of `text` starts with a JSON object, an array holding one,
-/// or an array alone on its line.
-///
-/// Log text that opens with a bracketed level or pid holds none.
+/// `text` without the whitespace and the UTF-8 byte-order mark ahead of it.
+fn past_padding(text: &[u8]) -> &[u8] {
+    let text = text.trim_ascii_start();
+    text.strip_prefix(UTF8_BOM)
+        .unwrap_or(text)
+        .trim_ascii_start()
+}
+
+/// Whether `text` opens with a whole JSON object, an array holding one, or an
+/// array alone on its line, and how many bytes it took to tell.
+fn read_json(text: &[u8]) -> (bool, usize) {
+    let Some(opener @ (b'{' | b'[')) = text.first() else {
+        return (false, 0);
+    };
+    let mut unread = text;
+    let mut value = serde_json::Deserializer::from_reader(&mut unread);
+    let parsed = IgnoredAny::deserialize(&mut value).is_ok();
+    let read = text.len() - unread.len();
+    let alone = || {
+        let after = unread.iter().find(|b| !matches!(b, b' ' | b'\t'));
+        matches!(after, None | Some(b'\n' | b'\r'))
+    };
+    let json = parsed && (*opener == b'{' || holds_object(&text[..read]) || alone());
+    (json, read)
+}
+
+/// Whether the valid `json` has an object in it, by a brace outside its strings.
+fn holds_object(json: &[u8]) -> bool {
+    let (mut in_string, mut escaped) = (false, false);
+    json.iter().any(|byte| {
+        if escaped {
+            escaped = false;
+            return false;
+        }
+        match byte {
+            b'\\' => escaped = true,
+            b'"' => in_string = !in_string,
+            b'{' => return !in_string,
+            _ => {}
+        }
+        false
+    })
+}
+
+/// Whether a binary row is JSON: the row as a whole, trimmed, opens as it.
 #[must_use]
 pub fn holds_json(text: &[u8]) -> bool {
+    read_json(past_padding(text)).0
+}
+
+/// Whether a line of `text` opens as [`holds_json`] reads it.
+///
+/// Log text that opens with a bracketed level or pid holds none.
+fn holds_json_line(text: &[u8]) -> bool {
     let mut rest = text;
     // Nested openers can each read to the end, so text that takes more than
     // this many bytes to rule out counts as JSON.
     let mut budget = text.len().saturating_mul(4);
     loop {
-        let line = rest.trim_ascii_start();
-        let line = line
-            .strip_prefix(UTF8_BOM)
-            .unwrap_or(line)
-            .trim_ascii_start();
-        if let Some(opener @ (b'{' | b'[')) = line.first() {
-            let mut unread = line;
-            let mut value = serde_json::Deserializer::from_reader(&mut unread);
-            let parsed = IgnoredAny::deserialize(&mut value).is_ok();
-            let read = line.len() - unread.len();
-            let alone = || {
-                let after = unread.iter().find(|b| !matches!(b, b' ' | b'\t'));
-                matches!(after, None | Some(b'\n' | b'\r'))
-            };
-            if parsed && (*opener == b'{' || line[..read].contains(&b'{') || alone()) {
-                return true;
-            }
-            match budget.checked_sub(read) {
-                Some(left) => budget = left,
-                None => return true,
-            }
+        let line = past_padding(rest);
+        let (json, read) = read_json(line);
+        if json {
+            return true;
         }
+        let Some(left) = budget.checked_sub(read) else {
+            return true;
+        };
+        budget = left;
         match memchr::memchr2(b'\n', b'\r', line) {
             Some(end) => rest = &line[end + 1..],
             None => return false,
         }
     }
+}
+
+/// What one split record holds beside its stamped bytes, from its frame to the
+/// send.
+const RECORD_BYTES: usize = 400;
+
+/// A payload that is not one JSON object, its records counted and none framed.
+#[derive(Debug)]
+pub struct Unsplit {
+    payload: Bytes,
+    /// `None` when the payload goes out as one row.
+    records: Option<usize>,
+}
+
+impl Unsplit {
+    fn new(payload: Bytes) -> Self {
+        let body = trimmed(&payload);
+        let records = match body.first() {
+            Some(b'[') => count_objects(body),
+            Some(b'{') => count_objects(body).filter(|records| *records > 1),
+            _ => None,
+        };
+        Self { payload, records }
+    }
+
+    /// The memory its records take once `stamp` is on each, 0 when it goes out
+    /// as one row.
+    #[must_use]
+    pub fn split_bytes(&self, stamp: &Stamp<'_>) -> u64 {
+        self.records.map_or(0, |records| {
+            (self.payload.len() + records * (RECORD_BYTES + stamp.added_bytes())) as u64
+        })
+    }
+
+    /// The payload whole, for the dead-letter queue, when its records do not
+    /// fit in the memory limit.
+    pub fn over_budget(self, source: &str) -> Enriched {
+        refused(self.payload, source, Refusal::Budget)
+    }
+}
+
+/// `raw` without the byte-order mark and the whitespace around it.
+fn trimmed(raw: &[u8]) -> &[u8] {
+    raw.strip_prefix(UTF8_BOM).unwrap_or(raw).trim_ascii()
+}
+
+fn unix_now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
 }
 
 /// The elements of the JSON array `body` when every one is an object, or
@@ -549,9 +636,8 @@ pub enum DeadLettered {
 /// for a broker nobody configured, and scalo's cascade never hands a queued
 /// entry on to the file backend.
 fn dlq_backends(config: &Config) -> (DlqConfig, Option<ScaloKafkaConfig>) {
-    let mut dlq = config.dlq.clone();
+    let dlq = config.runnable_dlq();
     if !config.output.uses_bus() {
-        dlq.kafka.enabled = false;
         return (dlq, None);
     }
     (
@@ -587,7 +673,8 @@ impl PipelineState {
     /// # Errors
     ///
     /// Returns an error when the pipeline components cannot be built from the
-    /// config, including [`Error::Dlq`] when the DLQ's config is refused.
+    /// config, including [`Error::Dlq`] when the DLQ's config is refused or its
+    /// only backend is a file that can't open.
     pub fn new(
         shared_config: SharedConfig,
         metrics: Arc<Metrics>,
@@ -597,8 +684,8 @@ impl PipelineState {
         let config = shared_config.get();
         let memory_guard = Arc::new(MemoryGuard::new(MemoryGuardConfig::default()));
 
-        // A backend that cannot start is left out. With none running, every
-        // dead-letter write fails, so its records stay unacknowledged.
+        // A file that is the only backend and can't open stops the start, and any other backend
+        // that can't start is left out.
         let dlq = if config.dlq.enabled {
             let (dlq_config, dlq_kafka) = dlq_backends(&config);
             Some(Dlq::spawn(
@@ -669,6 +756,36 @@ impl PipelineState {
             dlq: Some(dlq),
             ..Self::for_tests(shared_config, metrics, output)
         }
+    }
+
+    /// This state with a memory limit of `limit_bytes`, counting only reserved
+    /// bytes.
+    #[cfg(test)]
+    pub(crate) fn limited_to(self, limit_bytes: u64) -> Self {
+        self.with_memory_guard(Arc::new(MemoryGuard::with_usage_source(
+            scalo::memory::MemoryGuardConfig {
+                limit_bytes,
+                ..Default::default()
+            },
+            scalo::memory::UsageSource::Reservations,
+        )))
+    }
+
+    /// The smallest memory limit under which `payload`, posted for `source`
+    /// from `fetcher_source`, is split.
+    #[cfg(test)]
+    pub(crate) fn limit_to_split(
+        &self,
+        source: &str,
+        fetcher_source: &str,
+        payload: &Bytes,
+    ) -> u64 {
+        let org = self.org_id();
+        let stamp = Stamp::new(source, fetcher_source, &org);
+        let unsplit = self
+            .enrich_whole(payload.clone(), &stamp)
+            .expect_err("a payload of several objects");
+        unsplit.split_bytes(&stamp).div_ceil(5) * 8
     }
 
     /// The extractor tasks shutdown drains: a task spawned here keeps the
@@ -771,42 +888,62 @@ impl PipelineState {
     /// The loader refuses such a row, and its usage counts under
     /// `default_org_id`, since usage measures ingest into the platform rather
     /// than what the loader stores.
-    /// Any other record that opens as an object or [`holds_json`] comes back
+    /// Any other record that opens as an object or has a line of JSON comes back
     /// [`Tenancy::Refused`] and unchanged, for the reason its [`Refusal`] gives.
     /// A stamped row is one line, without the whitespace or the UTF-8
     /// byte-order mark that was around it.
     pub fn enrich_record_with(&self, payload: Bytes, stamp: &Stamp<'_>) -> Enriched {
-        let source = stamp.source;
-        let now_ms = u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
+        match self.enrich_whole(payload, stamp) {
+            Ok(one) => one,
+            Err(unsplit) => self.enrich_split(unsplit, stamp),
+        }
+    }
 
-        let raw = payload.as_ref();
-        let body = raw.strip_prefix(UTF8_BOM).unwrap_or(raw).trim_ascii();
-        let opener = body.first();
-        if opener == Some(&b'{')
+    /// [`Self::enrich_record_with`] for a payload that is one JSON object.
+    ///
+    /// # Errors
+    ///
+    /// Returns any other payload with its records counted, so a caller can
+    /// charge [`Unsplit::split_bytes`] before [`Self::enrich_split`].
+    pub fn enrich_whole(
+        &self,
+        payload: Bytes,
+        stamp: &Stamp<'_>,
+    ) -> std::result::Result<Enriched, Unsplit> {
+        let body = trimmed(&payload);
+        let now_ms = unix_now_ms();
+        if body.first() == Some(&b'{')
             && let Some(enriched) = stamp_object(body, now_ms, stamp, false)
         {
             tracing::trace!(
-                source,
-                original_bytes = raw.len(),
+                source = stamp.source,
+                original_bytes = payload.len(),
                 enriched_bytes = enriched.len(),
                 timestamp_fetcher = now_ms,
                 "Record enriched with fetcher metadata"
             );
-            return Enriched::One(enriched, Tenancy::Stamped);
+            return Ok(Enriched::One(enriched, Tenancy::Stamped));
         }
-        let split = match opener {
-            Some(b'{') => split_several(&payload.slice_ref(body)).map(|r| (r, Refusal::Object)),
-            Some(b'[') => split_objects(&payload.slice_ref(body)).map(|r| (r, Refusal::Array)),
+        Err(Unsplit::new(payload))
+    }
+
+    /// The rest of [`Self::enrich_record_with`], for what
+    /// [`Self::enrich_whole`] returned.
+    pub fn enrich_split(&self, unsplit: Unsplit, stamp: &Stamp<'_>) -> Enriched {
+        let source = stamp.source;
+        let Unsplit { payload, records } = unsplit;
+        let body = trimmed(&payload);
+        let split = match body.first() {
+            Some(b'{') if records.is_some() => {
+                split_several(&payload.slice_ref(body)).map(|r| (r, Refusal::Object))
+            }
+            Some(b'[') if records.is_some() => {
+                split_objects(&payload.slice_ref(body)).map(|r| (r, Refusal::Array))
+            }
             _ => None,
         };
         if let Some((records, refusal)) = split {
-            return stamp_each(payload, &records, now_ms, stamp, refusal);
+            return stamp_each(payload, &records, unix_now_ms(), stamp, refusal);
         }
         if opens_object(body) {
             return refused(payload, source, Refusal::Object);
@@ -815,12 +952,12 @@ impl PipelineState {
         if first.is_some_and(opens_object) {
             return refused(payload, source, Refusal::Array);
         }
-        if holds_json(body) {
+        if holds_json_line(body) {
             return refused(payload, source, Refusal::Text);
         }
         tracing::trace!(
             source,
-            payload_bytes = raw.len(),
+            payload_bytes = payload.len(),
             "Enrich skipped -- payload is not a JSON object or an array of objects"
         );
         Enriched::One(payload, Tenancy::Unstamped)
@@ -1296,11 +1433,15 @@ mod tests {
             ("[2026-12-27 10:00:00] ERROR disk full", Tenancy::Unstamped),
             ("[1234] accepted\n[1235] closed", Tenancy::Unstamped),
             ("[] none left", Tenancy::Unstamped),
+            (r#"["{id}"] accepted"#, Tenancy::Unstamped),
+            (r#"["a\"{"] accepted"#, Tenancy::Unstamped),
             ("trace:\n[Errno 2] No such file", Tenancy::Unstamped),
             ("{module} loaded {ok}", Tenancy::Unstamped),
             ("[1,2]", refused(Refusal::Text)),
             (r#"[[{"a":1}]]"#, refused(Refusal::Text)),
             (r#"[1,{"a":1}] text"#, refused(Refusal::Text)),
+            (r#"["\\",{"a":1}] text"#, refused(Refusal::Text)),
+            (r#"["{id}"]"#, refused(Refusal::Text)),
             ("[1]\n{\"a\":1}", refused(Refusal::Text)),
             ("[INFO] text\n{\"a\":1}", refused(Refusal::Text)),
             ("text\n{\"a\":1}", refused(Refusal::Text)),
@@ -1393,6 +1534,41 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    #[test]
+    fn a_binary_row_is_stamped_only_when_it_is_json() {
+        use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+        use opentelemetry_proto::tonic::metrics::v1::ResourceMetrics;
+        use opentelemetry_proto::tonic::resource::v1::Resource;
+        use prost::Message as _;
+
+        // 32 bytes, so the protobuf puts a newline and a space ahead of it.
+        let labels = r#"{"team":"payments","env":"prod"}"#;
+        let attribute = KeyValue {
+            key: "service.labels".into(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::StringValue(labels.into())),
+            }),
+            ..KeyValue::default()
+        };
+        let message = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: vec![attribute],
+                    ..Resource::default()
+                }),
+                ..ResourceMetrics::default()
+            }],
+        }
+        .encode_to_vec();
+        assert!(!holds_json(&message));
+        assert!(!holds_json(b"note\n{\"id\":1}\n"));
+
+        assert!(holds_json(b"\xEF\xBB\xBF {\n\"id\":1}\n"));
+        assert!(holds_json(b"{\"id\":1}\n{\"id\":2}\n"));
+        assert!(holds_json(b"[{\"id\":1}]"));
     }
 
     /// A JSON array of objects splits into one stamped object per element, in

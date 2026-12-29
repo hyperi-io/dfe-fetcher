@@ -395,6 +395,55 @@ pub fn split_array(page: &Bytes, start: usize, end: usize) -> Result<Vec<Bytes>>
     Ok(rows)
 }
 
+/// The offset past the closing quote of the string whose text starts at `at`.
+fn past_string(json: &[u8], mut at: usize) -> usize {
+    while let Some(found) = json
+        .get(at..)
+        .and_then(|rest| memchr::memchr2(b'"', b'\\', rest))
+    {
+        at += found + 1;
+        if json[at - 1] == b'"' {
+            return at;
+        }
+        at += 1;
+    }
+    json.len()
+}
+
+/// How many objects `json` holds when it opens as an array of objects or as
+/// objects back to back, or `None` at the first value that isn't an object.
+///
+/// Only the values are told apart, so a text it counts may still not parse.
+#[must_use]
+pub fn count_objects(json: &[u8]) -> Option<usize> {
+    let array = json.first() == Some(&b'[');
+    let top = usize::from(array);
+    let mut at = top;
+    let mut depth = top;
+    let mut objects = 0;
+    while let Some(&byte) = json.get(at) {
+        at += 1;
+        match byte {
+            b'{' => {
+                objects += usize::from(depth == top);
+                depth += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+                if array && depth == 0 {
+                    break;
+                }
+            }
+            b',' if array && depth == top => {}
+            _ if depth == top && !byte.is_ascii_whitespace() => return None,
+            b'"' => at = past_string(json, at),
+            b'[' => depth += 1,
+            _ => {}
+        }
+    }
+    Some(objects)
+}
+
 /// Streams CSV records as JSON objects keyed by the header row (or `col_<n>`
 /// without one), on grippo's CSV reader. Quoting, escaped quotes and newlines
 /// inside quotes read as `csv-core` reads them, a byte order mark at the start
@@ -1022,6 +1071,25 @@ mod tests {
         ];
         let bad = bound_mismatches(|| CsvFramer::new(true).bounded(64), cases);
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn objects_are_counted_up_to_the_first_value_that_is_not_one() {
+        for (json, want) in [
+            ("[{},{}]", Some(2)),
+            ("[]", Some(0)),
+            ("{}{}\n{}", Some(3)),
+            (r#"{"a":[{},{}],"b":{}}{}"#, Some(2)),
+            (r#"[{"a":"}{\"},{"},{"b":"\\"}]"#, Some(2)),
+            ("[1,2]", None),
+            ("[{},1,{}]", None),
+            ("[{},[{}]]", None),
+            ("{} 1 {}", None),
+            ("{},{}", None),
+            ("{}}{}", None),
+        ] {
+            assert_eq!(count_objects(json.as_bytes()), want, "{json}");
+        }
     }
 
     #[test]

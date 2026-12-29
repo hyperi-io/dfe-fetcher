@@ -78,7 +78,6 @@
 //!         topic: firewall
 //! ```
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -103,8 +102,8 @@ use crate::config::{
 };
 use crate::emit::EmitReport;
 use crate::error::{Error, Result};
-use crate::extractor::ExtractorSink;
 use crate::extractor::runtime::{self, Restarts};
+use crate::extractor::{Arrival, ExtractorSink};
 use crate::metrics::{ExtractorFailure, Metrics};
 use crate::pipeline::PipelineState;
 
@@ -134,7 +133,15 @@ fn inline_config_file(dir: &Path, index: usize, config: &str) -> PathBuf {
     dir.join(format!("instance-{index}.{extension}"))
 }
 
-/// How long [`VectorManager::stop`] and [`VectorManager::join`] each wait.
+/// How long a stopped managed container has before it is killed: past the
+/// grace `stop --time 10` gives it.
+const KILL_AFTER: Duration = Duration::from_secs(12);
+
+/// How long [`VectorManager::stop`] waits: the stop, then the kill, inside the
+/// intake drain deadline.
+const STOP_TIMEOUT: Duration = Duration::from_secs(18);
+
+/// How long [`VectorManager::join`] waits.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Forward a managed instance's stderr to the fetcher's log until it closes,
@@ -174,6 +181,8 @@ struct ManagedContainer {
     args: Vec<String>,
     metrics: Arc<Metrics>,
     stopping: CancellationToken,
+    /// [`KILL_AFTER`], or a test's shorter one.
+    kill_after: Duration,
 }
 
 impl ManagedContainer {
@@ -235,12 +244,19 @@ impl ManagedContainer {
         }
     }
 
-    /// Forward the container's output until it exits, stopping it when told
-    /// to, and return whether it succeeded.
+    /// Forward the container's output until it exits, stopping and then killing
+    /// it when told to stop, and return whether it succeeded.
     async fn until_exit(&self, child: Child) -> bool {
         let stop = async {
             self.stopping.cancelled().await;
-            runtime::keep_stopping(&self.runtime, &self.container).await
+            // A busy runtime can leave `stop` unanswered past the grace it gives.
+            tokio::select! {
+                never = runtime::keep_stopping(&self.runtime, &self.container) => never,
+                () = async {
+                    tokio::time::sleep(self.kill_after).await;
+                    runtime::keep_killing(&self.runtime, &self.container).await;
+                } => std::future::pending().await,
+            }
         };
         tokio::select! {
             succeeded = forward_output(&self.name, child) => succeeded,
@@ -305,8 +321,7 @@ async fn close_on(transport: Arc<GrpcTransport>, shutdown: CancellationToken) {
 struct VectorReceiver {
     sink: ExtractorSink,
     metrics: Arc<Metrics>,
-    default_topic: String,
-    topic_map: HashMap<String, String>,
+    topic: String,
 }
 
 impl VectorReceiver {
@@ -341,28 +356,22 @@ impl VectorReceiver {
         let piece = ack.piece();
 
         let suffix = self.sink.state().topic_suffix();
-        // A native push's key is the sender's to choose, so it picks among the
-        // configured instances and never a topic. Vector-compat events carry none.
-        let records: Vec<_> = batch
-            .records
-            .into_iter()
-            .flat_map(|record| {
-                let topic = record
-                    .key
-                    .as_ref()
-                    .and_then(|k| self.topic_map.get(k.as_ref()))
-                    .unwrap_or(&self.default_topic);
-                let source = source_from_topic(topic, &suffix);
-                self.sink.record(source, "vector", topic, record.payload)
-            })
-            .collect();
+        let source = source_from_topic(&self.topic, &suffix);
+        // The listener alone decides the topic: a native push's key is not read.
+        let arrivals = batch.records.into_iter().map(|record| Arrival {
+            source,
+            fetcher_source: "vector",
+            topic: &self.topic,
+            payload: record.payload,
+        });
+        let delivery = self.sink.deliver(arrivals);
 
         let emitted = match deadline {
             Some(deadline) => {
                 let give_up = deadline
                     .checked_sub(HOLD_RELEASE_MARGIN)
                     .unwrap_or(deadline);
-                tokio::time::timeout_at(give_up, self.sink.emit(records))
+                tokio::time::timeout_at(give_up, delivery)
                     .await
                     .unwrap_or_else(|_| {
                         Err(Error::Backpressured(
@@ -371,7 +380,7 @@ impl VectorReceiver {
                         ))
                     })
             }
-            None => self.sink.emit(records).await,
+            None => delivery.await,
         };
         piece.report(status_of(&emitted));
         if let Err(e) = ack.release().await {
@@ -429,6 +438,8 @@ pub struct VectorManager {
     pressure: Option<Arc<UnifiedPressure>>,
     /// The container runtime managed instances run under.
     runtime: String,
+    /// [`KILL_AFTER`], or a test's shorter one.
+    kill_after: Duration,
     /// The private directory holding the managed instances' inline configs,
     /// removed at stop.
     config_dir: Mutex<Option<tempfile::TempDir>>,
@@ -456,6 +467,7 @@ impl VectorManager {
             shutdown,
             pressure: None,
             runtime: "docker".to_owned(),
+            kill_after: KILL_AFTER,
             config_dir: Mutex::new(None),
             listeners: Mutex::new(Vec::new()),
             supervisors: Mutex::new(Vec::new()),
@@ -466,6 +478,13 @@ impl VectorManager {
     #[cfg(test)]
     fn with_runtime(mut self, runtime: String) -> Self {
         self.runtime = runtime;
+        self
+    }
+
+    /// Kill a managed container `kill_after` its stop.
+    #[cfg(test)]
+    fn with_kill_after(mut self, kill_after: Duration) -> Self {
+        self.kill_after = kill_after;
         self
     }
 
@@ -533,7 +552,6 @@ impl VectorManager {
         *self.config_dir.lock() = config_dir;
 
         let suffix = self.sink.state().topic_suffix();
-        let topic_map = self.build_topic_map();
         let checks_clients = self
             .config
             .listen_tls
@@ -541,16 +559,16 @@ impl VectorManager {
             .is_some_and(|tls| tls.client_auth == ClientAuth::Required);
         let mut addresses = Vec::with_capacity(transports.len());
         for (listener, transport) in listeners.iter().zip(transports) {
-            let default_topic = format!("{}{suffix}", listener.topic);
+            let topic = format!("{}{suffix}", listener.topic);
             info!(
                 address = %listener.bind_address,
-                topic = %default_topic,
+                topic = %topic,
                 "Vector gRPC listener serving"
             );
             if !checks_clients {
                 warn!(
                     address = %listener.bind_address,
-                    topic = %default_topic,
+                    topic = %topic,
                     "The Vector gRPC listener takes no credential, so anything that can reach the \
                      port can write to its topic. extractors.vector.listen_tls with client_auth: \
                      required makes each sender present a certificate"
@@ -560,8 +578,7 @@ impl VectorManager {
             let receiver = VectorReceiver {
                 sink: self.sink.clone(),
                 metrics: Arc::clone(&self.metrics),
-                default_topic,
-                topic_map: topic_map.clone(),
+                topic,
             };
             let transport = Arc::new(transport);
             self.listeners.lock().push(tokio::spawn(close_on(
@@ -596,19 +613,6 @@ impl VectorManager {
                 "failed to start Vector gRPC server on {bind_address}: {e}"
             ))
         })
-    }
-
-    /// Instance name to topic, for a native push whose key names an instance.
-    fn build_topic_map(&self) -> HashMap<String, String> {
-        let mut map = HashMap::new();
-        let suffix = self.sink.state().topic_suffix();
-
-        for instance in &self.config.instances {
-            let topic = format!("{}{}", instance.topic, suffix);
-            map.insert(instance.name.clone(), topic);
-        }
-
-        map
     }
 
     /// Write each container instance's inline config to its file in a new
@@ -723,6 +727,7 @@ impl VectorManager {
             args,
             metrics: Arc::clone(&self.metrics),
             stopping: self.stopping.clone(),
+            kill_after: self.kill_after,
         };
         self.supervisors
             .lock()
@@ -743,7 +748,7 @@ impl VectorManager {
         info!("Stopping Vector extractor manager");
 
         self.stopping.cancel();
-        Self::ended(&self.supervisors).await;
+        Self::ended(&self.supervisors, STOP_TIMEOUT).await;
 
         let config_dir = self.config_dir.lock().take();
         if let Some(dir) = config_dir {
@@ -759,15 +764,15 @@ impl VectorManager {
     /// Wait, after its token is cancelled, for the listeners to close. What
     /// they queued is still delivered after that.
     pub async fn join(&self) {
-        Self::ended(&self.listeners).await;
+        Self::ended(&self.listeners, JOIN_TIMEOUT).await;
     }
 
-    /// Wait up to [`JOIN_TIMEOUT`] for all of `tasks` to end, then abort the
-    /// rest: a supervisor left running would stop its own replacement by name.
-    async fn ended(tasks: &Mutex<Vec<JoinHandle<()>>>) {
+    /// Wait up to `limit` for all of `tasks` to end, then abort the rest: a
+    /// supervisor left running would stop its own replacement by name.
+    async fn ended(tasks: &Mutex<Vec<JoinHandle<()>>>, limit: Duration) {
         let mut tasks = std::mem::take(&mut *tasks.lock());
         let all = futures::future::join_all(tasks.iter_mut());
-        if tokio::time::timeout(JOIN_TIMEOUT, all).await.is_err() {
+        if tokio::time::timeout(limit, all).await.is_err() {
             warn!("A Vector task did not end in time, so it is aborted");
             for task in tasks {
                 task.abort();
@@ -1001,10 +1006,9 @@ mod tests {
         shutdown.cancel();
     }
 
-    /// A native push lands on the topic of the instance its key names, and on
-    /// the listener's own topic for any other key, so a sender picks no topic.
+    /// A native push lands on the topic of the listener it arrives on.
     #[tokio::test]
-    async fn a_native_push_lands_on_a_configured_topic_whatever_its_key() {
+    async fn a_native_push_lands_on_its_listeners_topic_whatever_its_key() {
         use scalo::transport::TransportSender;
 
         let output = memory_output();
@@ -1022,7 +1026,9 @@ mod tests {
         let addresses = manager.start().await.expect("start");
 
         for (listener, key, topic) in [
-            (0, "firewall", "firewall_land"),
+            (0, "firewall", "syslog_land"),
+            (0, "syslog-collector", "syslog_land"),
+            (1, "syslog-collector", "firewall_land"),
             (0, "audit_land", "syslog_land"),
             (0, "", "syslog_land"),
             (1, "syslog_land", "firewall_land"),
@@ -1226,6 +1232,42 @@ esac
         let manager =
             VectorManager::new(config, state, metrics, shutdown.clone()).with_runtime(runtime);
         (manager, shutdown)
+    }
+
+    #[tokio::test]
+    async fn a_container_that_ignores_the_stop_is_killed_before_its_config_goes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = crate::extractor::fake_runtime::write(
+            dir.path(),
+            r#"cd "$(dirname "$0")"
+case "$1" in
+  run)
+    for arg in "$@"; do
+      case "$arg" in *:/etc/vector/dfe-fetcher/*) echo "${arg%%:*}" > mounted ;; esac
+    done
+    echo $$ > pid
+    echo run >> log
+    exec sleep 60 ;;
+  kill) if [ -f "$(cat mounted)" ]; then echo "kill with its config" >> log; fi; kill "$(cat pid)" ;;
+esac
+"#,
+        );
+        let output = memory_output();
+        let (state, metrics) = pipeline_over(&output);
+        let mut config = receiver_config(true);
+        config.instances = vec![crate::config::VectorInstance {
+            vector_config: Some("[sources.in]\ntype = \"demo_logs\"\n".into()),
+            ..managed("deaf")
+        }];
+        let manager = VectorManager::new(config, state, metrics, CancellationToken::new())
+            .with_runtime(runtime)
+            .with_kill_after(Duration::from_millis(100));
+        manager.start().await.expect("start");
+        calls(dir.path(), 1).await;
+
+        manager.stop().await.expect("stop");
+
+        assert_eq!(calls(dir.path(), 1).await, ["run", "kill with its config"]);
     }
 
     /// What the runtime was asked for, once it was asked `calls` times.
@@ -1546,8 +1588,7 @@ esac
         let receiver = VectorReceiver {
             sink: ExtractorSink::new(state, Arc::clone(&metrics)),
             metrics: Arc::clone(&metrics),
-            default_topic: "vector_land".into(),
-            topic_map: HashMap::new(),
+            topic: "vector_land".into(),
         };
         let transport = Arc::new(transport);
         let stopped = async {
@@ -1602,8 +1643,7 @@ esac
         let receiver = VectorReceiver {
             sink: ExtractorSink::new(state, Arc::clone(&metrics)),
             metrics: Arc::clone(&metrics),
-            default_topic: "vector_land".into(),
-            topic_map: HashMap::new(),
+            topic: "vector_land".into(),
         };
         let transport = Arc::new(transport);
         let stopped = async {

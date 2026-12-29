@@ -23,8 +23,8 @@ exactly one of two endpoints per connection:
 A service-config `include` selects `web`, `git`, or `all` event classes, and any other value is read as `all`.
 Every request has `Accept: application/vnd.github+json` and the
 `X-GitHub-Api-Version` header the profile pins. Authentication is a bearer token
-(classic Personal Access Token, fine-grained PAT, or a GitHub App
-installation token). The audit-log API needs GitHub
+(classic Personal Access Token, or for the organisation endpoint a
+fine-grained PAT or a GitHub App installation token). The audit-log API needs GitHub
 Enterprise Cloud - both the org-level and enterprise-level endpoints require
 your organisation to be part of an Enterprise Cloud plan.
 
@@ -43,10 +43,10 @@ ends the tick, and a tick that fails doesn't advance the fetch window.
 - Ability to create a token (or register a GitHub App) for a dedicated
   service identity.
 - A note on token types: the classic PAT path (`read:audit_log`) is the
-  reliable, documented path for both endpoints. Fine-grained PAT and
-  GitHub App support for the audit-log list endpoint exists but has been
-  inconsistent in practice - prefer a classic PAT unless your org policy
-  blocks them. Fine-grained PATs are NOT supported for the audit-log
+  reliable, documented path for both endpoints, and the enterprise endpoint
+  takes a classic PAT only. Fine-grained PAT and GitHub App support for the
+  organisation audit-log endpoint exists but has been inconsistent - prefer a
+  classic PAT unless your org policy blocks them. Fine-grained PATs are NOT supported for the audit-log
   streaming endpoints (dfe-fetcher doesn't use those. It uses the list
   endpoint).
 
@@ -56,13 +56,11 @@ ends the tick, and a tick that fails doesn't advance the fetch window.
 | --- | --- | --- | --- |
 | `audit_log` (org) | `GET /orgs/{org}/audit-log` | Classic PAT scope `read:audit_log` | Reliable path. Token owner must be able to read the org audit log |
 | `audit_log` (org) | `GET /orgs/{org}/audit-log` | Fine-grained / GitHub App: org `Administration: Read` | Supported but historically flaky. Verify with the `X-Accepted-GitHub-Permissions` response header |
-| `audit_log` (enterprise) | `GET /enterprises/{enterprise}/audit-log` | Classic PAT scope `read:audit_log` | Token owner must be an enterprise admin |
-| `audit_log` (enterprise) | `GET /enterprises/{enterprise}/audit-log` | Fine-grained / GitHub App: enterprise `Enterprise administration: Read` | Alternative to classic PAT |
+| `audit_log` (enterprise) | `GET /enterprises/{enterprise}/audit-log` | Classic PAT scope `read:audit_log` | Classic PAT only. Token owner must be an enterprise admin |
 
 All access is read-only. There is no GitHub OAuth scope literally named
-`read:enterprise` for this endpoint - enterprise access uses the same
-`read:audit_log` scope (classic) or the `Enterprise administration: Read`
-permission (fine-grained / App).
+`read:enterprise` for this endpoint - the enterprise endpoint takes a classic
+PAT only, with the same `read:audit_log` scope.
 
 ## Source-Side Setup
 
@@ -94,8 +92,7 @@ permission (fine-grained / App).
 2. Set **Resource owner** to the target organisation (fine-grained tokens
    max out at 366 days, and non-expiring is not allowed).
 3. Under **Organization permissions**, set **Administration** to
-   **Read-only** (enterprise endpoint: set **Enterprise administration** to
-   Read). Grant nothing else.
+   **Read-only**. Grant nothing else.
 4. **Generate token**. If the org needs approval, the token stays pending
    (and can read public data and nothing else) until an org owner approves it under the
    org's **Settings -> Personal access tokens -> Pending requests**.
@@ -104,15 +101,13 @@ permission (fine-grained / App).
 
 ### Option C - GitHub App installation token
 
-Register an App (org or enterprise **Settings -> Developer settings ->
-GitHub Apps**) with the `Administration: Read` (org) or `Enterprise
-administration: Read` permission, install it on the org/enterprise, and have
+Register an App (org **Settings -> Developer settings -> GitHub Apps**) with
+the `Administration: Read` permission, install it on the org, and have
 dfe-fetcher's caller supply the short-lived installation token as `token`.
 The fetcher reads `token` once and holds it until the source is rebuilt or
 the process restarts, and it doesn't renew an installation token. Once the
 token expires every tick fails until a fresh one arrives through a changed
-config or a restart. Use a classic or fine-grained PAT for a fetcher that runs
-unattended.
+config or a restart. Use a PAT for a fetcher that runs unattended.
 
 ## dfe-fetcher Configuration
 
@@ -129,16 +124,16 @@ sources:
         config:
           include: "all"            # all | web | git
     topic: "github"
-    # filter: 'action != "git.clone"'   # CEL, hot-reloaded
+    # filter: 'action != "git.clone"'   # CEL, hot-reloaded. A filtered record is gone, and so is one without the field
 ```
 
 Pattern is `DFE_FETCHER_SOURCES__GITHUB__<FIELD>` (double underscores).
 
 ```bash
-DFE_FETCHER_SOURCES__GITHUB__ENABLED="true"
-DFE_FETCHER_SOURCES__GITHUB__ORG="your-github-org"
-# or: DFE_FETCHER_SOURCES__GITHUB__ENTERPRISE="your-enterprise-slug"
-DFE_FETCHER_SOURCES__GITHUB__TOKEN="ghp_your_token_here"
+export DFE_FETCHER_SOURCES__GITHUB__ENABLED="true"
+export DFE_FETCHER_SOURCES__GITHUB__ORG="your-github-org"
+# or: export DFE_FETCHER_SOURCES__GITHUB__ENTERPRISE="your-enterprise-slug"
+export DFE_FETCHER_SOURCES__GITHUB__TOKEN="ghp_your_token_here"
 ```
 
 Keep the token out of the config file with `credential_secret`, which
@@ -162,7 +157,8 @@ sources:
 - Health check. The profile's probe calls `GET /user` with the token, and a
   2xx means the token authenticates and `api.github.com` is reachable. Note
   this proves the token is valid, not that it has audit-log
-  permission.
+  permission. `GET /user` doesn't accept a GitHub App installation token, so
+  the probe fails with one.
 - e2e smoke test. `crates/fetcher/tests/e2e/smoke_remote.rs` has `#[ignore]`-gated live tests. Export credentials, or put them in `.env-cloud` or `.env` at the repo root (both are loaded over the environment, `.env` last), then run:
 
   ```bash

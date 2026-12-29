@@ -49,8 +49,8 @@ sources:
   aws:
     enabled: false
     # region may be a literal value, env:VAR_NAME, or vault:<mount>/data/<path>:<key>.
-    # A vault: spec names the KV v2 mount followed by a literal `data` segment;
-    # without `data` the whole path is read under the default `secret` mount.
+    # A vault: spec's first segment is the KV v2 mount, and a `data` segment after
+    # it is optional. A path with no `/` is read under the default `secret` mount.
     region: "us-east-1"
     # access_key_id: ""         # Prefer credential_secret in production
     # secret_access_key: ""
@@ -73,7 +73,7 @@ sources:
       #   config:
       #     max_results: 100   # per-page, max 100
     topic: "aws"
-    # filter: 'eventName != "ConsoleLogin"'  # hot-reloaded
+    # filter: 'eventName != "ConsoleLogin"'  # hot-reloaded. A filtered record is gone, and so is one without the field
     #
     # Multi-endpoint (GA 2.2): ONE type per pod, MANY connections. The fields
     # above (region/credentials) define a single implicit connection. To poll
@@ -120,7 +120,7 @@ sources:
       #       | where EventID == 4625
       #       | project TimeGenerated, Account, IpAddress, FailureReason
     topic: "azure"
-    # filter: 'level == "Critical" || level == "Error"'  # hot-reloaded
+    # filter: 'level == "Critical" || level == "Error"'  # hot-reloaded. A filtered record is gone, and so is one without the field
 
   m365:
     enabled: false
@@ -137,14 +137,13 @@ sources:
       # Audit.Exchange, Audit.SharePoint, DLP.All). Use service config
       # `content_types: [...]` to opt out of specific feeds.
       - name: audit_log
-      # Office Mgmt API Audit.Exchange (per-message audit, not aggregate counts).
-      - name: exchange_audit
-      # Office Mgmt API DLP.All (raw DLP rule-match events).
-      - name: dlp
+      # One of those feeds alone. Beside audit_log its records land twice.
+      # - name: exchange_audit   # Audit.Exchange, per-message audit
+      # - name: dlp              # DLP.All, raw DLP rule-match events
       # Microsoft Graph security/alerts_v2 (requires SecurityAlert.Read.All).
       - name: alerts
     topic: "m365"
-    # filter: 'Workload != "Exchange"'  # hot-reloaded
+    # filter: 'Workload != "Exchange"'  # hot-reloaded. A filtered record is gone, and so is one without the field
 
   github:
     enabled: false
@@ -162,7 +161,7 @@ sources:
         config:
           include: "all"        # all | web | git
     topic: "github"
-    # filter: 'action != "git.clone"'  # hot-reloaded
+    # filter: 'action != "git.clone"'  # hot-reloaded. A filtered record is gone, and so is one without the field
 
   okta:
     enabled: false
@@ -178,7 +177,7 @@ sources:
         #   filter: 'eventType eq "user.session.start"'   # OData filter
         #   limit: 100                                    # per-page, max 1000
     topic: "okta"
-    # filter: 'eventType != "user.session.access_token"'  # hot-reloaded
+    # filter: 'eventType != "user.session.access_token"'  # hot-reloaded. A filtered record is gone, and so is one without the field
 
   cloudflare:
     enabled: false
@@ -193,7 +192,7 @@ sources:
         #   action_type: "login"             # filter by action category
         #   per_page: 100                    # default 100, max 1000
     topic: "cloudflare"
-    # filter: 'action.type != "view"'  # hot-reloaded
+    # filter: 'action.type != "view"'  # hot-reloaded. A filtered record is gone, and so is one without the field
 
   onepassword:
     enabled: false
@@ -209,7 +208,7 @@ sources:
       - name: item_usages         # /api/v2/itemusages
       - name: audit_events        # /api/v2/auditevents
     topic: "onepassword"
-    # filter: 'category != "miss"'  # hot-reloaded
+    # filter: 'category != "miss"'  # hot-reloaded, for a block that lists `signin_attempts` alone: item usages and audit events have no `category`, so it drops them all
 
   crowdstrike:
     enabled: false
@@ -229,7 +228,7 @@ sources:
         #   limit: 100                 # query page size, max 1000
         #   filter: "severity:>=70"    # extra Falcon Query Language clause
     topic: "crowdstrike"
-    # filter: 'severity >= 70'  # hot-reloaded
+    # filter: 'severity >= 70'  # hot-reloaded. A filtered record is gone, and so is one without the field
 
   slack:
     enabled: false
@@ -243,10 +242,10 @@ sources:
         # Optional service-side filters:
         # config:
         #   action: "user_login"          # specific action
-        #   entity: "user"                # specific entity type
+        #   entity: "W123AB456"           # ID of the user, channel, file, app or workspace acted on
         #   limit: 200                    # per-page, max 1000
     topic: "slack"
-    # filter: 'action != "user_login"'  # hot-reloaded
+    # filter: 'action != "user_login"'  # hot-reloaded. A filtered record is gone, and so is one without the field
 
   bitwarden:
     enabled: false
@@ -260,7 +259,7 @@ sources:
     services:
       - name: events
     topic: "bitwarden"
-    # filter: 'type < 1500'  # hot-reloaded
+    # filter: 'type < 1500'  # hot-reloaded. A filtered record is gone, and so is one without the field
 
   duo:
     enabled: false
@@ -275,7 +274,7 @@ sources:
         # config:
         #   limit: 100                # per-page, max 1000
     topic: "duo"
-    # filter: 'result == "FRAUD"'  # hot-reloaded
+    # filter: 'result == "FRAUD"'  # hot-reloaded. A filtered record is gone, and so is one without the field
 
   # ---------------------------------------------------------------------------
   # Public-registry supply-chain audit (no auth required, free public APIs).
@@ -290,7 +289,7 @@ sources:
     #   - "hyperi-ci"
     # api_url_override: "https://pypi.org"  # default
     topic: "pypi"
-    # filter: 'info.yanked != false'  # hot-reloaded
+    # filter: 'info.yanked != false'  # hot-reloaded. A filtered record is gone, and so is one without the field
 
   crates_io:
     enabled: false
@@ -300,7 +299,7 @@ sources:
     #   - "dfe-fetcher"
     # api_url_override: "https://crates.io"  # default
     topic: "crates_io"
-    # filter: 'yanked == true'  # yanked versions, drops the crate rows too
+    # filter: 'yanked == true'  # yanked versions, drops the crate rows too. A filtered record is gone, and so is one without the field
 
   go_modules:
     enabled: false
@@ -308,7 +307,7 @@ sources:
     #   - "github.com/hyperi-io/some-go-tool"
     # api_url_override: "https://proxy.golang.org"  # default
     topic: "go_modules"
-    # filter: 'versions.size() > 0'  # hot-reloaded
+    # filter: 'versions.size() > 0'  # hot-reloaded. A filtered record is gone, and so is one without the field
 
   # ---------------------------------------------------------------------------
   # Google Workspace Reports API
@@ -343,7 +342,7 @@ sources:
       #   config:
       #     event_name: "call_ended"
     topic: "google_workspace"
-    # filter: 'id.applicationName == "login"'  # hot-reloaded
+    # filter: 'id.applicationName == "login"'  # hot-reloaded. A filtered record is gone, and so is one without the field
 
   # ---------------------------------------------------------------------------
   # GCP Pub/Sub pull
@@ -368,7 +367,7 @@ sources:
       #   max_messages: 1000           # default; REST cap is 1000
       #   return_immediately: true     # default; single-shot per tick
     topic: "gcp_pubsub"
-    # filter: '_dfe_fetcher_pubsub.subscription.contains("audit")'  # hot-reloaded
+    # filter: '_dfe_fetcher_pubsub.subscription.contains("audit")'  # hot-reloaded. A filtered record is gone, and so is one without the field
 
   # ---------------------------------------------------------------------------
   # Object-store source (S3 and S3-compatible stores)
@@ -383,7 +382,7 @@ sources:
   object_store:
     enabled: false
     topic: "object_store"
-    # filter: '_dfe_fetcher_object.bucket == "aws-waf-logs-example"'
+    # filter: '_dfe_fetcher_object.bucket == "aws-waf-logs-example"'  # hot-reloaded. A filtered record is gone, and so is one without the field
     backends: []
       # --- S3 example ---
       # - provider: s3
@@ -444,7 +443,7 @@ sources:
     # # private_key: "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
     #
     # --- OR client-credentials auth ---
-    # client_secret: "env:SALESFORCE_CLIENT_SECRET"
+    # client_secret: "env:SALESFORCE_CLIENT_SECRET"    # needs login_url set to your My Domain URL
     # # credential_secret: "vault:kv/data/salesforce:client_secret"
     #
     # instance_url_override: "https://mydomain.my.salesforce.com"  # testing / custom domain
@@ -456,7 +455,6 @@ sources:
       #     interval: "Daily"          # or "Hourly"
       #     event_types: ["Login", "Logout", "ApiTotalUsage", "ReportExport"]
     topic: "salesforce"
-    # filter: 'EventType == "Login"'   # hot-reloaded
 
   gcp:
     enabled: false
@@ -483,7 +481,7 @@ sources:
       - name: scc
       - name: cloud_logging
     topic: "gcp"
-    # filter: 'severity != "INFO"'  # hot-reloaded
+    # filter: 'severity != "INFO"'  # hot-reloaded. A filtered record is gone, and so is one without the field
 
   # ---------------------------------------------------------------------------
   # Declarative REST sources (the source framework)
@@ -501,7 +499,7 @@ sources:
   # credential field for it, fails validation with its field path.
   #
   # Shipped profiles (see crates/fetcher/profiles/): aws, azure, bitwarden,
-  # cloudflare, crates_io, crowdstrike, duo, gcp, gcp_pubsub, github,
+  # cloudflare, crates_io, crowdstrike, datadog, duo, gcp, gcp_pubsub, github,
   # go_modules, google_workspace, m365, object_store, okta, onepassword,
   # pypi, runzero, s4hana, salesforce, slack. Every typed block above with one of
   # those names is the same profile behind its typed config: each block maps
@@ -529,7 +527,7 @@ sources:
       topic: "runzero"                  # stores land on runzero-assets, runzero-services, ...
       # topic_per_dump_unit: false      # stores land on runzero instead, sharing its table
       interval_secs: 3600
-      # filter: 'record.alive == true'  # CEL over the enveloped row; hot-reloaded
+      # filter: 'record.alive == true'  # CEL over the enveloped row; hot-reloaded. A filtered record is gone, and so is one without the field
       # autoparse: { enabled: true }    # parse a `lines` or `ndjson` unit's lines a format detects into their fields
       auth:
         mode: bearer
@@ -677,11 +675,10 @@ accumulate:
                                    # with max_rows
 
 # A framework row longer than `max_record_bytes` is replaced by an oversize
-# stub (so a dump's row count still reconciles) and a copy cut at
-# `max_dlq_bytes` goes to the dead-letter queue.
+# stub (so a dump's row count still reconciles) and the row goes whole to the
+# dead-letter queue.
 oversize:
   max_record_bytes: 921600
-  max_dlq_bytes: 65536
 
 # The memory-pressure brake: when the memory guard crosses `pause_above` a
 # framework source stops polling its provider and flushes what it holds, and
@@ -690,6 +687,15 @@ self_regulation:
   enabled: true
   pause_above: 0.80
   resume_below: 0.65
+  max_hold_secs: 30
+
+# The TLS every REST source polls with, scalo's client section. With only the
+# stock OS roots and no `exception` named, `cnsa2` takes `public-rest` as well.
+# rest_client:
+#   tls:
+#     profile: cnsa2
+#     trust: native
+#     ca_paths: []
 
 # =============================================================================
 # External Extractors -- HOT-RELOADED: a changed one is stopped and replaced
@@ -820,15 +826,17 @@ extractors:
 ingest:
   enabled: false
   bind_address: "0.0.0.0:8080"
+  # A body of several objects that needs over 5/8 of the memory limit to split
+  # is answered 413 whatever its size.
   max_body_size: 10485760     # 10MB
   # auth_token: "vault:kv/data/dfe:ingest_token"
   # Enabled with no auth_token refuses to start. Set this to run the listener
   # open, where anything that can reach the port can write to any topic.
   allow_unauthenticated: false
-  # On (the default), a POST is answered 200 only once its record reaches the
-  # outputs or the DLQ confirms it, and 503 with Retry-After otherwise so the
-  # client re-sends. Off, a POST is answered 200 at once and a failed delivery
-  # or a crash loses it.
+  # On (the default), a POST is answered 200 once its record reaches the outputs,
+  # the DLQ confirms it, or it is dropped and counted, and 503 with Retry-After
+  # otherwise so the client re-sends. Off, a POST is answered 200 at once and a
+  # failed delivery or a crash loses it.
   acknowledgements:
     enabled: true
 
@@ -887,9 +895,12 @@ kafka:
   tls:
     enabled: false
     trust: bundle                       # native adds ca_paths to the OS store, bundle trusts them alone
-    ca_paths: ["/etc/ssl/kafka-ca.crt"]
+    # ca_paths: ["/etc/ssl/kafka-ca.crt"]
     # client_cert_path: "/etc/ssl/kafka-client.crt"  # mutual TLS, with client_key_path
     # client_key_path: "/etc/ssl/kafka-client.key"
+  # Production refuses plaintext and sasl_plaintext unless this is true, and
+  # SASL PLAIN needs TLS either way.
+  # allow_insecure_transport: false
   # Every producer field is unset by default, so the producer runs on scalo's
   # settings. Set one only to override scalo for that property.
   # producer:
@@ -919,20 +930,28 @@ memory:
 # =============================================================================
 # Records that cannot be delivered are routed to the DLQ for later replay. A
 # BACKPRESSURED destination is not a delivery failure and never comes here: the
-# batch is held instead. `kafka_only` is refused when the output has no bus, so
-# a deployment on the direct transport runs with the DLQ off.
+# batch is held instead. An output with no bus dead-letters to the file backend,
+# and `kafka_only` is refused there.
 # File-only mode writes DLQ entries to local disk as JSON lines.
-# Values below are the DEFAULTS scalo applies when the key is absent, except
-# `enabled`, which this file turns off. An unparseable value here is FATAL at
-# boot, so `rotation` takes only the two variants named.
+# Values below are the DEFAULTS, except `enabled`, which this file turns off. A
+# `dlq:` block keeps this app's path, topic and routing for what it leaves out.
+# An unparseable value here is FATAL at boot, so `rotation` takes only the two
+# variants named.
 dlq:
   enabled: false                  # scalo's own default is true
   # mode: cascade                 # cascade (default), file_only, fan_out, kafka_only
+  # max_queued_bytes: 67108864    # entry bytes that wait before the queue is full
+  # Unset, only Kafka's copy of a payload is cut, to 512 KiB or lower. A set
+  # max_payload_bytes cuts it on every backend.
   # file:
   #   path: "/var/spool/dfe/dlq"
   #   rotation: hourly             # hourly (default) or daily -- nothing else
   #   max_age_days: 30
-  #   compress_rotated: true
+  #   compress_rotated: {codec: gzip}
+  #   # Unset, the files take 1 GiB in all, or twice max_bytes where that is
+  #   # more, and the oldest rotated ones are deleted first. Setting both
+  #   # max_bytes and max_files makes those the limit instead.
+  #   max_total_bytes: 1073741824
 
 # =============================================================================
 # Metrics -- REQUIRES RESTART
@@ -1030,7 +1049,6 @@ scaling:
 #       interval_secs: 3600
 #       topic: "inventory"              # dump units land on inventory-hosts, a tail on inventory
 #       topic_per_dump_unit: true       # false lands the dump units on inventory too
-#       filter: 'record.alive == true'  # optional CEL over the enveloped row, hot-reloaded
 #       batch:
 #         max_rows: 5000                # rows per block the cursor fetches
 #         max_bytes: 4194304            # transit-buffer bytes per block, for odbc and hana
@@ -1110,10 +1128,12 @@ scaling:
 # `<topic>-<unit>` (begin / row / end, rebuilt by `snapshot_id`); a tick with
 # no new file emits nothing. The done marker is the file's change time,
 # committed only after the file's last batch is acknowledged, so a file that
-# is rewritten in place is read again and a file dropped in by rename is
-# never skipped. A `tail` unit follows its files through rotation and
-# truncation, lands each line on `<topic>` with no envelope, and commits its
-# byte offsets after the acks; it needs the binary built with `file-tail`
+# is rewritten in place is read again and one renamed into the folder is not
+# skipped. Move files in, not whole folders: a moved folder's files keep their
+# change times, so the older ones are never read. A tick fails while a folder a
+# glob starts in is absent. A `tail` unit follows its files through rotation
+# and truncation, lands each line on `<topic>` with no envelope, and commits
+# its byte offsets after the acks; it needs the binary built with `file-tail`
 # and is refused at load otherwise. A dump is gzip-inflated by magic
 # whatever the file is called.
 #
@@ -1124,7 +1144,6 @@ scaling:
 #       interval_secs: 300
 #       topic: "exports"                # dump units land on exports-assets, a tail on exports
 #       topic_per_dump_unit: true       # false lands the dump units on exports too
-#       filter: 'record.alive == true'  # optional CEL over the enveloped row, hot-reloaded
 #       autoparse: { enabled: false }   # true lands a tail line or NDJSON dump line a format detects as its fields
 #       # autoparse: { enabled: true, candidates: [cef, syslog] }   # detect these formats only
 #       units:
@@ -1145,6 +1164,8 @@ scaling:
 #             glob_minimum_cooldown_ms: 1000
 #             rotate_wait_secs: 30      # a rotated file keeps being read this long after it leaves the glob
 #             max_tick_secs: 30         # a tick ends by then so its lines can be committed while the files grow
+#             # checksum knows a file by its first `lines` lines (at most `bytes`), so two files that open
+#             # the same count as one. device_and_inode tells them apart.
 #             fingerprint: { strategy: checksum, bytes: 256, lines: 1, ignored_header_bytes: 0 }   # checksum | device_and_inode
 #             data_dir: "/var/lib/dfe-fetcher/tail/logs"   # the checkpoint file; durable storage. Unset: <cursor.directory>/<instance_id>.<id>.<unit>.tail
 #       accumulate: { max_rows: 1000, max_bytes: 8388608, window_ms: 1000, in_flight: 1000 }   # optional; replaces the deployment's whole, a key left out takes the default

@@ -41,13 +41,14 @@ use dfe_fetcher_core::rules::splice_fields;
 use dfe_fetcher_core::{Mark, Row, RowSource, RowStream, SourceMaturity, TickCtx, UnitSpec};
 
 use crate::auth::AuthMode;
+use crate::decode::pick::Wanted;
 use crate::decode::{ByteStream, Decoder, RowBytes, collect_page};
 use crate::hooks::RowBuilder;
 use crate::hooks::s3_list::{CONTINUATION_PARAM, ListingPages};
 use crate::hooks::s3_uploads::{
     Horizon, UPLOADS_PARAM, UPLOADS_UNAVAILABLE, UploadsAnswer, UploadsMarker,
 };
-use crate::page::{Inject, PageMeta, PageState, Pager};
+use crate::page::{Inject, PageMeta, PageState, Pager, shown_url};
 use crate::profile::bound::{
     BoundEndpoint, BoundLookup, BoundProfile, BoundRequest, KeySource, bind,
 };
@@ -68,6 +69,8 @@ pub struct RestShape {
     maturity: SourceMaturity,
     /// The once-per-unit warnings already logged.
     warned: Mutex<HashSet<String>>,
+    /// The horizon of each lister unit's last listing.
+    horizons: Mutex<BTreeMap<String, chrono::DateTime<chrono::Utc>>>,
 }
 
 /// The settle window of a lister unit whose profile sets no `settle_secs`:
@@ -164,6 +167,7 @@ impl RestShape {
             executor,
             maturity,
             warned: Mutex::new(HashSet::new()),
+            horizons: Mutex::default(),
         }
     }
 
@@ -209,7 +213,7 @@ impl RestShape {
     ) -> Result<reqwest::Url> {
         let joined = join_url(base_url, path.render(ctx)?);
         let mut url = reqwest::Url::parse(&joined)
-            .map_err(|e| Error::Config(format!("request URL `{}`: {e}", quoted(&joined))))?;
+            .map_err(|e| Error::Config(format!("request URL `{}`: {e}", shown_url(&joined))))?;
         {
             let mut pairs = url.query_pairs_mut();
             for (name, value) in query.render(ctx)? {
@@ -282,15 +286,17 @@ impl RestShape {
         let page = collect_page(stream, crate::profile::DEFAULT_MAX_PAGE_BYTES).await?;
         let value = serde_json::from_slice::<Value>(&page)
             .map_err(|e| Error::Decode(format!("probe body is not JSON: {e}")))?;
-        self.check_failure(predicate, &value, &response_headers)
+        self.check_failure(predicate, &value, None, &response_headers)
     }
 
     /// Evaluate a `fail_when` predicate over a 2xx body; true is the
-    /// provider's failure, reported with the text at `error.at`.
+    /// provider's failure, reported with the text at `error.at`, else the
+    /// whole body: `page` is its bytes when `value` holds only parts of it.
     fn check_failure(
         &self,
         predicate: &crate::profile::Predicate,
         value: &Value,
+        page: Option<&[u8]>,
         headers: &HeaderMap,
     ) -> Result<()> {
         let mut check = TemplateCtx::new();
@@ -304,7 +310,13 @@ impl RestShape {
             .error_at
             .as_deref()
             .and_then(|p| value.pointer(p))
-            .map_or_else(|| value.to_string(), ToString::to_string);
+            .map_or_else(
+                || {
+                    page.and_then(|page| serde_json::from_slice::<Value>(page).ok())
+                        .map_or_else(|| value.to_string(), |whole| whole.to_string())
+                },
+                ToString::to_string,
+            );
         Err(Error::Source(format!(
             "provider reported failure in a 2xx page: {}",
             text.chars().take(512).collect::<String>()
@@ -323,7 +335,7 @@ impl RestShape {
     ) -> Result<(reqwest::Url, HeaderMap, Option<Value>)> {
         let mut url = if let Some(next) = &state.next_url {
             reqwest::Url::parse(next)
-                .map_err(|e| Error::Source(format!("next page URL `{}`: {e}", quoted(next))))?
+                .map_err(|e| Error::Source(format!("next page URL `{}`: {e}", shown_url(next))))?
         } else {
             Self::request_url(base_url, &request.path, &request.query, ctx)?
         };
@@ -562,10 +574,9 @@ impl RestShape {
                     );
                 }
                 let settle = i64::try_from(settle).unwrap_or(i64::MAX);
-                Ok(
-                    asked
-                        - chrono::TimeDelta::try_seconds(settle).unwrap_or(chrono::TimeDelta::MAX),
-                )
+                Ok(chrono::TimeDelta::try_seconds(settle)
+                    .and_then(|settle| asked.checked_sub_signed(settle))
+                    .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC))
             }
         }
     }
@@ -596,6 +607,10 @@ impl RestShape {
         let max_items = endpoint.lookup.as_ref().and_then(|l| l.max_items);
         let listing = async {
             let horizon = self.listing_horizon(endpoint, ctx, &mut pages).await?;
+            self.horizons
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(endpoint.unit.name.to_string(), horizon);
             lister
                 .list(
                     &endpoint.unit.name,
@@ -660,26 +675,28 @@ impl RestShape {
         let response_headers = response.headers().clone();
         let stream = body_stream(response, bytes);
 
-        let needs_tree = stage.pager.reads_body() || stage.fail_when.is_some();
-        let (rows, tree): (RowBytes<'a>, Option<Value>) =
-            if stage.decoder.is_page_bounded() || needs_tree || stage.whole {
+        let reads_body = stage.pager.reads_body() || stage.fail_when.is_some();
+        let (rows, read): (RowBytes<'a>, Option<Value>) =
+            if stage.decoder.is_page_bounded() || reads_body || stage.whole {
                 let body =
                     collect_page(stage.decoder.inflate(stream), endpoint.max_page_bytes).await?;
-                let tree = if needs_tree {
+                let read = if reads_body {
                     Some(
-                        serde_json::from_slice::<Value>(&body)
+                        stage
+                            .wanted(self.bound.error_at.as_deref())
+                            .read(&body)
                             .map_err(|e| Error::Decode(format!("page body is not JSON: {e}")))?,
                     )
                 } else {
                     None
                 };
-                if let (Some(predicate), Some(value)) = (stage.fail_when, &tree) {
-                    self.check_failure(predicate, value, &response_headers)?;
+                if let (Some(predicate), Some(value)) = (stage.fail_when, &read) {
+                    self.check_failure(predicate, value, Some(&body), &response_headers)?;
                 }
                 let framed = stage.decoder.frame_page_with(&body, stage.autoparse)?;
                 (
                     futures::stream::iter(framed.into_iter().map(Ok)).boxed(),
-                    tree,
+                    read,
                 )
             } else {
                 (
@@ -699,7 +716,7 @@ impl RestShape {
             state: page.clone(),
             headers: response_headers,
             count: 0,
-            body: tree,
+            body: read,
             ignored: false,
             capped: false,
             url: None,
@@ -904,6 +921,19 @@ impl<'a> Stage<'a> {
             whole: false,
         }
     }
+
+    /// The parts of a page body its pager, `fail_when` and the error text read.
+    fn wanted(&self, error_at: Option<&str>) -> Wanted {
+        let mut wanted = Wanted::nothing();
+        self.pager.want(&mut wanted);
+        if let Some(predicate) = self.fail_when {
+            wanted.predicate(predicate);
+            if let Some(pointer) = error_at {
+                wanted.pointer(pointer);
+            }
+        }
+        wanted
+    }
 }
 
 /// `path` as a whole URL: one that already is stands, anything else is appended to `base_url`.
@@ -982,6 +1012,7 @@ struct Page<'a> {
     state: PageState,
     headers: HeaderMap,
     count: usize,
+    /// The parts of the body the pager reads.
     body: Option<Value>,
     /// The provider answered a status the request ignores: no rows, no next page.
     ignored: bool,
@@ -1827,6 +1858,26 @@ impl RowSource for RestShape {
             .overlap
             .as_ref()
             .map_or(std::time::Duration::ZERO, |overlap| overlap.0)
+    }
+
+    /// A lister with no `key` and `position` keeps no checkpoint, so it lists
+    /// from the window's start every tick.
+    fn reads_window(&self, unit: &UnitSpec) -> bool {
+        self.bound.endpoint(&unit.name).is_none_or(|endpoint| {
+            let marked = endpoint
+                .lookup
+                .as_ref()
+                .is_some_and(|lookup| lookup.item_mark.is_some());
+            endpoint.windowed || (endpoint.lister.is_some() && !marked)
+        })
+    }
+
+    fn held_from(&self, unit: &UnitSpec) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.horizons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&*unit.name)
+            .copied()
     }
 
     fn window_retention(&self, unit: &UnitSpec) -> Option<std::time::Duration> {

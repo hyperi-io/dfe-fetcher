@@ -115,7 +115,7 @@ The shipped image has no Docker or podman client, so a container extractor or a 
 
 The release binary on a host needs no derived image but its user must reach the daemon. A Vector sidecar needs no client.
 
-A container extractor runs its tool in Docker or podman. A scheduled one runs every `interval_secs`, and a run longer than that is followed at once by the next. A continuous one starts at once and is restarted after it exits.
+A scheduled container extractor runs every `interval_secs`, and a run longer than that is followed at once by the next. A continuous one starts at once and is restarted after it exits.
 
 ```mermaid
 ---
@@ -151,6 +151,8 @@ stateDiagram-v2
 ```
 
 *Figure 2. L4 Detail -- Container extractor lifecycle.* Up: [L4 Detail -- Extractors](extractors.md). Down: L4 Detail -- Container extractor stop, below.
+
+Only the restart limit or a stop ends a continuous container.
 
 ```mermaid
 ---
@@ -196,31 +198,37 @@ Each line or body reaches the sink as it came, except that a Vector push's event
 
 ## Interfaces
 
-The ingest server needs `ingest.auth_token`, and every `/ingest` call carries `Authorization: Bearer <token>`. With no token it won't start unless `ingest.allow_unauthenticated: true` is set. `/livez` and `/readyz` are exempt. `/ingest/{source}/{topic}` takes its topic from the URL, so an open listener lets anything that reaches the port write to any topic. A rejected token is counted in `auth_failures_total{reason}`. With a token set, rejected and accepted requests each log at most one line in 10 s with the sender's address. An open listener logs neither.
+The ingest server needs `ingest.auth_token`, and every `/ingest` call carries `Authorization: Bearer <token>`. With no token it won't start unless `ingest.allow_unauthenticated: true` is set. `/livez` and `/readyz` are exempt. `/ingest/{source}/{topic}` takes its topic from the URL, so an open listener lets anything that reaches the port write to any topic. A rejected token is counted in `auth_failures_total{reason}`. With a token set, accepted requests log at most one line in 10 s, and rejected ones at most one for each reason, with the sender's address. An open listener logs neither.
 
-The ingest server checks the token, then reads the whole body into memory before it delivers it. `ingest.max_body_size` (10 MiB) bounds one body and no budget covers them all. Set it to your largest record and give the listener a token.
+The ingest server checks the token and that the fetcher is ready, then reads the whole body into memory. `ingest.max_body_size` (10 MiB) bounds one body, so set it to your largest record and give the listener a token.
 
-The Vector receiver speaks cleartext gRPC unless `extractors.vector.listen_tls` is set, so a proxy in front of it must speak h2c. In production (`APP_ENV=production`) a cleartext listener off loopback is rejected at load unless `extractors.vector.allow_insecure_transport` is `true`, for traffic a mesh or a TLS proxy already protects. Both keys cover every Vector listener.
+A body of several JSON objects goes out as one record per object, and the memory for that is reserved before the split. A body that needs more than 5/8 of the fetcher's memory limit is answered `413`, so send fewer objects in one request. One that fits but has no room now is answered `503` with `Retry-After`. From a Vector push or a container's stdout, a record past the 5/8 goes to the DLQ whole and one with no room waits up to `self_regulation.max_hold_secs`.
+
+The Vector receiver speaks cleartext gRPC unless `extractors.vector.listen_tls` is set, so a proxy in front of it must speak h2c. The chart declares the published port `kubernetes.io/h2c` even with `listen_tls` on. In production (`APP_ENV=production`) a cleartext listener off loopback is rejected at load unless `extractors.vector.allow_insecure_transport` is `true`, for traffic a mesh or a TLS proxy already protects. Both keys cover every Vector listener.
 
 `listen_tls` takes scalo's server TLS section: a certificate, a key and the `cnsa2` profile, with an exception for a sender that can't meet it. The listeners take no credential and each logs a warning at start, because anything that reaches one can write to its topic. `client_auth: required` with a client CA ends both.
 
-A Vector push names no instance, so the listener it arrives on decides its topic. scalo's native push can carry a key: an instance's name selects that instance's topic and any other key lands on the listener's topic. The shared `extractors.vector.grpc_bind_address`, the one port the chart publishes, takes at most one instance and lands on its `topic`, or on `vector` when none shares it. Every other instance names a separate `grpc_bind_address`. Two instances sharing a listener are rejected at load.
+A Vector push names no instance, so the listener it arrives on decides its topic, whatever key scalo's native push carries. The shared `extractors.vector.grpc_bind_address`, the one port the chart publishes, takes at most one instance and lands on its `topic`, or on `vector` when none shares it. Every other instance names a separate `grpc_bind_address`. Two instances sharing a listener are rejected at load.
+
+A daemon that doesn't share the fetcher's filesystem can't mount an inline `vector_config`, so give that instance a `vector_config_path` that exists on the daemon's host.
 
 ## Scaling and failure
 
 What each mode guarantees its sender:
 
-- Vector: With `extractors.vector.acknowledgements.enabled` (the default), a push is answered `OK` once the outputs took its events or the DLQ confirmed them, and `UNAVAILABLE` otherwise. Vector's sink retries. A push still unanswered near its 25 s hold budget is answered `UNAVAILABLE` too, so a slow output can duplicate but not lose. Disabled, a push is answered once queued and a crash loses it. Under memory pressure a push is rejected `UNAVAILABLE` before any work.
-- HTTP: With `ingest.acknowledgements.enabled` (the default), `/ingest` answers `200` once the outputs took the record or the DLQ confirmed it and `503` when they don't, with `Retry-After` on backpressure. A request still open after 30 s is answered `408` and its record may have been sent, so retry that too. Disabled, it answers `200` at once and holds the record until the outputs take it. At most `accumulate.in_flight` records wait that way, and past that `/ingest` answers `503` with `Retry-After`. A crash, or a shutdown while the outputs still reject it, loses the record.
-- stdout: A pipe can't be read twice, so a line the outputs can't take is held and sent again (every 200 ms to 5 s under backpressure and every 1 s to 30 s after a failure). The container blocks on its writes meanwhile. A reload that changes the container stops it at once. The held line goes to the new topic if the reload renamed it, and the replacement starts once that line is taken. A line is dropped and counted when it is over `oversize.max_record_bytes`, when there is no output or when it is still held at shutdown.
+- Vector: With `extractors.vector.acknowledgements.enabled` (the default), a push is answered `OK` once the outputs took its events, the DLQ confirmed them or they were dropped and counted, and `UNAVAILABLE` otherwise. Vector's sink retries. A push still unanswered near its 25 s hold budget is answered `UNAVAILABLE` too, so a slow output can duplicate but not lose. Disabled, a push is answered once queued and a crash loses it. With `self_regulation.enabled` (the default), a push under memory pressure is rejected `UNAVAILABLE` before any work. The receiver takes logs and traces but not metrics: a metric event is skipped and its push is still answered `OK`.
+- HTTP: With `ingest.acknowledgements.enabled` (the default), `/ingest` answers `200` once the outputs took the record or the DLQ confirmed it, or once the record was dropped and counted. It answers `413` when the record splits into too many objects for the memory limit and `503` when the outputs don't take it, with `Retry-After` on backpressure. A request still open after 30 s is answered `408` and its record may have been sent, so retry that too. Disabled, it answers `200` before delivery and sends the record again until the outputs take it. At most `accumulate.in_flight` records wait that way, and past that `/ingest` answers `503` with `Retry-After`. A crash, or a shutdown while the outputs still reject it, loses the record.
+- stdout: A pipe can't be read twice, so a line the outputs can't take is held and sent again (every 200 ms to 5 s under backpressure and every 1 s to 30 s after a failure). The container blocks on its writes meanwhile. A reload that changes the container stops it at once. The held line goes to the new topic if the reload renamed it, and the replacement starts once that line is taken. A line is dropped and counted when it is over `oversize.max_record_bytes`, when there is no output, when it is rejected for good with no DLQ to hold it or when it is still held at shutdown.
 
 ## Shutdown, reload and timeouts
 
-At shutdown the extractors deliver what they hold for up to 20 s before the outputs close. A Vector or ingest listener that can't bind fails the process at startup. The pod restarts rather than stay Ready with a dead intake.
+At shutdown a held batch is re-sent for 6 s ([Emitter](delivery.md#how-it-works)), and the whole drain has 20 s before the outputs close. A Vector or ingest listener that can't bind fails the process at startup. The pod restarts rather than stay Ready with a dead intake.
 
-A reload never stops the process. An intake that can't start on its new settings logs an error and goes back to its last working ones, and the sources and other intakes carry on. Where the reload changed its token, `allow_unauthenticated`, `listen_tls` or `allow_insecure_transport` it doesn't go back, because that would serve what the reload replaced. There, and where the last working ones fail too, it stays stopped and is tried again every 30 s. While an `ingest.auth_token` doesn't resolve, a listener that has a token keeps it and one that ran without a token is stopped. It is tried again every 30 s and the other intakes take the reload.
+A reload never stops the process. An intake that can't start on its new settings logs an error and goes back to its last working ones, and the sources and other intakes carry on. That covers opening its listeners. A container is pulled and run afterwards, so a failure there is retried on the new settings.
 
-`timeout_secs` bounds how long a scheduled container runs once its image is pulled. A line the outputs can't take can hold the run open longer. At the timeout the container is killed, again each second for up to 5 minutes while the runtime rejects the kill. After that the run fails with a warning that names the container it may leave. Stopping a container extractor has the same limit and a managed Vector container gets 15 s, so a hung client can't keep a reload from starting the replacement.
+Where the reload changed its token, `allow_unauthenticated`, `listen_tls` or `allow_insecure_transport` it doesn't go back, because that would serve what the reload replaced. There, and where the last working ones fail too or the intake was off before the reload, it stays stopped and is tried again every 30 s. While an `ingest.auth_token` doesn't resolve, a listener that has a token keeps it and one that ran without a token is stopped. It is tried again every 30 s and the other intakes take the reload.
+
+`timeout_secs` bounds how long a scheduled container runs once its image is pulled. A line the outputs can't take can hold the run open longer. At the timeout the container is killed, again each second for up to 5 minutes while the runtime rejects the kill. Its client has the rest of those 5 minutes to pass on what the container wrote while a line is held, then is killed too. After that the run fails with a warning that names the container it may leave. Stopping a container extractor has the same limit and a managed Vector container gets 15 s, so a hung client can't keep a reload from starting the replacement.
 
 ## Profile, container or Vector
 
@@ -316,6 +324,8 @@ flowchart LR
 ```
 
 *Figure 4. L4 Detail -- Choosing a mode for a source.* Up: [L4 Detail -- Extractors](extractors.md). Down: L4 Detail -- Choosing a mode for a source, anything else, below.
+
+A container is the choice only where Vector has no source for the system.
 
 ```mermaid
 ---
@@ -429,7 +439,8 @@ A log file the fetcher can read is a `sources.file` tail unit, not a container. 
 
 | Metric | Healthy when |
 |---|---|
-| `dfe_fetcher_extractor_runs_total{name,status}` | `status="error"` stays flat. A rise is a container run that failed to start, timed out or exited non-zero, or a managed Vector container that exited non-zero or failed to start. A clean exit counts as `success` |
+| `dfe_fetcher_extractor_runs_total{name,status}` | `status="error"` stays flat. A rise is a container run that failed to start, timed out or exited non-zero, or a managed Vector container that exited non-zero or failed to start. A clean exit counts as `success`, and so does a continuous container stopped by a reload or shutdown |
+| `dfe_fetcher_extractor_forced_kills_total{name}` | Zero. Any count is a container's client killed before it exited, so output it still had is lost |
 | `dfe_fetcher_extractor_restart_exhausted_total` | Zero. Any count is a container stopped for good |
 | `dfe_fetcher_extractor_records_failed_total{extractor,outcome}` | No `dropped` outcomes |
 | `dfe_fetcher_ingest_requests_total{status}` | `status="error"` stays rare |

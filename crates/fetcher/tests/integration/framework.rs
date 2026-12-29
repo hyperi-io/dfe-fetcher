@@ -372,7 +372,7 @@ async fn a_refused_dump_row_is_dead_lettered_as_fetched_and_the_snapshot_complet
 }
 
 #[tokio::test]
-async fn an_oversize_row_becomes_a_stub_with_a_truncated_dlq_copy_and_the_metric() {
+async fn an_oversize_row_becomes_a_stub_with_a_whole_dlq_copy_and_the_metric() {
     let recorder = metrics_util::debugging::DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     // The recorder takes a global slot, so a second install in one process fails.
@@ -385,7 +385,7 @@ async fn an_oversize_row_becomes_a_stub_with_a_truncated_dlq_copy_and_the_metric
     config.dlq.file.path = dlq_dir.path().to_path_buf();
     config.dlq.flush_interval_ms = 10;
     let h = harness(config, 100);
-    let big = format!(r#"{{"id":"big","blob":"{}"}}"#, "x".repeat(200));
+    let big = format!(r#"{{"id":"big","blob":"{}"}}"#, "x".repeat(100 * 1024));
     let shape = Scripted {
         units: vec![UnitSpec {
             row_key: Some("/id".into()),
@@ -398,7 +398,6 @@ async fn an_oversize_row_becomes_a_stub_with_a_truncated_dlq_copy_and_the_metric
     };
     let policy = OversizePolicy {
         max_record_bytes: 64,
-        max_dlq_bytes: 16,
     };
     let d = driver(
         &h,
@@ -432,13 +431,9 @@ async fn an_oversize_row_becomes_a_stub_with_a_truncated_dlq_copy_and_the_metric
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let entry = copy.expect("a truncated copy reached the dead-letter queue");
-    assert_eq!(
-        entry.payload.len(),
-        16,
-        "the DLQ copy is cut at max_dlq_bytes"
-    );
-    assert_eq!(&entry.payload, &big.as_bytes()[..16]);
+    let entry = copy.expect("the row reached the dead-letter queue");
+    assert_eq!(entry.payload.len(), big.len(), "the copy is whole");
+    assert_eq!(entry.payload, big.as_bytes());
     assert_eq!(entry.destination.as_deref(), Some("fixture-assets_land"));
     assert!(entry.reason.contains("max_record_bytes"));
 
@@ -545,7 +540,7 @@ async fn a_per_item_dump_emits_one_snapshot_per_item_key_and_commits_each_as_it_
         .unwrap()
         .expect("committed");
     assert!(
-        matches!(cursor.checkpoint(), Some(dfe_fetcher_core::CheckpointValue::Item { ref key, .. }) if key == "two.jsonl")
+        matches!(cursor.checkpoint().unwrap(), Some(dfe_fetcher_core::CheckpointValue::Item { ref key, .. }) if key == "two.jsonl")
     );
 }
 
@@ -1034,7 +1029,7 @@ async fn the_checkpoint_is_written_after_the_emit_and_not_when_the_emit_fails() 
         .expect("committed after ack");
     assert_eq!(cursor.version, 2);
     assert_eq!(cursor.last_fetch_records, 2);
-    let checkpoint = cursor.checkpoint().expect("decodes");
+    let checkpoint = cursor.checkpoint().unwrap().expect("decodes");
     assert!(
         matches!(checkpoint, dfe_fetcher_core::CheckpointValue::Item { ref key, .. } if key == "b2")
     );
@@ -1061,7 +1056,7 @@ async fn the_checkpoint_is_written_after_the_emit_and_not_when_the_emit_fails() 
     assert!(matches!(err, dfe_fetcher::Error::Transport(_)), "{err:?}");
     let cursor = store.get("inst.conn.blobs").await.unwrap().unwrap();
     assert!(
-        matches!(cursor.checkpoint(), Some(dfe_fetcher_core::CheckpointValue::Item { ref key, .. }) if key == "b2"),
+        matches!(cursor.checkpoint().unwrap(), Some(dfe_fetcher_core::CheckpointValue::Item { ref key, .. }) if key == "b2"),
         "b3 was not committed"
     );
 }
@@ -1139,8 +1134,7 @@ async fn a_transport_wide_failure_aborts_the_tick_with_no_checkpoint_and_no_dead
 
 /// A record the transport refuses for what it is (here scalo's outbound
 /// filter says DLQ, as a broker's MessageSizeTooLarge does) is dead-lettered
-/// WHOLE -- truncation is the oversize policy, not the transport path -- and
-/// the rows around it land and commit.
+/// WHOLE, and the rows around it land and commit.
 #[tokio::test]
 async fn a_record_the_transport_refuses_is_dead_lettered_whole_and_the_rest_commit() {
     use scalo::transport::filter::{FilterAction, FilterRule};
@@ -1161,7 +1155,6 @@ async fn a_record_the_transport_refuses_is_dead_lettered_whole_and_the_rest_comm
             ..MemoryConfig::default()
         },
     );
-    // A 100 KiB record: under max_record_bytes, over max_dlq_bytes.
     let blob = 100 * 1024;
     let shape = Scripted {
         units: vec![UnitSpec::new("blobs", UnitShape::Incremental, "fixture")],
@@ -1195,7 +1188,7 @@ async fn a_record_the_transport_refuses_is_dead_lettered_whole_and_the_rest_comm
         .unwrap()
         .expect("committed");
     assert!(
-        matches!(cursor.checkpoint(), Some(dfe_fetcher_core::CheckpointValue::Item { ref key, .. }) if key == "b3"),
+        matches!(cursor.checkpoint().unwrap(), Some(dfe_fetcher_core::CheckpointValue::Item { ref key, .. }) if key == "b3"),
         "{cursor:?}"
     );
 
@@ -1214,7 +1207,7 @@ async fn a_record_the_transport_refuses_is_dead_lettered_whole_and_the_rest_comm
     assert_eq!(
         parked["blob"].as_str().map(str::len),
         Some(blob),
-        "the copy is not cut at max_dlq_bytes"
+        "the copy is whole"
     );
     assert_eq!(parked["_source_fetcher"], "conn.blobs");
     assert_eq!(entry.destination.as_deref(), Some("fixture_land"));
@@ -1337,7 +1330,7 @@ async fn an_oversize_record_the_grpc_receiver_refuses_is_dead_lettered_and_the_c
             .unwrap()
             .expect("committed");
         assert!(
-            matches!(cursor.checkpoint(), Some(dfe_fetcher_core::CheckpointValue::Item { ref key, .. }) if key == "b3"),
+            matches!(cursor.checkpoint().unwrap(), Some(dfe_fetcher_core::CheckpointValue::Item { ref key, .. }) if key == "b3"),
             "named={named}: {cursor:?}"
         );
         let mut ids = Vec::new();
@@ -1414,7 +1407,7 @@ async fn a_keyset_unit_whose_rows_are_all_filtered_still_commits_the_last_key() 
         .unwrap()
         .expect("the filtered rows were consumed and their key committed");
     assert_eq!(
-        cursor.checkpoint(),
+        cursor.checkpoint().unwrap(),
         Some(dfe_fetcher_core::CheckpointValue::Keyset(vec![
             Value::from(3)
         ]))
@@ -1542,7 +1535,6 @@ async fn an_oversize_row_on_a_non_dump_unit_still_commits_its_mark() {
         small(),
         OversizePolicy {
             max_record_bytes: 64,
-            max_dlq_bytes: 16,
         },
         None,
         Some(Arc::clone(&store)),
@@ -1558,7 +1550,7 @@ async fn an_oversize_row_on_a_non_dump_unit_still_commits_its_mark() {
         .unwrap()
         .expect("committed");
     assert_eq!(
-        cursor.checkpoint(),
+        cursor.checkpoint().unwrap(),
         Some(dfe_fetcher_core::CheckpointValue::Keyset(vec![
             Value::from(2)
         ])),
@@ -1626,7 +1618,7 @@ async fn a_per_item_dump_whose_item_is_fully_filtered_commits_the_item_marker() 
         .unwrap()
         .expect("the item was consumed and its marker committed");
     assert!(
-        matches!(cursor.checkpoint(), Some(dfe_fetcher_core::CheckpointValue::Item { ref key, .. }) if key == "one.jsonl"),
+        matches!(cursor.checkpoint().unwrap(), Some(dfe_fetcher_core::CheckpointValue::Item { ref key, .. }) if key == "one.jsonl"),
         "{cursor:?}"
     );
 }
@@ -1669,7 +1661,6 @@ async fn the_oversize_stub_bypasses_the_filter_and_lands() {
         small(),
         OversizePolicy {
             max_record_bytes: 64,
-            max_dlq_bytes: 16,
         },
         None,
         None,

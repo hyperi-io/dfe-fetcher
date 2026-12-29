@@ -364,7 +364,7 @@ async fn tail_restart_proof(yaml: &str, first_checkpoint: CheckpointValue) {
         .await
         .unwrap()
         .expect("committed after the acks");
-    assert_eq!(cursor.checkpoint(), Some(first_checkpoint));
+    assert_eq!(cursor.checkpoint().unwrap(), Some(first_checkpoint));
     assert_eq!(first.run_tick(None).await.expect("tick 2").rows, 2);
 
     // A new driver over the same store is a restart: it binds the committed

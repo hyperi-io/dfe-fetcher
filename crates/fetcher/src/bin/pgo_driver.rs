@@ -72,6 +72,10 @@ async fn main() {
         // AWS uses X-Amz-Target header for routing -- single POST endpoint.
         .route("/aws", post(aws_dispatch))
         .route("/aws/", post(aws_dispatch))
+        // GuardDuty is REST: the service is in the path, not a target header.
+        .route("/aws/detector", get(guardduty_detectors))
+        .route("/aws/detector/{id}/findings", post(guardduty_finding_ids))
+        .route("/aws/detector/{id}/findings/get", post(guardduty_lookup))
         // Catch-all: respond with a generic Graph-shaped response. Keeps the
         // hot path warm even if the fetcher hits a route we didn't model.
         .fallback(any(fallback_paginated))
@@ -273,6 +277,26 @@ async fn gcp_entries_list(State(state): State<Arc<DriverState>>) -> Json<Value> 
     }))
 }
 
+async fn guardduty_detectors(State(state): State<Arc<DriverState>>) -> Json<Value> {
+    state.record();
+    Json(json!({ "detectorIds": ["pgo-detector-1", "pgo-detector-2"] }))
+}
+
+async fn guardduty_finding_ids(State(state): State<Arc<DriverState>>) -> Json<Value> {
+    state.record();
+    let page = state.next_page();
+    let ids: Vec<String> = (0..state.config.page_size.min(50))
+        .map(|i| format!("finding-{page}-{i}"))
+        .collect();
+    Json(json!({ "findingIds": ids }))
+}
+
+async fn guardduty_lookup(State(state): State<Arc<DriverState>>) -> Json<Value> {
+    state.record();
+    let page = state.next_page();
+    Json(json!({ "findings": guardduty_findings(state.config.page_size.min(50), page) }))
+}
+
 async fn aws_dispatch(State(state): State<Arc<DriverState>>, headers: HeaderMap) -> Json<Value> {
     state.record();
     let page = state.next_page();
@@ -285,22 +309,13 @@ async fn aws_dispatch(State(state): State<Arc<DriverState>>, headers: HeaderMap)
         Json(json!({
             "Events": cloudtrail_events(state.config.page_size, page),
         }))
-    } else if target.contains("ListDetectors") {
+    } else if target.contains("DescribeConfigRules") {
         Json(json!({
-            "DetectorIds": ["pgo-detector-1", "pgo-detector-2"],
+            "ConfigRules": [{ "ConfigRuleName": "pgo-rule-1" }, { "ConfigRuleName": "pgo-rule-2" }],
         }))
-    } else if target.contains("ListFindings") {
-        let ids: Vec<String> = (0..state.config.page_size.min(50))
-            .map(|i| format!("finding-{page}-{i}"))
-            .collect();
-        Json(json!({ "FindingIds": ids }))
-    } else if target.contains("GetFindings") {
+    } else if target.contains("GetComplianceDetailsByConfigRule") {
         Json(json!({
-            "Findings": guardduty_findings(state.config.page_size.min(50), page),
-        }))
-    } else if target.contains("SelectAggregateResourceConfig") {
-        Json(json!({
-            "Results": config_results(state.config.page_size, page),
+            "EvaluationResults": config_evaluations(state.config.page_size.min(100), page),
         }))
     } else {
         // Unknown target -- return empty AWS shape so the source code's
@@ -532,21 +547,19 @@ fn guardduty_findings(n: usize, page: u64) -> Vec<Value> {
         .collect()
 }
 
-fn config_results(n: usize, page: u64) -> Vec<String> {
+fn config_evaluations(n: usize, page: u64) -> Vec<Value> {
     (0..n)
         .map(|i| {
-            // Config returns Results as JSON-encoded strings.
-            let item = json!({
-                "resourceId": format!("i-{:017x}", i),
-                "resourceType": "AWS::EC2::Instance",
-                "configurationItemCaptureTime": "2026-04-29T12:00:00.000Z",
-                "configurationItemStatus": "OK",
-                "awsRegion": "ap-southeast-2",
-                "accountId": "123456789012",
-                "tags": { "Environment": "production", "Owner": format!("team-{}", i % 8) },
-                "_meta": { "page": page },
-            });
-            item.to_string()
+            json!({
+                "EvaluationResultIdentifier": {
+                    "EvaluationResultQualifier": {
+                        "ResourceType": "AWS::EC2::Instance",
+                        "ResourceId": format!("i-{page:08x}{i:09x}"),
+                    },
+                },
+                "ComplianceType": "NON_COMPLIANT",
+                "ResultRecordedTime": 1_767_225_600.0,
+            })
         })
         .collect()
 }
