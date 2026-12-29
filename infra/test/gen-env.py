@@ -48,13 +48,16 @@ def main():
     gcp_key_b64 = val("gcp_service_account_key")
     if gcp_key_b64:
         gcp_key_json = base64.b64decode(gcp_key_b64).decode()
-        tmp_dir = os.path.join(os.path.dirname(__file__), "..", "..", ".tmp")
+        tmp_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", ".tmp")
+        )
         os.makedirs(tmp_dir, exist_ok=True)
         key_path = os.path.join(tmp_dir, "gcp-sa-key.json")
-        with open(key_path, "w") as f:
+        with open(key_path, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
             f.write(gcp_key_json)
-        os.chmod(key_path, 0o600)
-        lines.append('GCP_SERVICE_ACCOUNT_KEY=".tmp/gcp-sa-key.json"')
+        # Absolute, because the tests run from crates/fetcher.
+        lines.append(f'GCP_SERVICE_ACCOUNT_KEY="{key_path}"')
         print(f"# GCP key written to {key_path}", file=sys.stderr)
     else:
         lines.append(

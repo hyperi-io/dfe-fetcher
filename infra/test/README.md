@@ -44,10 +44,7 @@ The `.env` file and `.tmp/gcp-sa-key.json` are gitignored.
 
 ## Run the Live Tests
 
-Before the first run:
-
-1. Grant the M365 app admin consent: `az ad app permission admin-consent --id <m365_client_id>`.
-2. In `.env`, make `GCP_SERVICE_ACCOUNT_KEY` an absolute path. The tests run from `crates/fetcher`.
+Before the first run, grant the M365 app admin consent: `az ad app permission admin-consent --id <m365_client_id>`.
 
 ```bash
 cd ../..
