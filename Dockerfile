@@ -41,9 +41,9 @@ EXPOSE 9090
 #   8080/tcp ingest -- when config.ingest.enabled is true
 #   6000/tcp vector-grpc -- when config.extractors.vector.enabled is true
 
-# bash builtins only, so the image needs no HTTP client. A status other than 200 exits 1.
+# bash builtins only, so the image needs no HTTP client. A status outside 2xx and 3xx exits 1.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD ["bash", "-c", "exec 3<>/dev/tcp/localhost/9090 && printf 'GET /livez HTTP/1.0\\r\\n\\r\\n' >&3 && read -r _ code _ <&3 && [ \"$code\" = 200 ]"]
+    CMD ["bash", "-c", "exec 3<>/dev/tcp/localhost/9090 && printf 'GET %s HTTP/1.0\\r\\nHost: localhost:9090\\r\\n\\r\\n' \"$1\" >&3 && read -r _ code _ <&3 && [[ $code = [23]?? ]]", "health", "/livez"]
 
 ENTRYPOINT ["dfe-fetcher"]
 CMD ["--config", "/etc/dfe/fetcher.yaml"]

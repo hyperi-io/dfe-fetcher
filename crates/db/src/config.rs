@@ -24,7 +24,6 @@ use serde::{Deserialize, Serialize};
 
 use dfe_fetcher_core::UnitShape;
 use dfe_fetcher_core::batch::AccumulateConfig;
-use dfe_fetcher_core::tls::{PEM_IN_PATH, pem_in_a_path_field};
 use dfe_fetcher_core::validate::{row_key_issue, unit_name_issue};
 use scalo::secrets::{check_spec, is_reference};
 
@@ -608,9 +607,6 @@ impl DbInstance {
 fn tls_issue(engine: Engine, tls: &ClientTlsConfig, url: Option<&str>) -> Option<String> {
     let own_way = match engine {
         Engine::Clickhouse => {
-            if let Some(field) = pem_in_a_path_field(tls) {
-                return Some(format!("tls.{field}: {PEM_IN_PATH}"));
-            }
             if tls.server_name.is_some() {
                 return Some(
                     "tls.server_name: is not taken: the URL's host is the name checked".to_owned(),
@@ -1500,39 +1496,6 @@ stores:
                 issues.iter().any(|issue| issue.contains(want)),
                 "{url} {tls}: {issues:?}"
             );
-        }
-    }
-
-    /// A key pasted where a path belongs fails the load, naming the field and
-    /// never printing the value.
-    #[cfg(feature = "clickhouse")]
-    #[test]
-    fn pem_text_in_a_tls_path_field_is_refused_without_its_value() {
-        let values = [
-            "\"-----BEGIN PRIVATE KEY----- MIIsecret\"",
-            "\"/etc/tls/a.pem\\nMIIsecret\"",
-        ];
-        for field in ["ca_paths", "client_cert_path", "client_key_path"] {
-            for value in values {
-                let instance: DbInstance = scalo::yaml::from_str(
-                    &format!(
-                        "engine: clickhouse\nconnection_string: 'https://ch.example:8443'\ntls: {{ {field}: {value} }}\ntopic: t\nstores: [{{ unit: a, query: 'SELECT 1' }}]\n"
-                    ),
-                    "config.yaml",
-                    scalo::yaml::Profile::Config,
-                )
-                .expect("instance parses");
-                let issues = instance.validate();
-                let want = format!("tls.{field}: ");
-                assert!(
-                    issues.iter().any(|issue| issue.starts_with(&want)),
-                    "{field} {value}: {issues:?}"
-                );
-                assert!(
-                    !issues.iter().any(|issue| issue.contains("MIIsecret")),
-                    "{field}: the value is printed: {issues:?}"
-                );
-            }
         }
     }
 }

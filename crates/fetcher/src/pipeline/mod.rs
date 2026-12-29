@@ -2008,6 +2008,7 @@ mod tests {
         dlq_config.file.enabled = false;
         dlq_config.kafka.enabled = true;
         dlq_config.kafka.send_timeout_ms = 300;
+        dlq_config.max_payload_bytes = Some(usize::MAX);
         let dlq = Dlq::spawn(
             &dlq_config,
             "dfe-fetcher",
@@ -2539,11 +2540,9 @@ mod tests {
         assert!(state.dlq.is_some(), "the DLQ init branch ran");
     }
 
-    /// An enabled DLQ whose only backend cannot start still starts the
-    /// pipeline, and a dead letter it cannot hold fails its write, so the
-    /// records stay unacknowledged rather than dropped.
+    /// With no other backend, a dead-letter file that can't open stops the start.
     #[tokio::test]
-    async fn a_dlq_with_no_backend_running_fails_its_dead_letter_writes() {
+    async fn a_dlq_whose_only_file_cannot_open_stops_the_start() {
         let tmp = tempfile::tempdir().unwrap();
         let not_a_dir = tmp.path().join("file");
         std::fs::write(&not_a_dir, b"").unwrap();
@@ -2552,23 +2551,15 @@ mod tests {
         config.dlq.mode = scalo::dlq::DlqMode::FileOnly;
         config.dlq.file.path = not_a_dir.join("dlq");
 
-        let state = PipelineState::new(
+        let Err(err) = PipelineState::new(
             SharedConfig::new(config),
             Arc::new(Metrics::new()),
             None,
             CancellationToken::new(),
-        )
-        .expect("the pipeline starts with its DLQ backend left out");
-        let err = state
-            .dead_letter(vec![DeadLetter {
-                topic: Arc::from("t"),
-                source: Arc::default(),
-                stamped: false,
-                payload: Bytes::from_static(b"{}"),
-                reason: "refused".into(),
-            }])
-            .await
-            .expect_err("no backend holds the dead letter");
+        ) else {
+            panic!("the start went on without a DLQ");
+        };
+
         assert!(err.to_string().contains("DLQ"), "{err}");
     }
 
