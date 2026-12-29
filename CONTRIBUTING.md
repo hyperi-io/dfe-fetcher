@@ -32,7 +32,7 @@ listener with no `auth_token` will not start unless
 
 | Path | What it holds |
 |---|---|
-| `crates/core` | The I/O-free framework: row model, batcher, compiled per-row rules, snapshot envelope, checkpoint contract. Names no HTTP client, no transport, no file. |
+| `crates/core` | The framework: row model, batcher, compiled per-row rules, snapshot envelope, checkpoint contract. Names no HTTP client or transport. Its one I/O is a `Secret` read from a file or vault. |
 | `crates/rest` | The REST profile grammar and its runtime axes -- auth modes, pagers, decoders, the request executor, the hooks. |
 | `crates/db`, `crates/file` | The database and file sources. The engines and the tailer are feature-gated, and the grammars are always linked. |
 | `crates/fetcher` | The binary: config cascade and hot reload, scheduler, the per-tick `Driver`, pipeline, output transports, cursor store, ingest server, Vector and container extractors. |
@@ -41,10 +41,10 @@ listener with no `auth_token` will not start unless
 | `Dockerfile`, `docs/config-schema.*`, `docs/capability-catalog.*` | Generated from that contract and committed. Never hand-edited -- see below. |
 | `third-party/vector-file-source{,-common}` | Vector's file tailer (MIT), copied in, and `crates/file` is the one crate that depends on it, by path. |
 | `scripts/generics_gates.py` | The generics acceptance gates: one framework site per provider mechanism, the crate dependency direction, per-hook line budgets. |
-| `config.example.yaml` | The annotated reference. `docs/config-schema.yaml` is the generated list of every key. |
+| `config.example.yaml` | The annotated reference. `docs/config-schema.yaml` is the generated list of every key the fetcher defines. |
 | `docs/architecture.md` | The parts, how data flows and why. Each part's page is linked from its Components table. |
 
-The workspace is one I/O-free core, three source crates off it and the app on top. The source crates compile in parallel, and a profile change never rebuilds a database driver.
+The workspace is one core, three source crates off it and the app on top. The source crates compile in parallel, and a profile change never rebuilds a database driver.
 
 ```mermaid
 ---
@@ -100,7 +100,7 @@ config:
 ---
 flowchart LR
     accTitle: L4 Detail -- Workspace crates
-    accDescr: The dfe-fetcher app crate depends on the three source crates, and each source crate depends on the I/O-free core crate. The database crate's engine drivers and the file crate's copy of Vector's tailer are optional, each behind a cargo feature.
+    accDescr: The dfe-fetcher app crate depends on the three source crates, and each source crate depends on the core crate. The database crate's engine drivers and the file crate's copy of Vector's tailer are optional, each behind a cargo feature.
 
     app["<b>dfe-fetcher</b>"]
 
@@ -137,11 +137,11 @@ flowchart LR
 
 *Figure 1. L4 Detail -- Workspace crates. Engine drivers and vector-file-source are not ours, and the arrows to them are behind a cargo feature.* Up: [L3 Components -- dfe-fetcher](docs/architecture.md).
 
-The app depends on `dfe-fetcher-core` directly as well, and links all four crates unconditionally, so a `sources.db` or `sources.file` block is always parsed and validated. The features decide whether the engine behind it is present: `db-odbc`, `db-clickhouse`, `db-mongodb`, `db-hana` and `file-tail`, named `<capability>-<backend>` as in scalo. Beside them are `file` (the dump is always built), `jemalloc`, `full` and `pgo-driver`. The shipped profiles are `include_str!`'d into the app, so editing one rebuilds the app alone.
+The app depends on `dfe-fetcher-core` directly as well, and links all four crates unconditionally, so a `sources.db` or `sources.file` block is always parsed and validated. The features decide whether the engine behind it is present: `db-odbc`, `db-clickhouse`, `db-mongodb`, `db-hana` and `file-tail`, named `<capability>-<backend>` as in scalo. Beside them are `jemalloc`, `full` and `pgo-driver`. The file dump needs no feature. The shipped profiles are `include_str!`'d into the app, so editing one rebuilds the app alone.
 
 Rules the crate graph holds:
 
-- `dfe-fetcher-core` depends on no other workspace crate, and on scalo for `expression`, `rules`, `secrets`, `tls`, `config-schema`, `parse` and `grippo-*` alone. It names no HTTP client, transport or file. tokio is linked for its clock types and once-cell, and never spawns a task there.
+- `dfe-fetcher-core` depends on no other workspace crate. From scalo it takes only `expression`, `rules`, `secrets`, `tls`, `config-schema`, `parse` and `grippo-*`. It names no HTTP client or transport. Its one I/O is a `Secret` read from a file or vault. It uses tokio's clock types, once-cell and `AsyncBufRead`. It never spawns a task.
 - `rest`, `db` and `file` depend on `core` and never on each other or the app. None sends to a transport, writes a cursor or reads the config cascade. Each receives bound units and yields rows.
 - The app never re-implements a source, pager, decoder or auth mode. There is no per-provider Rust in it: a provider is a profile, and what a profile can't say is a hook on an axis in `crates/rest`.
 - No crate depends on a Vector crate from a registry. The tailer is the copy under `third-party/`, depended on by path from `dfe-fetcher-file` alone.

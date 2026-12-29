@@ -242,7 +242,7 @@ The release image has every database engine, the file tailer and jemalloc. A sou
 
 **Security.** Every provider connection is outbound. The ingest endpoint (8080) and the Vector receiver (6000) ship off. An enabled ingest listener with no `auth_token` will not start unless `ingest.allow_unauthenticated` is set, because `/ingest/{source}/{topic}` takes its topic from the URL.
 
-**Reliability.** A cursor or queue ack is written once the transport has taken the batch, never before. Delivery is at least once, so a replay can duplicate. A container's stdout is best effort, because a pipe can't be read twice.
+**Reliability.** The [delivery guarantee](delivery.md#scaling-and-failure) says when a position or an answer moves on and which records it leaves out.
 
 **Operations.** The config file reloads on SIGHUP, a file change or a timer, and a reload that fails validation is rejected. On Kubernetes the chart rolls the pod for most config edits. The cascade and what reloads are in [reference/configuration.md](reference/configuration.md). Metrics and health answer on 9090 (`/metrics`, `/livez`, `/readyz`).
 
