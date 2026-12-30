@@ -10,7 +10,7 @@
 //! once every record in it is delivered or in the dead-letter queue. Each site has
 //! a reader of its own, so a site whose records can't be sent holds up no other.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -313,6 +313,8 @@ struct SiteReader {
     waiting: Option<Group>,
     /// Payload bytes of the group out and of the one waiting.
     bytes: u64,
+    /// A delivered record of each file that memory pressure keeps unfinished.
+    unfinished: Vec<SignedFileToken>,
 }
 
 impl SiteReader {
@@ -349,6 +351,7 @@ impl SiteReader {
             out: JoinSet::new(),
             waiting: None,
             bytes: 0,
+            unfinished: Vec::new(),
         })
     }
 
@@ -380,9 +383,12 @@ impl SiteReader {
     async fn read(&mut self, stop: &CancellationToken) -> anyhow::Result<()> {
         let receiver = Arc::clone(&self.receiver);
         loop {
-            let (is_open, limits) = (self.is_open(), self.limits());
+            if !self.unfinished.is_empty() {
+                self.commit(Vec::new()).await?;
+            }
+            let (has_room, limits) = (self.has_room(), self.limits());
             let arriving = async {
-                if is_open {
+                if has_room {
                     return receiver.recv_limited(limits).await.map(Some);
                 }
                 tokio::time::sleep(LOOK_AGAIN).await;
@@ -401,20 +407,16 @@ impl SiteReader {
         }
     }
 
-    /// Whether to take more records. The outputs' health is left out, since one
-    /// site's missing topic makes an output unhealthy for all of them.
-    fn is_open(&self) -> bool {
-        self.has_room()
-            && self.sending.pipeline.probe_ready()
-            && !self
-                .common
-                .pressure
-                .as_ref()
-                .is_some_and(|p| p.should_hold())
+    /// Whether memory is short. The outputs' health is left out, since one site's
+    /// missing topic makes an output unhealthy for all of them.
+    fn is_pressed(&self) -> bool {
+        let pressure = self.common.pressure.as_ref();
+        !self.sending.pipeline.probe_ready() || pressure.is_some_and(|p| p.should_hold())
     }
 
     /// Whether another group stays under the share. A site that holds nothing
-    /// always has room for one.
+    /// always has room for one. Memory pressure doesn't count, since what is
+    /// read ahead is in memory until it's taken.
     fn has_room(&self) -> bool {
         let with_another = self.bytes.saturating_add(self.limits().max_bytes);
         self.waiting.is_none() && (self.bytes == 0 || with_another <= self.share())
@@ -465,6 +467,19 @@ impl SiteReader {
         let Sent { bytes, done } = sent?;
         self.bytes = self.bytes.saturating_sub(bytes);
         self.start();
+        self.commit(done).await
+    }
+
+    /// Commit `done`. Under memory pressure a record of each file is kept back,
+    /// since scalo opens another file only once one is finished.
+    async fn commit(&mut self, mut done: Vec<SignedFileToken>) -> anyhow::Result<()> {
+        if self.is_pressed() {
+            let mut files = HashSet::new();
+            let kept = done.extract_if(.., |token| files.insert(file_of(*token)));
+            self.unfinished.extend(kept);
+        } else {
+            done.append(&mut self.unfinished);
+        }
         Ok(self.receiver.commit(&done).await?)
     }
 
@@ -483,7 +498,22 @@ impl SiteReader {
             }
         }
         self.out.shutdown().await;
+        if let Err(e) = self.receiver.commit(&self.unfinished).await {
+            error!(
+                site = self.sending.site.name(),
+                error = %e,
+                "signed files: the files delivered under memory pressure did not finish"
+            );
+        }
     }
+}
+
+/// What the tokens of one reading of a file share: scalo writes a token as
+/// `signed-file:<reading>:<line>`.
+fn file_of(token: SignedFileToken) -> String {
+    let mut text = token.to_string();
+    text.truncate(text.rfind(':').unwrap_or(text.len()));
+    text
 }
 
 /// A dead letter, with its token and the fault it counts under.
@@ -962,6 +992,41 @@ mod tests {
             for name in names {
                 assert_eq!(finished(&config, name).await, [(1, 1)], "{name}");
             }
+        }
+    }
+
+    /// The files read ahead come out, and the next one waits. A stop finishes
+    /// those that are delivered.
+    #[tokio::test]
+    async fn under_pressure_a_site_delivers_what_is_read_ahead_and_opens_no_other_file() {
+        let limit = 1024 * 1024 * 1024;
+        for is_stopped in [false, true] {
+            let (dir, config) = folder(&["north-1"]);
+            for records in [RECORDS, 10, 20] {
+                arrive(dir.path(), "north-1", records).await;
+            }
+            let output = Arc::new(MemoryTransport::new(&MemoryConfig::default()).unwrap());
+            let pipeline = pipeline_to(&output, limit);
+            let pressing = pipeline.memory_guard().lease_unchecked(limit);
+            assert!(!pipeline.probe_ready());
+            let mut readers = reading(&whole(&config), &pipeline).await;
+
+            let seen = read_slowly(&output, RECORDS + 10).await;
+            assert_eq!(seen["north-1"].len() as u64, RECORDS + 10);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let more = output.recv(SLOTS).await.unwrap().records.len();
+            assert_eq!(more, 0, "a third file is open");
+
+            if !is_stopped {
+                drop(pressing);
+                let seen = read_slowly(&output, 20).await;
+                assert!(seen["north-1"].iter().copied().eq(0..20));
+                // The last group is committed after the output has it.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            readers.close().await.unwrap();
+            let all = if is_stopped { (1, 2) } else { (1, 3) };
+            assert_eq!(finished(&config, "north-1").await, [all]);
         }
     }
 

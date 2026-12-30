@@ -165,6 +165,7 @@ impl SignedFilesConfig {
         listen.settle_ms = self.settle_ms;
         listen.quiet_ms = self.quiet_ms;
         // scalo lets one site have half of a reader's files open.
+        // It reads as many groups of about 1 MiB ahead, which the memory guard doesn't count.
         listen.max_open_files = self.max_open_files.saturating_mul(2);
         listen.max_record_bytes = self.max_record_bytes;
         Ok(listen)
