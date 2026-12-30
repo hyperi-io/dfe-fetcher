@@ -213,7 +213,7 @@ impl Site {
                     topic: Arc::default(),
                     source: Arc::clone(&self.name),
                     stamped: false,
-                    payload: without_org(record),
+                    payload: org_aside(record),
                     reason: format!("site {}: {}", self.name, why.reason),
                 },
             })
@@ -264,9 +264,30 @@ impl Site {
     }
 }
 
-/// Whether `record` is one JSON value in UTF-8.
+/// Whether `record` is one JSON value whose every string is text.
 fn is_json(record: &[u8]) -> bool {
     std::str::from_utf8(record).is_ok_and(|text| serde_json::from_str::<IgnoredAny>(text).is_ok())
+        && !has_half_pair(record)
+}
+
+/// Whether a string of `json`, which is valid, has half of a surrogate pair.
+/// `IgnoredAny` takes one, and a parser that builds the string doesn't.
+fn has_half_pair(json: &[u8]) -> bool {
+    let unit = |at: usize| {
+        let digits = json.get(at..at + 6)?.strip_prefix(br"\u")?;
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let mut at = 0;
+    while let Some(next) = memchr::memchr(b'\\', &json[at..]) {
+        at += next;
+        at += match unit(at) {
+            Some(0xD800..=0xDBFF) if matches!(unit(at + 6), Some(0xDC00..=0xDFFF)) => 12,
+            Some(0xD800..=0xDFFF) => return true,
+            Some(_) => 6,
+            None => 2,
+        };
+    }
+    false
 }
 
 /// The text of the field `name`, where it holds a string with something in it.
@@ -313,21 +334,40 @@ fn stamped(record: &Bytes, members: &mut Members<'_, '_>, now_ms: u64) -> Result
     Ok(Bytes::from(line))
 }
 
-/// `record` without the `_org_id` its sender wrote, as a dead letter skips the
-/// check on it. One whose fields can't be read names no org, and is kept as
-/// sent.
-fn without_org(record: &Bytes) -> Bytes {
-    read_keys(record, |mut members| {
+/// `record` for the dead-letter queue, which takes the `_org_id` of an object as
+/// checked. It's kept as `_org_id_original`. A record that has two, or is too
+/// large to read, is put in an array, as the queue reads no org there.
+fn org_aside(record: &Bytes) -> Bytes {
+    let orgs = if record.len() <= MAX_RECORD {
+        read_keys(record, |members| members.count(ORG_FIELD)).unwrap_or(0)
+    } else if record.trim_ascii_start().starts_with(b"{") {
+        usize::MAX
+    } else {
+        0
+    };
+    match orgs {
+        0 => record.clone(),
+        1 => org_parked(record).map_or_else(|| in_array(record), Bytes::from),
+        _ => in_array(record),
+    }
+}
+
+/// `record` with its `_org_id` under the key a replaced value is kept in.
+fn org_parked(record: &[u8]) -> Option<Vec<u8>> {
+    let edited = |json: &[u8], edit: Edit<'_>| {
         let mut out = Vec::new();
-        matches!(
-            members.splice(&[Edit::strip(ORG_FIELD)], &mut out),
-            Ok(Spliced::Written(_))
-        )
-        .then(|| Bytes::from(out))
-    })
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| record.clone())
+        let written = read_keys(json, |mut members| {
+            matches!(members.splice(&[edit], &mut out), Ok(Spliced::Written(_)))
+        });
+        matches!(written, Ok(true)).then_some(out)
+    };
+    let none = Text::json("null").ok()?;
+    let parked = edited(record, Edit::set(ORG_FIELD, none, Park::Always(PARK)))?;
+    edited(&parked, Edit::strip(ORG_FIELD))
+}
+
+fn in_array(record: &[u8]) -> Bytes {
+    [b"[", record, b"]"].concat().into()
 }
 
 #[cfg(test)]
@@ -493,9 +533,21 @@ mod tests {
                     let letter = refused.expect("refused").letter;
                     let reason = expected.map_or("", Fault::reason);
                     assert_eq!(letter.reason, format!("site north-1: {reason}"));
+                    assert!(!names_org(&letter), "{record}");
                     let kept: Value = serde_json::from_slice(&letter.payload).expect("JSON");
-                    assert_eq!(kept["a"], 1, "{record}");
-                    assert_eq!(kept.get(ORG_FIELD), None, "{record}");
+                    let Value::Object(mut sent) = serde_json::from_str(&record).expect("JSON")
+                    else {
+                        panic!("{record} is an object");
+                    };
+                    if kept.is_array() {
+                        assert_eq!(letter.payload, format!("[{record}]"));
+                        assert_eq!(expected, Some(Fault::RepeatedKey), "{record}");
+                        continue;
+                    }
+                    if let Some(org) = sent.remove(ORG_FIELD) {
+                        sent.insert("_org_id_original".into(), org);
+                    }
+                    assert_eq!(kept, Value::Object(sent), "{record}");
                 }
             }
         }
@@ -543,6 +595,11 @@ mod tests {
             format!(r#"{{"_org_id":"acme","_source":"web","in":{open}{close}}}"#)
         };
         check(nested(MAX_PARSE_DEPTH)).expect("the deepest record taken");
+        let aside = |record: &str| {
+            let rest = record.replace(r#""_org_id":"acme","#, "");
+            let rest = rest.strip_suffix('}').expect("an object");
+            format!(r#"{rest},"_org_id_original":"acme"}}"#)
+        };
 
         let two = r#"{"_org_id":"acme","_source":"web"}{"_org_id":"beta"}"#;
         for (case, record, kept) in [
@@ -559,12 +616,12 @@ mod tests {
             (
                 "one level too deep",
                 nested(MAX_PARSE_DEPTH + 1).into(),
-                Some(nested(MAX_PARSE_DEPTH + 1).replace(r#""_org_id":"acme","#, "")),
+                Some(aside(&nested(MAX_PARSE_DEPTH + 1))),
             ),
             (
                 "too deep for serde_json",
                 nested(500).into(),
-                Some(nested(500).replace(r#""_org_id":"acme","#, "")),
+                Some(aside(&nested(500))),
             ),
         ] {
             let refused = check(record.clone()).expect_err(case);
@@ -574,11 +631,33 @@ mod tests {
             assert!(!names_org(&refused.letter), "{case}");
         }
 
-        // Half a surrogate pair is no text, which the dead-letter queue doesn't check.
-        let halved = r#"{"_org_id":"beta","_source":"web","a":"\ud800"}"#;
-        let letter = check(halved).expect_err("not on the list").letter;
-        assert_eq!(letter.payload, r#"{"_source":"web","a":"\ud800"}"#);
-        assert!(!names_org(&letter));
+        for (text, is_text) in [
+            (r"\ud83d\ude00", true),
+            (r"\\ud800", true),
+            (r"\n\u0041", true),
+            (r"\ud800", false),
+            (r"\uDFFF", false),
+            (r"\ude00\ud83d", false),
+            (r"\ud83d\u0041", false),
+            (r"\ud83dude00", false),
+            (r"\ud83d\ud83d\ude00", false),
+        ] {
+            for (key, value) in [("a", text), (text, "a")] {
+                let record =
+                    format!(r#"{{"_org_id":"acme","_source":"web","in":{{"{key}":"{value}"}}}}"#);
+                let is_read = serde_json::from_str::<Value>(&record).is_ok();
+                assert_eq!(is_read, is_text, "{record}");
+                match check(record.clone()) {
+                    Ok(_) => assert!(is_text, "{record}"),
+                    Err(refused) => {
+                        assert!(!is_text, "{record}");
+                        assert_eq!(refused.fault, Fault::Invalid, "{record}");
+                        assert_eq!(refused.letter.payload, aside(&record));
+                        assert!(!names_org(&refused.letter), "{record}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -598,7 +677,7 @@ mod tests {
             (
                 json!({"_dead_letter": "invalid", "_raw": "x", "_org_id": "acme", "_source": "web"}),
                 "invalid",
-                json!({"_dead_letter": "invalid", "_raw": "x", "_source": "web"}),
+                json!({"_dead_letter": "invalid", "_raw": "x", "_source": "web", "_org_id_original": "acme"}),
             ),
             (
                 json!({"_dead_letter": long, "_raw": "x"}),
@@ -630,7 +709,11 @@ mod tests {
                 Err(refused) => (Some(refused.fault), refused.letter.payload),
             };
             assert_eq!(found, fault);
-            let payload: Value = serde_json::from_slice(&payload).expect("JSON");
+            let mut payload: Value = serde_json::from_slice(&payload).expect("JSON");
+            if fault == Some(Fault::TooLarge) {
+                payload = payload[0].take();
+                assert_eq!(payload["_org_id"], org);
+            }
             assert!(payload["pad"] == *pad, "{org}: the record was cut");
         }
     }

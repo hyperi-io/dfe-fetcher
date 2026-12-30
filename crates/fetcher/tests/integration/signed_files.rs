@@ -674,12 +674,14 @@ async fn a_file_waits_while_the_disk_is_full_and_its_dead_letter_is_kept_whole()
         .map(|line| serde_json::from_str(line).expect("a whole entry"))
         .collect();
     assert!(!held.is_empty(), "{}", fetcher.log());
-    // A dead letter leaves out the org its sender wrote.
-    refused["_org_id"].take();
-    for entry in held {
+    let fields = refused.as_object_mut().expect("an object");
+    let org = fields.remove("_org_id").expect("the sender's org");
+    fields.insert("_org_id_original".into(), org);
+    for (line, entry) in filed.lines().zip(held) {
+        let line: Value = serde_json::from_str(line).expect("JSON");
+        assert_eq!(line.get("_org_id"), None, "no org is checked");
         assert!(!entry.truncated, "{} bytes", entry.payload.len());
-        let mut row: Value = serde_json::from_slice(&entry.payload).expect("a JSON record");
-        row["_org_id"].take();
+        let row: Value = serde_json::from_slice(&entry.payload).expect("a JSON record");
         assert!(row == refused, "every field of the record");
     }
 }
