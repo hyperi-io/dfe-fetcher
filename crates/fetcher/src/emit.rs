@@ -70,12 +70,12 @@ use crate::permit;
 use crate::pipeline::{DeadLetter, DeadLettered, PipelineState};
 
 /// The wait before a held subset is re-sent: 200 ms doubling to 5 s, spread by scalo's jitter.
-const BACKPRESSURE_BACKOFF: Backoff =
+pub(crate) const BACKPRESSURE_BACKOFF: Backoff =
     Backoff::new(Duration::from_millis(200), Duration::from_secs(5));
 /// How long a batch is held before its tick gives up its concurrency permit.
 const PERMIT_KEPT_FOR: Duration = Duration::from_secs(5);
 /// How long a held subset is still re-sent once shutdown is signalled or its source stopped.
-const SHUTDOWN_RESEND_FOR: Duration = Duration::from_secs(6);
+pub(crate) const SHUTDOWN_RESEND_FOR: Duration = Duration::from_secs(6);
 /// How long a batch is held before it is warned of, and the least time between two such warnings.
 const HELD_WARN_EVERY_MS: u64 = 30_000;
 /// Least time between two errors logged for refused records dropped.
@@ -258,7 +258,9 @@ impl Emitter {
         let mut give_up_at: Option<tokio::time::Instant> = None;
         while !pending.is_empty() {
             let before = pending.len();
-            pending = self.send_round(pending, &mut report, &mut usage).await?;
+            pending = self
+                .send_round(pending, hold, &mut report, &mut usage)
+                .await?;
             attempts += 1;
             if pending.is_empty() {
                 break;
@@ -345,6 +347,7 @@ impl Emitter {
     async fn send_round(
         &self,
         rows: Vec<(Outbound, Taken)>,
+        hold: Hold,
         report: &mut EmitReport,
         usage: &mut Usage,
     ) -> Result<Vec<(Outbound, Taken)>> {
@@ -404,9 +407,9 @@ impl Emitter {
             self.settle(row, taken, outcome, &mut round, report, usage)?;
         }
         let Round { held, refused } = round;
-        self.dead_letter(refused, DroppedDeadLetter::TransportRefused, report)
+        self.dead_letter(refused, DroppedDeadLetter::TransportRefused, hold, report)
             .await?;
-        self.dead_letter(unstampable, DroppedDeadLetter::Unstampable, report)
+        self.dead_letter(unstampable, DroppedDeadLetter::Unstampable, hold, report)
             .await?;
         Ok(held)
     }
@@ -456,6 +459,7 @@ impl Emitter {
         &self,
         refused: Vec<DeadLetter>,
         why: DroppedDeadLetter,
+        hold: Hold,
         report: &mut EmitReport,
     ) -> Result<()> {
         if refused.is_empty() {
@@ -463,7 +467,11 @@ impl Emitter {
         }
         let count = refused.len() as u64;
         let first = refused[0].clone();
-        match self.state.dead_letter(refused).await {
+        let written = match hold {
+            Hold::Once => self.state.dead_letter_once(refused).await,
+            Hold::UntilTaken => self.state.dead_letter(refused).await,
+        };
+        match written {
             Ok(DeadLettered::Held { dropped }) => {
                 report.dead_lettered += count - dropped;
                 report.dropped += dropped;
@@ -723,7 +731,8 @@ mod tests {
         );
     }
 
-    /// With a DLQ, a refused row is held there with the reason it was refused.
+    /// With a DLQ, a refused row is held there with the reason it was refused. A
+    /// client that waits hears at once when it can't be.
     #[tokio::test]
     async fn a_refused_row_is_dead_lettered_with_its_reason() {
         let dir = tempfile::tempdir().unwrap();
@@ -748,23 +757,38 @@ mod tests {
             dlq,
         ));
         let emitter = Emitter::new(state, metrics, 4);
-        let mut batcher = Batcher::new(AccumulateConfig::default(), Arc::new(NoLease));
-        batcher.push(
-            Outbound::new("fixture_land", r#"{"_org_id":"victim"}"#)
-                .with_tenancy(Tenancy::Refused(Refusal::Object)),
-            None,
-        );
+        let refused = || {
+            let mut batcher = Batcher::new(AccumulateConfig::default(), Arc::new(NoLease));
+            batcher.push(
+                Outbound::new("fixture_land", r#"{"_org_id":"victim"}"#)
+                    .with_tenancy(Tenancy::Refused(Refusal::Object)),
+                None,
+            );
+            batcher.take()
+        };
 
-        let report = emitter.emit(batcher.take()).await.expect("held");
+        for report in [
+            emitter.emit(refused()).await,
+            emitter.emit_once(refused()).await,
+        ] {
+            let report = report.expect("held");
+            assert_eq!(
+                (report.sent, report.dead_lettered, report.dropped),
+                (0, 1, 0)
+            );
+        }
+        let service = dir.path().join("dfe-fetcher");
+        let lines = std::fs::read_to_string(service.join("dlq.ndjson")).expect("the DLQ file");
+        assert_eq!(lines.lines().count(), 2, "{lines}");
+        let mut reasons = lines.lines().map(|l| l.contains(Refusal::Object.reason()));
+        assert!(reasons.all(|is_named| is_named), "{lines}");
 
-        assert_eq!(
-            (report.sent, report.dead_lettered, report.dropped),
-            (0, 1, 0)
-        );
-        let lines = std::fs::read_to_string(dir.path().join("dfe-fetcher/dlq.ndjson"))
-            .expect("the DLQ file");
-        assert_eq!(lines.lines().count(), 1, "{lines}");
-        assert!(lines.contains(Refusal::Object.reason()), "{lines}");
+        std::fs::remove_dir_all(&service).unwrap();
+        std::fs::write(&service, b"not a directory").unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(3), emitter.emit_once(refused()))
+            .await
+            .expect("one attempt, not a hold");
+        assert!(matches!(answer, Err(Error::Transport(_))), "{answer:?}");
     }
 
     /// Processed counts the records enrichment let through, and a row it

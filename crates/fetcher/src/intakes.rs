@@ -1,20 +1,21 @@
 // Project:   dfe-fetcher
 // File:      crates/fetcher/src/intakes.rs
-// Purpose:   The ingest listener and extractors, kept on the live config
+// Purpose:   The ingest listener, signed files and extractors, kept on the live config
 // Language:  Rust
 //
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The ingest listener, the container extractors and the Vector extractor,
-//! each started, stopped or rebuilt when a reload changes its section.
+//! The ingest listener, the signed files reader, the container extractors and
+//! the Vector extractor, each started, stopped or rebuilt when a reload changes
+//! its section.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use scalo::governor::UnifiedPressure;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -29,6 +30,8 @@ use crate::ingest;
 use crate::metrics::Metrics;
 use crate::pipeline::PipelineState;
 use crate::scheduler::fingerprint;
+use crate::signed_files;
+use crate::signed_files::gaps::Reported;
 
 /// The pause before a reload is tried again when its `ingest.auth_token` did not
 /// resolve, or when it left an intake stopped.
@@ -42,7 +45,8 @@ struct Running<T> {
     task: T,
 }
 
-type IngestServer = JoinHandle<anyhow::Result<()>>;
+/// A task that ends only when it's stopped or fails.
+type Server = JoinHandle<anyhow::Result<()>>;
 
 /// The extractors of one container name: the running one, and behind it any it
 /// replaced that still holds a line.
@@ -64,7 +68,9 @@ pub struct Intakes {
     pressure: Option<Arc<UnifiedPressure>>,
     shutdown: CancellationToken,
     /// `None` in `task` while the listener is disabled.
-    ingest: Option<Running<Option<IngestServer>>>,
+    ingest: Option<Running<Option<Server>>>,
+    signed_files: Option<Running<Option<Server>>>,
+    signed_files_reported: Arc<Mutex<Reported>>,
     containers: BTreeMap<String, ContainerSlot>,
     vector: Option<Running<VectorManager>>,
     /// The sections that last started, for a reload that cannot to go back to.
@@ -91,6 +97,8 @@ impl Intakes {
             pressure,
             shutdown,
             ingest: None,
+            signed_files: None,
+            signed_files_reported: Arc::default(),
             containers: BTreeMap::new(),
             vector: None,
             last_ingest: None,
@@ -105,10 +113,11 @@ impl Intakes {
     ///
     /// # Errors
     ///
-    /// Returns an error when the ingest listener or the Vector extractor
-    /// cannot start, which leaves an intake dead.
+    /// Returns an error when the ingest listener, the signed files reader or
+    /// the Vector extractor cannot start, which leaves an intake dead.
     pub async fn apply(&mut self, config: &Config) -> anyhow::Result<()> {
         self.apply_ingest(&config.ingest).await?;
+        self.apply_signed_files(config).await?;
         self.apply_containers(&config.extractors.containers)?;
         self.apply_vector(&config.extractors.vector).await
     }
@@ -118,14 +127,19 @@ impl Intakes {
     /// on, and holds up no other. One whose credential or TLS changed is left
     /// stopped, so what the reload replaced is never served again. An ingest
     /// listener whose new token does not resolve keeps its last token, and one
-    /// that asked for none is stopped. Returns `false` when one is held back or
-    /// left stopped, which a later try may start.
+    /// that asked for none is stopped. A signed files reader that cannot start
+    /// is left stopped, as its files wait in their folder. Returns `false` when
+    /// one is held back or left stopped, which a later try may start.
     async fn reload(&mut self, config: &Config) -> bool {
         let mut serving = self.reload_ingest(config.ingest.clone()).await;
         if let Err(e) = self.apply_containers(&config.extractors.containers) {
             error!(error = %e, "the reloaded container extractors cannot be read, so they are unchanged");
         }
         serving &= self.reload_vector(&config.extractors.vector).await;
+        if let Err(e) = self.apply_signed_files(config).await {
+            let back = Err(anyhow::anyhow!("its files wait in their folder"));
+            serving &= gone_back("signed files reader", &e, back);
+        }
         serving
     }
 
@@ -155,7 +169,7 @@ impl Intakes {
     async fn reload_ingest(&mut self, mut config: IngestConfig) -> bool {
         if let Err(e) = resolve_ingest_specs(&mut config).await {
             let kept = self.last_ingest.as_ref().is_some_and(asks_for_a_token);
-            if !kept && let Err(e) = self.retire_ingest().await {
+            if !kept && let Err(e) = retire(&mut self.ingest).await {
                 warn!(error = %e, "the ingest listener did not stop cleanly");
             }
             let listener = if kept {
@@ -202,7 +216,7 @@ impl Intakes {
         {
             return Ok(());
         }
-        if let Err(e) = self.retire_ingest().await {
+        if let Err(e) = retire(&mut self.ingest).await {
             warn!(error = %e, "the replaced ingest listener did not stop cleanly");
         }
         let cancel = self.shutdown.child_token();
@@ -219,6 +233,53 @@ impl Intakes {
             task,
         });
         self.last_ingest = Some(config.clone());
+        Ok(())
+    }
+
+    /// Open, close or reopen the signed files reader. Settings or keys that
+    /// can't be read close it.
+    async fn apply_signed_files(&mut self, config: &Config) -> anyhow::Result<()> {
+        let section = &config.signed_files;
+        let cursors = &config.cursor.directory;
+        let digest = section
+            .enabled
+            .then(|| -> anyhow::Result<u64> {
+                // A held record's topic is already built, so the suffix is part of it.
+                let suffix = self.pipeline.topic_suffix();
+                Ok(fingerprint(&(section.fingerprint()?, cursors, suffix))?)
+            })
+            .transpose();
+        if let Ok(Some(digest)) = digest
+            && self
+                .signed_files
+                .as_ref()
+                .is_some_and(|r| r.fingerprint == digest)
+        {
+            return Ok(());
+        }
+        if let Err(e) = retire(&mut self.signed_files).await {
+            warn!(error = %e, "the replaced signed files reader did not stop cleanly");
+        }
+        self.signed_files_reported.lock().await.serve(section);
+        let Some(digest) = digest? else {
+            return Ok(());
+        };
+        let cancel = self.shutdown.child_token();
+        let task = signed_files::intake::spawn(
+            section,
+            cursors,
+            Arc::clone(&self.pipeline),
+            Arc::clone(&self.metrics),
+            self.pressure.clone(),
+            Arc::clone(&self.signed_files_reported),
+            cancel.clone(),
+        )
+        .await?;
+        self.signed_files = Some(Running {
+            fingerprint: digest,
+            cancel,
+            task: Some(task),
+        });
         Ok(())
     }
 
@@ -319,19 +380,6 @@ impl Intakes {
         Ok(())
     }
 
-    async fn retire_ingest(&mut self) -> anyhow::Result<()> {
-        let Some(running) = self.ingest.take() else {
-            return Ok(());
-        };
-        running.cancel.cancel();
-        match running.task {
-            Some(server) => server
-                .await
-                .map_err(|e| anyhow::anyhow!("ingest server task: {e}"))?,
-            None => Ok(()),
-        }
-    }
-
     async fn retire_vector(&mut self) -> anyhow::Result<()> {
         if let Some(running) = self.vector.take() {
             running.cancel.cancel();
@@ -347,8 +395,9 @@ impl Intakes {
     ///
     /// # Errors
     ///
-    /// Returns the ingest server's own failure.
+    /// Returns the own failure of the ingest server or the signed files reader.
     pub async fn close(mut self) -> anyhow::Result<()> {
+        let signed_files = retire(&mut self.signed_files).await;
         let vector = self.retire_vector().await;
         for slot in self.containers.values() {
             slot.cancel.cancel();
@@ -356,18 +405,19 @@ impl Intakes {
         for (_, slot) in std::mem::take(&mut self.containers) {
             slot.task.await?;
         }
-        self.retire_ingest().await?;
+        retire(&mut self.ingest).await?;
+        signed_files?;
         vector
     }
 
     /// Apply every reload until shutdown, then close. A reload that cannot start
     /// leaves what was running and never stops the process, whose sources go on.
-    /// An ingest server that ends by itself cancels shutdown, so the process
-    /// exits non-zero to be restarted.
+    /// An ingest server or signed files reader that ends by itself cancels
+    /// shutdown, so the process exits non-zero to be restarted.
     ///
     /// # Errors
     ///
-    /// Returns what ended the ingest server.
+    /// Returns what ended it.
     pub async fn watch(mut self, shared: SharedConfig) -> anyhow::Result<()> {
         let mut versions = shared.subscribe();
         let mut reloads = true;
@@ -376,7 +426,8 @@ impl Intakes {
             tokio::select! {
                 biased;
                 () = self.shutdown.cancelled() => break None,
-                ended = ingest_ended(&mut self.ingest) => break Some(ended),
+                e = ended("ingest server", &mut self.ingest) => break Some(e),
+                e = ended("signed files reader", &mut self.signed_files) => break Some(e),
                 changed = versions.changed(), if reloads => {
                     reloads = changed.is_ok();
                     if !reloads {
@@ -430,20 +481,32 @@ fn gone_back(intake: &str, refused: &anyhow::Error, back: anyhow::Result<()>) ->
     true
 }
 
-/// Resolve when the ingest server ends while nothing asked it to, and never
-/// while there is no server.
-async fn ingest_ended(ingest: &mut Option<Running<Option<IngestServer>>>) -> anyhow::Error {
-    let Some(server) = ingest.as_mut().and_then(|r| r.task.as_mut()) else {
+/// Stop the server in `slot` and wait for it to end.
+async fn retire(slot: &mut Option<Running<Option<Server>>>) -> anyhow::Result<()> {
+    let Some(running) = slot.take() else {
+        return Ok(());
+    };
+    running.cancel.cancel();
+    match running.task {
+        Some(server) => server.await.map_err(|e| anyhow::anyhow!("its task: {e}"))?,
+        None => Ok(()),
+    }
+}
+
+/// Resolve when the server in `slot` ends while nothing asked it to, and never
+/// while there is none.
+async fn ended(name: &str, slot: &mut Option<Running<Option<Server>>>) -> anyhow::Error {
+    let Some(server) = slot.as_mut().and_then(|r| r.task.as_mut()) else {
         return std::future::pending().await;
     };
     let ended = server.await;
-    if let Some(running) = ingest.as_mut() {
+    if let Some(running) = slot.as_mut() {
         running.task = None;
     }
     match ended {
-        Ok(Ok(())) => anyhow::anyhow!("ingest server stopped"),
-        Ok(Err(e)) => e,
-        Err(e) => anyhow::anyhow!("ingest server task: {e}"),
+        Ok(Ok(())) => anyhow::anyhow!("{name} stopped"),
+        Ok(Err(e)) => e.context(format!("{name} ended")),
+        Err(e) => anyhow::anyhow!("{name} task: {e}"),
     }
 }
 
@@ -455,14 +518,19 @@ mod tests {
     use std::path::Path;
 
     use scalo::config::sensitive::SensitiveString;
+    use scalo::dlq::DlqMode;
     use scalo::transport::{
         MemoryConfig, MemoryTransport, SendResult, TransportReceiver, TransportSender,
         VectorCompatClient,
     };
 
     use super::*;
+    use crate::config::{SignedSite, SignedSiteWrites};
     use crate::extractor::fake_runtime;
+    use crate::metrics::recorded::Recorder;
     use crate::output::OutputManager;
+    use crate::signed_files::record::Fault;
+    use crate::signed_files::series;
 
     /// `run` records the image and holds stdout until `stop` kills it, after
     /// writing a line when the image is `line`. A second stop of the same
@@ -534,6 +602,22 @@ exit 0
         let shutdown = CancellationToken::new();
         (
             Intakes::new(pipeline, metrics, None, shutdown.clone()),
+            shutdown,
+        )
+    }
+
+    /// Intakes over the dead-letter queue that `config` asks for.
+    fn intakes_with_queue(config: &Config) -> (Intakes, CancellationToken) {
+        let (metrics, shutdown) = (Arc::new(Metrics::new()), CancellationToken::new());
+        let pipeline = PipelineState::new(
+            SharedConfig::new(config.clone()),
+            Arc::clone(&metrics),
+            None,
+            shutdown.clone(),
+        )
+        .expect("pipeline state");
+        (
+            Intakes::new(Arc::new(pipeline), metrics, None, shutdown.clone()),
             shutdown,
         )
     }
@@ -937,6 +1021,63 @@ exit 0
         }
     }
 
+    /// A site a reload takes out has a gauge that no alert matches.
+    #[tokio::test]
+    async fn every_series_of_a_configured_site_is_served_at_0_before_its_first_file() {
+        let recorder = Recorder::new();
+        let _recording = recorder.install();
+        let dir = tempfile::tempdir().unwrap();
+        let incoming = dir.path().join("incoming");
+        std::fs::create_dir(&incoming).unwrap();
+        let on = |names: &[&str]| {
+            let mut config = Config::default();
+            config.cursor.directory = dir.path().join("cursors").to_str().unwrap().into();
+            config.dlq.enabled = true;
+            config.dlq.file.path = dir.path().join("dlq");
+            config.dlq.file.write.durable = true;
+            config.signed_files.enabled = true;
+            config.signed_files.path.clone_from(&incoming);
+            for name in names {
+                let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+                let site = SignedSite {
+                    public_keys: vec![key.public_key_pem()],
+                    writes: vec![SignedSiteWrites {
+                        org: "acme".into(),
+                        sources: vec!["web".into()],
+                    }],
+                    ..SignedSite::default()
+                };
+                config.signed_files.sites.insert((*name).into(), site);
+            }
+            config
+        };
+        let served = |name: &str| {
+            let site = [("site", name)];
+            let labels = Fault::ALL.map(|fault| [("site", name), ("reason", fault.label())]);
+            let mut wanted: Vec<(&str, &[(&str, &str)])> = vec![(series::DELIVERED, &site)];
+            wanted.extend(labels.iter().map(|l| (series::DEAD_LETTERED, &l[..])));
+            let last = recorder.gauges(&[(series::LAST_FINISHED, &site)])[0];
+            (recorder.counters(&wanted), last)
+        };
+        let zeros = (vec![Some(0); 1 + Fault::ALL.len()], Some(0.0));
+
+        let config = on(&["north-1", "south-1"]);
+        let (mut intakes, _shutdown) = intakes_with_queue(&config);
+        intakes.apply(&config).await.unwrap();
+        for name in ["north-1", "south-1"] {
+            assert_eq!(served(name), zeros, "{name}");
+        }
+
+        assert!(intakes.reload(&on(&["south-1", "west-1"])).await);
+        // First, as a read sets every gauge to 0.
+        let (_, last) = served("north-1");
+        assert!(last.is_some_and(f64::is_nan), "{last:?}");
+        for name in ["south-1", "west-1"] {
+            assert_eq!(served(name), zeros, "{name} after the reload");
+        }
+        intakes.close().await.unwrap();
+    }
+
     /// A reload that changes who may send, or whether the traffic is encrypted,
     /// and cannot start leaves the intake stopped until one can.
     #[tokio::test(flavor = "multi_thread")]
@@ -1108,6 +1249,51 @@ exit 0
             drop(holder);
             assert!(intakes.reload(&config).await, "{case}: the port is free");
             assert!(listening(&held), "{case}");
+            shutdown.cancel();
+            intakes.close().await.unwrap();
+        }
+    }
+
+    /// The dead-letter queue is built once, so a reload that turns on signed
+    /// files needs one that keeps their records whole already.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signed_files_run_on_a_queue_built_to_keep_their_records_whole() {
+        for (case, enabled_at_start, mode, is_run) in [
+            ("on at the start", true, DlqMode::Cascade, true),
+            ("on by a reload", false, DlqMode::Cascade, false),
+            (
+                "on by a reload, files alone",
+                false,
+                DlqMode::FileOnly,
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let incoming = dir.path().join("incoming");
+            std::fs::create_dir(&incoming).unwrap();
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+            let site = SignedSite {
+                public_keys: vec![key.public_key_pem()],
+                ..SignedSite::default()
+            };
+            let mut config = Config::default();
+            config.cursor.directory = dir.path().join("cursors").display().to_string();
+            config.dlq.enabled = true;
+            config.dlq.mode = mode;
+            config.dlq.file.path = dir.path().join("dlq");
+            config.dlq.file.write.durable = true;
+            config.signed_files.enabled = enabled_at_start;
+            config.signed_files.path = incoming;
+            config.signed_files.sites = BTreeMap::from([("north-1".to_owned(), site)]);
+            let (mut intakes, shutdown) = intakes_with_queue(&config);
+
+            config.signed_files.enabled = true;
+            let applied = intakes.apply_signed_files(&config).await;
+            assert_eq!(applied.is_ok(), is_run, "{case}: {applied:?}");
+            if let Err(refused) = applied {
+                let refused = refused.to_string();
+                assert!(refused.contains("restart dfe-fetcher"), "{refused}");
+            }
             shutdown.cancel();
             intakes.close().await.unwrap();
         }

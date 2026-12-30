@@ -49,6 +49,7 @@ mod output_kafka;
 mod pipeline;
 mod refused_unit;
 mod saas_provider;
+mod signed_files;
 mod source_aws;
 mod source_azure;
 mod source_bitwarden;

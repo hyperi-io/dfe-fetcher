@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "Main configuration struct.\n\n## Hot-reload behaviour\n\nThe config file is re-read on SIGHUP, when the file changes, and every\n`config_reload_secs` when that is set. A reload that does not validate is\nrefused and the running config kept, and an intake that cannot start on its\nnew settings goes back to its last working ones, or stays stopped when its\ntoken, `allow_unauthenticated`, `allow_insecure_transport` or TLS changed.\nWhile a reloaded `ingest.auth_token` does not resolve, a listener that had a\ntoken keeps running on it and one that had none is stopped.\nNot every setting takes effect without a restart.\n\n**Hot-reloaded:**\n- `scheduler.default_interval_secs`, `scheduler.jitter_percent`,\n  `cursor.default_window_hours`, `cursor.on_missing_cursor` -- the scheduler\n  re-reads them on each tick\n- `sources.*.filter`, `output.routes`, `output.topic_suffix`,\n  `kafka.topic_suffix`, `org_id`, `default_org_id`, `unwrap_nested_json`,\n  `accumulate`, `oversize`, `self_regulation` -- each source re-reads them\n  on each tick, and `org_id` and `default_org_id` are also re-read for each\n  extractor record\n- adding, removing or changing a source, `enabled` and credentials\n  included -- its fetch task is started, stopped or rebuilt, its `env:` and\n  `vault:` specs resolved first\n- `ingest.*` -- the listener is closed and started again, `auth_token`\n  resolved first\n- `extractors.*` -- a container extractor added, removed or changed is\n  started, stopped or replaced, and the Vector extractor is rebuilt, as it\n  is when the topic suffix changes\n\n**Requires pod restart:**\n- `output.*` other than the two above -- transports and destinations are\n  built at startup\n- `kafka.*` other than `topic_suffix` -- transport config bound at startup\n- `metrics.*` -- metrics server binds at startup\n- `instance_id` -- cursor key prefix set at startup\n- `cursor.directory` -- cursor store created at startup\n- `scheduler.max_concurrent_fetches` -- semaphore created at startup\n- `dlq.*` -- DLQ created at startup\n- `memory.*` -- memory guard created at startup\n- `config_reload_secs` -- the reloader's own intervals are set at startup\n- `rest_client.*` -- the REST client and credential exchange client are\n  built at startup\n- `scaling.*` -- scaling pressure is built at startup\n- `version_check.*` -- the check is set up at startup",
+  "description": "Main configuration struct.\n\n## Hot-reload behaviour\n\nThe config file is re-read on SIGHUP, when the file changes, and every\n`config_reload_secs` when that is set. A reload that does not validate is\nrefused and the running config kept, and an intake that cannot start on its\nnew settings goes back to its last working ones, or stays stopped when its\ntoken, `allow_unauthenticated`, `allow_insecure_transport` or TLS changed.\nWhile a reloaded `ingest.auth_token` does not resolve, a listener that had a\ntoken keeps running on it and one that had none is stopped.\nNot every setting takes effect without a restart.\n\n**Hot-reloaded:**\n- `scheduler.default_interval_secs`, `scheduler.jitter_percent`,\n  `cursor.default_window_hours`, `cursor.on_missing_cursor` -- the scheduler\n  re-reads them on each tick\n- `sources.*.filter`, `output.routes`, `output.topic_suffix`,\n  `kafka.topic_suffix`, `org_id`, `default_org_id`, `unwrap_nested_json`,\n  `accumulate`, `oversize`, `self_regulation` -- each source re-reads them\n  on each tick, and `org_id` and `default_org_id` are also re-read for each\n  extractor record\n- adding, removing or changing a source, `enabled` and credentials\n  included -- its fetch task is started, stopped or rebuilt, its `env:` and\n  `vault:` specs resolved first\n- `ingest.*` -- the listener is closed and started again, `auth_token`\n  resolved first\n- `signed_files.*` -- the reader is closed and opened again, each\n  `public_keys_file` read afresh\n- `extractors.*` -- a container extractor added, removed or changed is\n  started, stopped or replaced, and the Vector extractor is rebuilt, as it\n  is when the topic suffix changes\n\n**Requires pod restart:**\n- `output.*` other than the two above -- transports and destinations are\n  built at startup\n- `kafka.*` other than `topic_suffix` -- transport config bound at startup\n- `metrics.*` -- metrics server binds at startup\n- `instance_id` -- cursor key prefix set at startup\n- `cursor.directory` -- cursor store created at startup\n- `scheduler.max_concurrent_fetches` -- semaphore created at startup\n- `dlq.*` -- DLQ created at startup\n- `memory.*` -- memory guard created at startup\n- `config_reload_secs` -- the reloader's own intervals are set at startup\n- `rest_client.*` -- the REST client and credential exchange client are\n  built at startup\n- `scaling.*` -- scaling pressure is built at startup\n- `version_check.*` -- the check is set up at startup",
   "type": "object",
   "properties": {
     "scheduler": {
@@ -189,6 +189,20 @@
         "acknowledgements": {
           "enabled": true
         }
+      }
+    },
+    "signed_files": {
+      "description": "Signed files from remote sites, read from a folder.",
+      "$ref": "#/$defs/SignedFilesConfig",
+      "default": {
+        "enabled": false,
+        "path": "",
+        "state_path": null,
+        "sites": {},
+        "settle_ms": 3600000,
+        "quiet_ms": 7200000,
+        "max_open_files": 2,
+        "max_record_bytes": 16777216
       }
     },
     "kafka": {
@@ -8286,6 +8300,162 @@
           }
         }
       }
+    },
+    "SignedFilesConfig": {
+      "description": "Reads the numbered, signed files a dfe-receiver at a remote site writes.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Read the folder. Off by default.",
+          "type": "boolean",
+          "default": false
+        },
+        "path": {
+          "description": "The folder the files arrive in, never written to.",
+          "type": "string",
+          "default": ""
+        },
+        "state_path": {
+          "description": "Where the reader keeps what it has read, and a copy of each file being\nread. One reader to a directory, on a volume that outlives the pod.\nUnset, `signed-files` under `cursor.directory`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "sites": {
+          "description": "The sites whose files are read, by name: 1 to 64 of `a-z`, `0-9` and `-`.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SignedSite"
+          },
+          "default": {}
+        },
+        "settle_ms": {
+          "description": "How long after the reader hears of a file it counts as missing, in\nmilliseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 3600000
+        },
+        "quiet_ms": {
+          "description": "How old a site's newest list can be before the site counts as quiet, in\nmilliseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 7200000
+        },
+        "max_open_files": {
+          "description": "Files of one site read at once. The state's volume needs room for a copy\nof that many files a site.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 2
+        },
+        "max_record_bytes": {
+          "description": "The largest record, as a line of its file. Never below the site's own.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 16777216
+        }
+      },
+      "additionalProperties": false
+    },
+    "SignedSite": {
+      "description": "One remote site: its keys and what it may write.",
+      "type": "object",
+      "properties": {
+        "public_keys_file": {
+          "description": "The file of the site's ML-DSA-87 public keys in PEM, more than one while\na key is replaced. Exactly one of this and `public_keys` is set.",
+          "type": "string",
+          "default": ""
+        },
+        "public_keys": {
+          "description": "The keys themselves, one PEM text each.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "writes": {
+          "description": "The orgs the site may write to, each listed once.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SignedSiteWrites"
+          },
+          "default": []
+        },
+        "closed_gaps": {
+          "description": "Missing files the reader stops reporting.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ClosedGap"
+          },
+          "default": []
+        },
+        "accept_generation": {
+          "description": "The generation to accept once the site's sender has started again.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "SignedSiteWrites": {
+      "description": "One org a site may write to.",
+      "type": "object",
+      "properties": {
+        "org": {
+          "description": "The org, as the record's `_org_id` has it.",
+          "type": "string",
+          "default": ""
+        },
+        "sources": {
+          "description": "The sources allowed for the org, as the record's `_source` has them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "ClosedGap": {
+      "description": "A run of missing files the site no longer has.",
+      "type": "object",
+      "properties": {
+        "generation": {
+          "description": "The generation in the files' names.",
+          "type": "string",
+          "default": ""
+        },
+        "first": {
+          "description": "The first number missing.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "last": {
+          "description": "The last number missing.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "why": {
+          "description": "The reason, kept with the gap.",
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false
     },
     "KafkaConfig": {
       "description": "The Kafka producer. `output.kafka`, scalo's own section with its profiles,\nreplaces everything here but `topic_suffix` when set.",

@@ -23,7 +23,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use dfe_fetcher_core::batch::{Outbound, Refusal, Tenancy};
 use dfe_fetcher_core::frame::{count_objects, split_array};
-use scalo::dlq::{Dlq, DlqConfig, DlqEntry};
+use scalo::dlq::{Dlq, DlqConfig, DlqEntry, DlqError, PlacementEnd, Screened};
 use scalo::framing::{DecodeLimits, Framing, JsonConcat};
 use scalo::grippo::json::{Edit, Members, Park, Spliced, Text, read_keys};
 use scalo::logger::security;
@@ -32,13 +32,14 @@ use scalo::transport::ack::EffectiveGuarantee;
 use scalo::transport::{AckControl, AckKind, HeldAcks, SinkConfirmation};
 use serde::Deserialize as _;
 use serde::de::IgnoredAny;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{error, info, warn};
 
-use crate::config::{Config, SharedConfig};
+use crate::config::{Config, SharedConfig, keeps_records_whole};
 use crate::error::{Error, Result};
-use crate::metrics::Metrics;
+use crate::metrics::{DroppedDeadLetter, Metrics};
 use crate::output::{OutputManager, Taken};
 use scalo::memory::{MemoryGuard, MemoryGuardConfig};
 
@@ -403,7 +404,7 @@ fn trimmed(raw: &[u8]) -> &[u8] {
     raw.strip_prefix(UTF8_BOM).unwrap_or(raw).trim_ascii()
 }
 
-fn unix_now_ms() -> u64 {
+pub(crate) fn unix_now_ms() -> u64 {
     u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -536,10 +537,14 @@ fn refused(payload: Bytes, source: &str, refusal: Refusal) -> Enriched {
 /// with room for the final flush, and Kubernetes' 30 s default too.
 pub const INTAKE_DRAIN_DEADLINE: Duration = Duration::from_secs(20);
 
+/// How long the DLQ's Kafka backend can take over one write, past `send_timeout_ms`.
+const DLQ_PURGE_WAIT: Duration = Duration::from_secs(5);
 /// Least time between two logs of a DLQ fault that repeats every write.
 const DLQ_LOG_EVERY_MS: u64 = 5_000;
 /// When a dead letter no DLQ backend can hold was last logged.
 static DLQ_REFUSED_WARNED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When a dead letter handed back to its source was last logged.
+static DLQ_UNHELD_WARNED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// When a failed DLQ write was last logged.
 static DLQ_WRITE_FAILED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// When a record the stamp could not reach was last logged.
@@ -561,6 +566,16 @@ pub struct DeadLetter {
 }
 
 impl DeadLetter {
+    /// The letter as the DLQ writes it, with a destination only where it has a
+    /// topic.
+    fn entry(&self) -> DlqEntry {
+        let entry = DlqEntry::new("dfe-fetcher", &self.reason, self.payload.to_vec());
+        if self.topic.is_empty() {
+            return entry;
+        }
+        entry.with_destination(&*self.topic)
+    }
+
     /// When a stamped record was fetched, for the log line of one that is
     /// dropped. Empty for one the fetcher did not stamp, because a field of
     /// that name is then the sender's.
@@ -610,6 +625,23 @@ impl AckControl for IntakeAcks {
     }
 }
 
+/// Each letter beside its entry in the DLQ.
+fn with_entries(letters: Vec<DeadLetter>) -> impl Iterator<Item = (DlqEntry, DeadLetter)> {
+    letters.into_iter().map(|letter| (letter.entry(), letter))
+}
+
+/// Log a write of `records` letters that failed, and answer its error.
+fn write_failed(dlq_err: DlqError, records: usize) -> Error {
+    if scalo::logger::log_debounced(&DLQ_WRITE_FAILED_AT, DLQ_LOG_EVERY_MS) {
+        error!(
+            error = %dlq_err,
+            records,
+            "The DLQ refused a dead-letter write, so its records stay undelivered (debounced, max 1/5s)"
+        );
+    }
+    dlq_err.into()
+}
+
 /// Where a dead-letter write ended up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
@@ -655,6 +687,8 @@ pub struct PipelineState {
     output: Option<Arc<OutputManager>>,
     memory_guard: Arc<MemoryGuard>,
     dlq: Option<Dlq>,
+    /// Whether `dlq` keeps a site's largest record whole.
+    dlq_keeps_whole: bool,
     metrics: Arc<Metrics>,
     /// The extractor tasks shutdown waits for before the outputs close.
     intake: TaskTracker,
@@ -686,8 +720,10 @@ impl PipelineState {
 
         // A file that is the only backend and can't open stops the start, and any other backend
         // that can't start is left out.
+        let mut dlq_keeps_whole = false;
         let dlq = if config.dlq.enabled {
             let (dlq_config, dlq_kafka) = dlq_backends(&config);
+            dlq_keeps_whole = keeps_records_whole(&dlq_config);
             Some(Dlq::spawn(
                 &dlq_config,
                 "dfe-fetcher",
@@ -703,6 +739,7 @@ impl PipelineState {
             output: output.map(Arc::new),
             memory_guard,
             dlq,
+            dlq_keeps_whole,
             metrics,
             intake: TaskTracker::new(),
             shutdown,
@@ -738,6 +775,7 @@ impl PipelineState {
                 scalo::memory::UsageSource::Reservations,
             )),
             dlq: None,
+            dlq_keeps_whole: false,
             metrics,
             intake: TaskTracker::new(),
             shutdown: CancellationToken::new(),
@@ -1027,65 +1065,100 @@ impl PipelineState {
     /// Write `letters` to the dead-letter queue and wait until a backend holds
     /// every one, so a caller counts a record handled only once it is durable.
     ///
-    /// A letter no backend can ever hold (scalo's `Dlq::refusal`: over the
-    /// Kafka DLQ's ceiling once encoded) is left out of the write and counted
-    /// dropped, since no retry could land it and it would hold its source for
-    /// good.
+    /// A letter no backend can ever hold (over the Kafka DLQ's ceiling once
+    /// encoded, or refused by its broker for its size) is dropped and counted,
+    /// since no retry could land it and it would hold its source for good.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Dlq`] when the DLQ refused the write or could not
-    /// confirm it. That can clear, so nothing in `letters` may then be counted
-    /// as handled, and the caller holds and retries.
+    /// Returns [`Error::Dlq`] when no backend confirmed the write in the time
+    /// one has for it. That can clear, so nothing in `letters` may then be
+    /// counted as handled, and the caller holds and retries.
     pub async fn dead_letter(&self, letters: Vec<DeadLetter>) -> Result<DeadLettered> {
         let Some(dlq) = self.dlq.as_ref().filter(|d| d.is_enabled()) else {
             return Ok(DeadLettered::NoQueue);
         };
-        let mut dropped = 0;
-        let mut held = Vec::with_capacity(letters.len());
-        let mut entries = Vec::with_capacity(letters.len());
-        for letter in letters {
-            let entry = DlqEntry::new("dfe-fetcher", &letter.reason, letter.payload.to_vec())
-                .with_destination(&*letter.topic);
-            let entry = dlq.cap(entry);
-            if let Some(refusal) = dlq.refusal(&entry) {
-                dropped += 1;
-                self.metrics.add_dead_letters_dropped(refusal.as_str(), 1);
-                if scalo::logger::log_debounced(&DLQ_REFUSED_WARNED_AT, DLQ_LOG_EVERY_MS) {
-                    error!(
-                        source = %letter.source,
-                        topic = %letter.topic,
-                        fetched_at = letter.fetched_at(),
-                        bytes = letter.payload.len(),
-                        reason = %letter.reason,
-                        refusal = %refusal,
-                        "A dead letter no DLQ backend can hold was dropped. Counted in \
-                         pipeline_dead_letters_dropped_total"
-                    );
+        let records = letters.len();
+        let entries: Vec<(DlqEntry, DeadLetter)> = with_entries(letters).collect();
+        let send_timeout = self.shared_config.with(|c| c.dlq.kafka.send_timeout_ms);
+        let hold = Duration::from_millis(send_timeout).saturating_add(DLQ_PURGE_WAIT);
+        let give_up = Instant::now().checked_add(hold);
+        let placement = dlq
+            .place_confirmed(entries, give_up, std::future::pending())
+            .await;
+        if placement.end != PlacementEnd::Settled {
+            let dlq_err = match placement.end {
+                PlacementEnd::Closed => DlqError::Closed,
+                _ => DlqError::AllBackendsFailed(format!("no write confirmed in {hold:?}")),
+            };
+            return Err(write_failed(dlq_err, records));
+        }
+        let placed = placement.placed.into_iter().map(|(_, letter)| letter);
+        let dropped = placement.dropped.into_iter().map(|dropped| dropped.tag);
+        Ok(self.count_dead_letters(placed, dropped))
+    }
+
+    /// [`Self::dead_letter`] in one attempt, for an intake whose client waits
+    /// on the answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Dlq`] when that attempt failed.
+    pub async fn dead_letter_once(&self, letters: Vec<DeadLetter>) -> Result<DeadLettered> {
+        let Some(dlq) = self.dlq.as_ref().filter(|d| d.is_enabled()) else {
+            return Ok(DeadLettered::NoQueue);
+        };
+        let records = letters.len();
+        let Screened {
+            mut writable,
+            refused,
+        } = dlq.screen(with_entries(letters));
+        let mut dropped: Vec<DeadLetter> = refused.into_iter().map(|r| r.tag).collect();
+        if !writable.is_empty() {
+            let entries = writable.iter().map(|(entry, _)| entry.clone()).collect();
+            match dlq.write_confirmed(entries).await {
+                Ok(()) => {}
+                Err(DlqError::Refused(over)) => {
+                    let (gone, kept): (Vec<_>, Vec<_>) = writable
+                        .into_iter()
+                        .partition(|(entry, _)| over.contains(entry));
+                    dropped.extend(gone.into_iter().map(|(_, letter)| letter));
+                    writable = kept;
                 }
-            } else {
-                entries.push(entry);
-                held.push(letter);
+                Err(dlq_err) => return Err(write_failed(dlq_err, records)),
             }
         }
-        if entries.is_empty() {
-            return Ok(DeadLettered::Held { dropped });
-        }
-        let letters = held;
-        if let Err(dlq_err) = dlq.write_confirmed(entries).await {
-            if scalo::logger::log_debounced(&DLQ_WRITE_FAILED_AT, DLQ_LOG_EVERY_MS) {
+        let placed = writable.into_iter().map(|(_, letter)| letter);
+        Ok(self.count_dead_letters(placed, dropped))
+    }
+
+    /// Count and log the letters a write `placed`, and those no backend can hold.
+    fn count_dead_letters(
+        &self,
+        placed: impl IntoIterator<Item = DeadLetter>,
+        dropped: impl IntoIterator<Item = DeadLetter>,
+    ) -> DeadLettered {
+        let mut lost = 0;
+        for letter in dropped {
+            lost += 1;
+            self.metrics
+                .add_dead_letters_dropped(DroppedDeadLetter::TooLarge.as_str(), 1);
+            if scalo::logger::log_debounced(&DLQ_REFUSED_WARNED_AT, DLQ_LOG_EVERY_MS) {
                 error!(
-                    error = %dlq_err,
-                    records = letters.len(),
-                    "The DLQ refused a dead-letter write, so its records stay undelivered (debounced, max 1/5s)"
+                    source = %letter.source,
+                    topic = %letter.topic,
+                    fetched_at = letter.fetched_at(),
+                    bytes = letter.payload.len(),
+                    reason = %letter.reason,
+                    "A dead letter no DLQ backend can hold was dropped. Counted in \
+                     pipeline_dead_letters_dropped_total"
                 );
             }
-            return Err(dlq_err.into());
         }
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             static DLQ_SAMPLES: AtomicU64 = AtomicU64::new(0);
-            for letter in &letters {
+            for letter in placed {
                 self.metrics.inc_messages_dlq();
                 security::record_dlq("transport_failure", &letter.reason, Some(&letter.topic));
                 if scalo::logger::log_sampled(&DLQ_SAMPLES, 100) {
@@ -1098,7 +1171,55 @@ impl PipelineState {
                 }
             }
         }
-        Ok(DeadLettered::Held { dropped })
+        DeadLettered::Held { dropped: lost }
+    }
+
+    /// Whether the dead-letter queue, as it was built at the start, keeps a
+    /// site's largest record whole.
+    pub(crate) fn dlq_keeps_whole(&self) -> bool {
+        self.dlq_keeps_whole
+    }
+
+    /// Write `letters`, each with the caller's tag, to the dead-letter queue
+    /// whole, for as long as it takes a backend to hold them. The answer is the
+    /// tags of those it holds. A letter it can't hold whole, or any where there
+    /// is no queue, is logged and its tag left out.
+    pub async fn dead_letter_whole<T>(&self, letters: Vec<(DeadLetter, T)>) -> Vec<T> {
+        let dlq = self.dlq.as_ref().filter(|dlq| dlq.is_enabled());
+        let mut entries = Vec::with_capacity(letters.len());
+        let mut unheld = Vec::new();
+        for (letter, tag) in letters {
+            let entry = dlq.map(|dlq| dlq.cap(letter.entry()));
+            match entry.filter(|entry| entry.payload.len() == letter.payload.len()) {
+                Some(entry) => entries.push((entry, (letter, tag))),
+                None => unheld.push(letter),
+            }
+        }
+        let mut held = Vec::with_capacity(entries.len());
+        if let Some(dlq) = dlq {
+            let placement = dlq
+                .place_confirmed(entries, None, std::future::pending())
+                .await;
+            unheld.extend(placement.dropped.into_iter().map(|dropped| dropped.tag.0));
+            for (_, (letter, tag)) in placement.placed {
+                self.metrics.inc_messages_dlq();
+                security::record_dlq("relayed_record", &letter.reason, None);
+                held.push(tag);
+            }
+        }
+        if let Some(letter) = unheld.first()
+            && scalo::logger::log_debounced(&DLQ_UNHELD_WARNED_AT, DLQ_LOG_EVERY_MS)
+        {
+            error!(
+                source = %letter.source,
+                bytes = letter.payload.len(),
+                reason = %letter.reason,
+                records = unheld.len(),
+                dlq.max_payload_bytes = ?self.config().dlq.max_payload_bytes,
+                "The DLQ can't hold a dead letter whole, so its source keeps it (debounced, max 1/5s)"
+            );
+        }
+        held
     }
 
     /// Publish `pipeline_delivery_guarantee{listener, guarantee, reason}`
@@ -1862,6 +1983,7 @@ mod tests {
                 ..Default::default()
             })),
             dlq: None,
+            dlq_keeps_whole: false,
             metrics,
             intake: TaskTracker::new(),
             shutdown: CancellationToken::new(),
@@ -2154,7 +2276,9 @@ mod tests {
         // The service directory replaced by a file: the next write is refused.
         std::fs::remove_dir_all(dir.path().join("dfe-fetcher")).unwrap();
         std::fs::write(dir.path().join("dfe-fetcher"), b"not a directory").unwrap();
+        tokio::time::pause();
         let refused = state.dead_letter(vec![letter(3)]).await;
+        tokio::time::resume();
         assert!(matches!(refused, Err(Error::Dlq(_))), "{refused:?}");
 
         let without = make_pipeline_state();
@@ -2199,27 +2323,154 @@ mod tests {
             None,
             dlq,
         );
-        let big = DeadLetter {
-            topic: Arc::from("t_land"),
-            source: Arc::default(),
-            stamped: false,
-            payload: Bytes::from(vec![b'x'; 4_000]),
-            reason: "refused".into(),
+        let big = || vec![letter_of("t_land", 4_000)];
+        let both = async {
+            [
+                state.dead_letter(big()).await,
+                state.dead_letter_once(big()).await,
+            ]
         };
-
-        let outcome = tokio::time::timeout(Duration::from_secs(5), state.dead_letter(vec![big]))
+        let outcomes = tokio::time::timeout(Duration::from_secs(5), both)
             .await
-            .expect("answered at once, not held")
-            .expect("a refusal is not a DLQ failure");
-
-        assert_eq!(outcome, DeadLettered::Held { dropped: 1 });
+            .expect("answered at once, not held");
+        for outcome in outcomes {
+            let outcome = outcome.expect("a refusal is not a DLQ failure");
+            assert_eq!(outcome, DeadLettered::Held { dropped: 1 });
+        }
         assert_eq!(
             recorder.counter(
                 "pipeline_dead_letters_dropped_total",
                 &[("reason", "too_large")]
             ),
-            Some(1)
+            Some(2)
         );
+    }
+
+    /// The entries in the DLQ file under `dir`.
+    fn filed(dir: &std::path::Path) -> Vec<DlqEntry> {
+        std::fs::read_to_string(dir.join("dfe-fetcher/dlq.ndjson"))
+            .expect("the DLQ file")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a DLQ entry"))
+            .collect()
+    }
+
+    fn file_dlq(dir: &std::path::Path, max_payload_bytes: Option<usize>) -> Dlq {
+        let mut config = Config::default().dlq;
+        config.enabled = true;
+        config.mode = scalo::dlq::DlqMode::FileOnly;
+        config.file.path = dir.to_path_buf();
+        config.max_payload_bytes = max_payload_bytes;
+        Dlq::spawn(&config, "dfe-fetcher", None, CancellationToken::new()).expect("dlq")
+    }
+
+    /// A Kafka-only DLQ on a broker that isn't there.
+    fn kafka_dlq(message_max_bytes: Option<i32>, max_payload_bytes: Option<usize>) -> Dlq {
+        let mut kafka = scalo::transport::KafkaConfig {
+            brokers: vec!["127.0.0.1:1".into()],
+            group: String::new(),
+            ..scalo::transport::KafkaConfig::default()
+        };
+        kafka.sizing.producer.message_max_bytes = message_max_bytes;
+        let mut config = Config::default().dlq;
+        config.enabled = true;
+        config.mode = scalo::dlq::DlqMode::KafkaOnly;
+        config.file.enabled = false;
+        config.kafka.enabled = true;
+        config.kafka.send_timeout_ms = 300;
+        config.max_payload_bytes = max_payload_bytes;
+        Dlq::spawn(
+            &config,
+            "dfe-fetcher",
+            Some(&kafka),
+            CancellationToken::new(),
+        )
+        .expect("dlq")
+    }
+
+    fn letter_of(topic: &str, bytes: usize) -> DeadLetter {
+        DeadLetter {
+            topic: Arc::from(topic),
+            source: Arc::from("north-1"),
+            stamped: false,
+            payload: Bytes::from(vec![b'x'; bytes]),
+            reason: "refused".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_letter_the_dlq_cannot_hold_whole_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        // Each case has the payload sizes sent, and those the DLQ holds.
+        for (case, dlq, sent, held) in [
+            ("no DLQ", None, vec![10, 20], vec![]),
+            ("off", Some(Dlq::disabled()), vec![10, 20], vec![]),
+            (
+                "a file with a cap",
+                Some(file_dlq(dir.path(), Some(100))),
+                vec![10, 101, 100],
+                vec![10, 100],
+            ),
+            (
+                "Kafka's default cap",
+                Some(kafka_dlq(None, None)),
+                vec![900 * 1024],
+                vec![],
+            ),
+            (
+                "Kafka's message limit",
+                Some(kafka_dlq(Some(2_000), Some(usize::MAX))),
+                vec![4_000],
+                vec![],
+            ),
+        ] {
+            let mut state = make_pipeline_state();
+            state.dlq = dlq;
+            let letters = sent.iter().map(|&bytes| (letter_of("", bytes), bytes));
+            let writing = state.dead_letter_whole(letters.collect());
+            let found = tokio::time::timeout(Duration::from_secs(5), writing)
+                .await
+                .expect(case);
+            assert_eq!(found, held, "{case}");
+        }
+        let held: Vec<usize> = filed(dir.path())
+            .iter()
+            .map(|entry| entry.payload.len())
+            .collect();
+        assert_eq!(held, [10, 100], "only the file took any, and those whole");
+    }
+
+    /// A letter counts once a write holds it, and names a destination only
+    /// where it has one.
+    #[tokio::test]
+    async fn a_failed_write_holds_no_letter_until_a_later_one_lands() {
+        let recorder = crate::metrics::recorded::Recorder::new();
+        let _recording = recorder.install();
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = make_pipeline_state();
+        state.metrics = Arc::new(crate::metrics::recorded::observed());
+        state.dlq = Some(file_dlq(dir.path(), None));
+        let counted = || recorder.counter("records_dlq_total", &[]).unwrap_or(0);
+        let letters = vec![(letter_of("", 10), 1), (letter_of("web_land", 20), 2)];
+
+        let service = dir.path().join("dfe-fetcher");
+        let aside = dir.path().join("aside");
+        std::fs::rename(&service, &aside).unwrap();
+        std::fs::write(&service, b"not a directory").unwrap();
+        let mut writing = std::pin::pin!(state.dead_letter_whole(letters));
+        let early = tokio::time::timeout(Duration::from_secs(1), &mut writing).await;
+        assert!(early.is_err(), "the DLQ is broken: {early:?}");
+        assert_eq!(counted(), 0);
+
+        std::fs::remove_file(&service).unwrap();
+        std::fs::rename(&aside, &service).unwrap();
+        assert_eq!(writing.await, [1, 2]);
+        let held: Vec<_> = filed(dir.path())
+            .into_iter()
+            .map(|entry| (entry.payload.len(), entry.destination))
+            .collect();
+        assert_eq!(held, [(10, None), (20, Some("web_land".to_owned()))]);
+        assert_eq!(counted(), 2);
     }
 
     // -- update_metrics --
@@ -2245,6 +2496,7 @@ mod tests {
                 scalo::memory::UsageSource::Reservations,
             )),
             dlq: None,
+            dlq_keeps_whole: false,
             metrics: Arc::clone(&metrics),
             intake: TaskTracker::new(),
             shutdown: CancellationToken::new(),

@@ -30,9 +30,12 @@
 
 pub mod builtin;
 pub mod resolve;
+mod signed_files;
 mod unknown;
 
 pub use builtin::{Block, BuiltinInstance, REGISTRY};
+pub(crate) use signed_files::keeps_records_whole;
+pub use signed_files::{ClosedGap, MAX_RECORD, SignedFilesConfig, SignedSite, SignedSiteWrites};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -85,6 +88,8 @@ pub type SharedConfig = scalo::config::shared::SharedConfig<Config>;
 ///   `vault:` specs resolved first
 /// - `ingest.*` -- the listener is closed and started again, `auth_token`
 ///   resolved first
+/// - `signed_files.*` -- the reader is closed and opened again, each
+///   `public_keys_file` read afresh
 /// - `extractors.*` -- a container extractor added, removed or changed is
 ///   started, stopped or replaced, and the Vector extractor is rebuilt, as it
 ///   is when the topic suffix changes
@@ -118,6 +123,9 @@ pub struct Config {
 
     /// HTTP ingest server configuration (for container extractors to post data).
     pub ingest: IngestConfig,
+
+    /// Signed files from remote sites, read from a folder.
+    pub signed_files: SignedFilesConfig,
 
     /// Kafka producer configuration (output).
     pub kafka: KafkaConfig,
@@ -354,6 +362,7 @@ impl Default for Config {
             sources: SourcesConfig::default(),
             extractors: ExtractorsConfig::default(),
             ingest: IngestConfig::default(),
+            signed_files: SignedFilesConfig::default(),
             kafka: KafkaConfig::default(),
             metrics: MetricsConfig::default(),
             dlq: default_dlq(),
@@ -405,8 +414,8 @@ impl Config {
     }
 
     /// Whether anything in this config can produce a record: an enabled source,
-    /// a container extractor, the Vector extractor's gRPC receiver, or the
-    /// ingest listener.
+    /// a container extractor, the Vector extractor's gRPC receiver, the ingest
+    /// listener, or the signed files reader.
     ///
     /// The idle gate's `work_state` and the transport checks in
     /// [`validate`](Self::validate) read the same predicate, so an empty config
@@ -419,6 +428,7 @@ impl Config {
             || !self.extractors.containers.is_empty()
             || self.extractors.vector.enabled
             || self.ingest.enabled
+            || self.signed_files.enabled
     }
 
     /// Load configuration with cascade: CLI -> ENV -> .env -> file -> defaults
@@ -544,6 +554,7 @@ impl Config {
         registry::register("sources", &self.sources);
         registry::register("extractors", &self.extractors);
         registry::register("ingest", &self.ingest);
+        registry::register("signed_files", &self.signed_files);
         registry::register("kafka", &self.kafka);
         registry::register("metrics", &self.metrics);
         registry::register("dlq", &self.dlq);
@@ -558,9 +569,12 @@ impl Config {
     }
 
     /// The DLQ as this deployment can run it: a gRPC-only fetcher has no broker
-    /// for its Kafka backend.
+    /// for its Kafka backend, and one that reads signed files cuts no payload.
     pub(crate) fn runnable_dlq(&self) -> DlqConfig {
         let mut dlq = self.dlq.clone();
+        if self.signed_files.enabled {
+            dlq.max_payload_bytes.get_or_insert(usize::MAX);
+        }
         dlq.kafka.enabled &= self.output.uses_bus();
         dlq
     }
@@ -726,6 +740,9 @@ impl Config {
                     .into(),
             ));
         }
+
+        self.signed_files
+            .validate(&self.cursor.directory, &self.runnable_dlq())?;
 
         // Validate source filter expressions (CEL). Driven by the same table
         // the pipeline routes on, so a filter cannot be validated here and then
@@ -6083,6 +6100,13 @@ mod tests {
         let mut ingest = Config::default();
         ingest.ingest.enabled = true;
         assert!(ingest.has_work(), "the ingest listener is work on its own");
+
+        let mut signed_files = Config::default();
+        signed_files.signed_files.enabled = true;
+        assert!(
+            signed_files.has_work(),
+            "the signed files reader is work on its own"
+        );
     }
 
     /// A connection id resolves to its block's filter through the registry:

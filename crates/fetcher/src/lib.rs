@@ -53,6 +53,7 @@ mod permit;
 pub mod pipeline;
 pub mod profiles;
 pub mod scheduler;
+pub mod signed_files;
 
 pub use error::{Error, Result};
 

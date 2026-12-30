@@ -6,6 +6,7 @@ How dfe-fetcher is built, and how to set up each cloud source it pulls from.
 - [Cloud and SaaS Setup Guides](cloud-setup/README.md)
 - [Source framework](internals.md) -- the readers, the tick and cursors
 - [Emitter](delivery.md) -- the send path, dead letters, delivery guarantees and the fields every record carries
+- [Signed files](signed-files.md) -- records from a remote site that arrive as files
 - [Extractors](extractors.md) -- the container and Vector extractors, and when to use each over a profile
 - [Reference](reference/README.md)
 - [Testing](testing.md) -- test levels and the shared test services

@@ -841,6 +841,39 @@ ingest:
     enabled: true
 
 # =============================================================================
+# Signed files -- HOT-RELOADED: a change closes the reader and opens it again
+# =============================================================================
+# Reads the numbered, signed files a dfe-receiver at a remote site writes, from
+# the folder they are copied to. Each site writes to its own orgs and sources
+# alone. See docs/reference/configuration.md.
+# Enabled, it needs dlq.file.durable: true, and dlq.max_payload_bytes unset or at
+# least 921600.
+signed_files:
+  enabled: false
+  # path: /srv/incoming                       # never written to
+  # One reader to a directory, on a volume that outlives the pod and outside
+  # `path`. Unset: <cursor.directory>/signed-files
+  # state_path: /var/lib/dfe-fetcher/signed-files
+  # sites:
+  #   north-1:
+  #     public_keys_file: /etc/dfe-sites/north-1.pub   # or public_keys, a list of PEM texts
+  #     writes:
+  #       - org: acme
+  #         sources: [web, dns]
+  #     # Files the site no longer has, by the generation in their names.
+  #     closed_gaps:
+  #       - generation: 0198c0de-0000-7000-8000-00000000000a
+  #         first: 41
+  #         last: 43
+  #         why: "the site lost its disk"
+  #     # Set once the site's sender was meant to start again.
+  #     accept_generation: 0198c0de-0000-7000-8000-00000000000b
+  settle_ms: 3600000          # 1 h, then a file is missing
+  quiet_ms: 7200000           # 2 h without a list, then a site is quiet
+  max_open_files: 2           # of one site. state_path needs room for that many a site
+  max_record_bytes: 16777216  # 16MB, never below the site's own
+
+# =============================================================================
 # Output transport -- REQUIRES RESTART
 # =============================================================================
 # Transport connections are established at startup.

@@ -119,7 +119,7 @@ flowchart LR
 1. A flush's records go out `accumulate.in_flight` at a time: as one block when every default output is Kafka, else as concurrent sends. A routed record goes out as its own send.
 2. Every record ends sent, dead-lettered or backpressured.
 3. The backpressured ones are held and sent again to the outputs that haven't taken them, until they take them or the source stops. The wait doubles from 200 ms to 5 s and resets when a pass delivers any. A timed-out delivery, a lost broker or a missing topic is backpressure too. The batch keeps its memory lease meanwhile. With acknowledgements on, ingest answers `503` instead and a Vector push is held for up to about 25 s, then answered `UNAVAILABLE` ([extractors](extractors.md#scaling-and-failure)).
-4. A record the transport rejects, and would reject again, goes to the DLQ. By default only Kafka's copy of its payload is cut, to 512 KiB or lower to fit `message.max.bytes`. A set `dlq.max_payload_bytes` cuts it on every backend.
+4. A record the transport rejects, and would reject again, goes to the DLQ. By default only Kafka's copy of its payload is cut, to 512 KiB or lower to fit `message.max.bytes`, and with `signed_files` enabled none is. A set `dlq.max_payload_bytes` cuts it on every backend.
 
 After the shutdown signal or a reload that stops a scheduled source, a held batch is re-sent for 6 s more once the send in flight returns. A scheduled source then ends its tick with no checkpoint and the next start fetches the rows again. At shutdown, a container's stdout line or a record answered before delivery is then dropped and counted. A reload keeps holding both.
 

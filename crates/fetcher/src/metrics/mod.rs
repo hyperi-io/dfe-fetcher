@@ -26,6 +26,8 @@ use dfe_fetcher_core::metric_names as fw;
 use scalo::metrics::{MetricsManager, ServiceMetrics};
 use scalo::scaling::RateWindow;
 
+use crate::signed_files::series;
+
 /// What became of extractor records that were not delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractorFailure {
@@ -348,11 +350,24 @@ impl Metrics {
         metrics::describe_counter!(
             crate::emit::USAGE_INGESTED_BYTES_TOTAL,
             metrics::Unit::Bytes,
-            "Bytes of the records the outputs accepted, as fetched before the fetcher stamped them, by org_id"
+            "Bytes of the records the outputs accepted, as fetched before the fetcher stamped them, by org_id. The records of a site's signed file count again when the file is read again"
         );
         metrics::describe_counter!(
             "rules_hits_total",
             "Records each output route matched, by rule_set (output.routes) and rule (route-<n>)"
+        );
+        metrics::describe_counter!(
+            series::DELIVERED,
+            "Records of a site's signed files delivered, by site. A file read again counts again"
+        );
+        metrics::describe_counter!(
+            series::DEAD_LETTERED,
+            "Records of a site's signed files in the dead-letter queue, by site and reason. A file read again counts again"
+        );
+        metrics::describe_gauge!(
+            series::LAST_FINISHED,
+            metrics::Unit::Seconds,
+            "When a site's last signed file was finished, by site. A site that sends only files never contacts dfe-receiver, so an alert on such a site reads this. 0 after a restart until a file is finished, NaN once the site is out of the config"
         );
         describe_framework_metrics();
 
@@ -774,7 +789,7 @@ pub(crate) mod recorded {
         }
 
         /// Every series in one snapshot, which drains what it reads.
-        fn snapshot(&self) -> Vec<Series> {
+        pub(crate) fn snapshot(&self) -> Vec<Series> {
             self.0
                 .snapshotter()
                 .snapshot()

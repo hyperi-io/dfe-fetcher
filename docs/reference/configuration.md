@@ -120,6 +120,34 @@ An enabled source's identity fields resolve at startup. One that can't be resolv
 
 The fetcher is built without the AWS Secrets Manager resolver. An `aws:` spec fails the load in an enabled source's credential fields, in a container extractor's `env` and in any `credential_secret` or `private_key_secret`, enabled or not. In an enabled source's identity field or `ingest.auth_token` it stops startup. On a reload the running sources are kept.
 
+## Signed files
+
+`signed_files` reads the numbered, signed files a dfe-receiver at a remote site writes, from the folder they're copied to. It's off by default. [signed-files.md](../signed-files.md) is the guide.
+
+| Key | Default | What it does |
+|---|---|---|
+| `enabled` | `false` | reads the folder |
+| `path` | required | the folder, never written to |
+| `state_path` | `<cursor.directory>/signed-files` | what has been read, on a volume that outlives the pod and outside `path` |
+| `settle_ms` | `3600000` | how long until a file counts as missing |
+| `quiet_ms` | `7200000` | how old a site's newest list can be |
+| `max_open_files` | `2` | files of one site read at once. The volume of `state_path` needs room for a copy of that many files a site. Records read ahead take up to twice that many MiB of memory a site, 4 MiB at the default, or more where one record is over 1 MiB, and the memory guard doesn't count them |
+| `max_record_bytes` | `16777216` | largest record as a line of its file, never below the site's own |
+
+Each entry of `sites` is a site's name (1 to 64 of `a-z`, `0-9` and `-`) with these keys:
+
+| Key | What it does |
+|---|---|
+| `public_keys_file` | the file of the site's public keys in PEM, read again on each reload |
+| `public_keys` | the keys themselves, one PEM text each. Set this or `public_keys_file`, not both |
+| `writes` | a list of `org` and its `sources`, each org once |
+| `closed_gaps` | missing files to stop reporting: `generation`, `first`, `last` and `why` |
+| `accept_generation` | the new generation, after the site's sender was meant to start again |
+
+The generation is the UUID in the site's file names.
+
+While it's enabled, the dead-letter queue has to keep a 900 KiB record whole or the load fails. That takes `dlq.enabled`, `dlq.file.enabled`, `dlq.file.durable` and any `dlq.mode` but `kafka_only`. Unset, `dlq.max_payload_bytes` then cuts nothing. A value under `921600` is refused.
+
 ## REST client TLS
 
 `rest_client.tls` is scalo's client TLS section, read by the clients of every REST source and every credential exchange (the AWS `AssumeRole` call to STS included). The URL's host is the name checked, so `server_name` is rejected. A change needs a restart.
@@ -208,7 +236,7 @@ The file is polled for a change every 5 s, or every `config_reload_secs` where t
 
 Each source reads its filter, the routes, the topic suffix, the org, `unwrap_nested_json`, its batch bounds, the oversize policy and the memory brake once per tick. A change to `accumulate.in_flight` rebuilds every running source. `/ingest`, the Vector extractor and the container extractors keep the old `accumulate` values until a reload rebuilds them (below) or the process restarts. The scheduler re-reads the interval, the jitter and the `cursor` window settings. A reload that adds, removes or changes a source starts, stops or rebuilds that source as a restart would, its `env:` and `vault:` specs resolved first.
 
-A reload that changes `ingest` closes the listener and starts it again. One that adds, removes or changes a container extractor starts, stops or replaces that container. One that changes `extractors.vector` or the topic suffix rebuilds the Vector extractor. A listener that can't bind stops the process at startup. A reload to such settings goes back to the last working ones instead. The listener stays stopped and is retried every 30 s where it was off before, where the last settings fail too or where the reload changed `/ingest`'s token or `allow_unauthenticated` or Vector's `listen_tls` or `allow_insecure_transport` ([Extractors](../extractors.md#shutdown-reload-and-timeouts)).
+A reload that changes `ingest` closes the listener and starts it again. One that changes `signed_files` or a site's key file closes the reader and opens it again. One that adds, removes or changes a container extractor starts, stops or replaces that container. One that changes `extractors.vector` or the topic suffix rebuilds the Vector extractor. A listener that can't bind stops the process at startup. A reload to such settings goes back to the last working ones instead. The listener stays stopped and is retried every 30 s where it was off before, where the last settings fail too or where the reload changed `/ingest`'s token or `allow_unauthenticated` or Vector's `listen_tls` or `allow_insecure_transport` ([Extractors](../extractors.md#shutdown-reload-and-timeouts)).
 
 These are read once and need a restart: the outputs (but not `output.routes` or the topic suffix), the DLQ, the memory guard, the cursor store, `metrics`, `scaling`, `version_check`, `rest_client`, `scheduler.max_concurrent_fetches`, `config_reload_secs` and the instance id. On Kubernetes the chart rolls the pod for any config edit outside the deployment contract's `hot_paths` (`crates/fetcher/src/deployment.rs`). Most edits there restart the pod.
 
