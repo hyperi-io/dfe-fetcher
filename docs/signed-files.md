@@ -51,3 +51,4 @@ A site rebuilt with an empty queue counts from 1 under a new generation. Its rec
 | `signed_files_rejected_total{reason}` | A steady rise: damaged or unreadable files |
 | `dfe_fetcher_signed_files_records_dead_lettered_total{site,reason}` | Any rise. `not_allowed` is a pair not in `writes` |
 | `dfe_fetcher_signed_files_last_finished_timestamp_seconds{site}` | A time that stops moving while files arrive |
+| `dfe_fetcher_signed_files_held{site}` | 1: a dead letter has no place in the queue, so its file waits. The log line has the reason and the numbers of the files not finished |

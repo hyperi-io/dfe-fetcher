@@ -543,8 +543,6 @@ const DLQ_PURGE_WAIT: Duration = Duration::from_secs(5);
 const DLQ_LOG_EVERY_MS: u64 = 5_000;
 /// When a dead letter no DLQ backend can hold was last logged.
 static DLQ_REFUSED_WARNED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// When a dead letter handed back to its source was last logged.
-static DLQ_UNHELD_WARNED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// When a failed DLQ write was last logged.
 static DLQ_WRITE_FAILED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// When a record the stamp could not reach was last logged.
@@ -1189,19 +1187,25 @@ impl PipelineState {
         self.dlq_keeps
     }
 
+    /// Why [`Self::dead_letter_whole`] leaves a letter out.
+    pub(crate) fn why_unplaced(&self) -> &'static str {
+        match self.dlq.as_ref() {
+            Some(dlq) if dlq.is_enabled() => "it's over the most the dead-letter queue keeps whole",
+            _ => "the dead-letter queue is off",
+        }
+    }
+
     /// Write `letters`, each with the caller's tag, to the dead-letter queue
     /// whole, for as long as it takes a backend to hold them. The answer is the
     /// tags of those it holds. A letter it can't hold whole, or any where there
-    /// is no queue, is logged and its tag left out.
+    /// is no queue, has its tag left out.
     pub async fn dead_letter_whole<T>(&self, letters: Vec<(DeadLetter, T)>) -> Vec<T> {
         let dlq = self.dlq.as_ref().filter(|dlq| dlq.is_enabled());
         let mut entries = Vec::with_capacity(letters.len());
-        let mut unheld = Vec::new();
         for (letter, tag) in letters {
             let entry = dlq.map(|dlq| dlq.cap(letter.entry()));
-            match entry.filter(|entry| entry.payload.len() == letter.payload.len()) {
-                Some(entry) => entries.push((entry, (letter, tag))),
-                None => unheld.push(letter),
+            if let Some(entry) = entry.filter(|e| e.payload.len() == letter.payload.len()) {
+                entries.push((entry, (letter, tag)));
             }
         }
         let mut held = Vec::with_capacity(entries.len());
@@ -1209,24 +1213,11 @@ impl PipelineState {
             let placement = dlq
                 .place_confirmed(entries, None, std::future::pending())
                 .await;
-            unheld.extend(placement.dropped.into_iter().map(|dropped| dropped.tag.0));
             for (_, (letter, tag)) in placement.placed {
                 self.metrics.inc_messages_dlq();
                 security::record_dlq("relayed_record", &letter.reason, None);
                 held.push(tag);
             }
-        }
-        if let Some(letter) = unheld.first()
-            && scalo::logger::log_debounced(&DLQ_UNHELD_WARNED_AT, DLQ_LOG_EVERY_MS)
-        {
-            error!(
-                source = %letter.source,
-                bytes = letter.payload.len(),
-                reason = %letter.reason,
-                records = unheld.len(),
-                dlq.max_payload_bytes = ?self.config().dlq.max_payload_bytes,
-                "The DLQ can't hold a dead letter whole, so its source keeps it (debounced, max 1/5s)"
-            );
         }
         held
     }

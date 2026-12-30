@@ -323,8 +323,9 @@ impl SiteReader {
         tokio::task::spawn_blocking(move || write_keys(&listen, &pem)).await??;
         let receiver = Arc::new(SignedFileReceiver::open(&site.listen).await?);
         let held = Arc::clone(&receiver);
+        series::held(&site.name).set(0.0);
         let gaps = match Gaps::new(held, &site.name, &site.entry, &common.reported).await {
-            Ok(gaps) => gaps,
+            Ok(gaps) => Arc::new(gaps),
             Err(e) => {
                 receiver.close().await?;
                 return Err(e.into());
@@ -337,12 +338,14 @@ impl SiteReader {
             metrics: Arc::clone(&common.metrics),
             site: rules(&site.name, &site.entry),
             topic_suffix: site.topic_suffix.clone(),
+            gaps: Arc::clone(&gaps),
+            unplaced: parking_lot::Mutex::default(),
             wait_warned_at: AtomicU64::new(0),
         };
         Ok(Self {
             receiver,
             sending: Arc::new(sending),
-            gaps: Arc::new(gaps),
+            gaps,
             common: Arc::clone(common),
             out: JoinSet::new(),
             waiting: None,
@@ -504,7 +507,18 @@ struct Sending {
     metrics: Arc<Metrics>,
     site: Site,
     topic_suffix: String,
+    gaps: Arc<Gaps>,
+    unplaced: parking_lot::Mutex<Unplaced>,
     wait_warned_at: AtomicU64,
+}
+
+/// The dead letters of a site that the queue has no place for.
+#[derive(Default)]
+struct Unplaced {
+    /// Set once one is left out, which lasts until the site is opened again.
+    is_left_out: bool,
+    /// The reason and the files the log last gave.
+    said: Option<(&'static str, String)>,
 }
 
 impl Sending {
@@ -561,7 +575,7 @@ impl Sending {
             tokio::time::sleep(BACKPRESSURE_BACKOFF.delay(failures)).await;
         }
         if !letters.is_empty() {
-            for (token, fault) in self.pipeline.dead_letter_whole(letters).await {
+            for (token, fault) in self.place(letters).await {
                 series::dead_lettered(self.site.name(), fault).increment(1);
                 done.push(token);
             }
@@ -572,6 +586,53 @@ impl Sending {
                 .increment(bytes);
         }
         done
+    }
+
+    /// Dead-letter each of `letters`, and answer the tags of those that have a
+    /// place.
+    async fn place(&self, letters: Vec<Letter>) -> Vec<(SignedFileToken, Fault)> {
+        let count = letters.len();
+        let mut placing = std::pin::pin!(self.pipeline.dead_letter_whole(letters));
+        let placed = match tokio::time::timeout(STUCK_AFTER, &mut placing).await {
+            Ok(placed) => placed,
+            Err(_) => {
+                self.hold("the dead-letter queue takes nothing now").await;
+                placing.await
+            }
+        };
+        if placed.len() < count {
+            self.unplaced.lock().is_left_out = true;
+            self.hold(self.pipeline.why_unplaced()).await;
+            return placed;
+        }
+        let mut unplaced = self.unplaced.lock();
+        if !unplaced.is_left_out && unplaced.said.take().is_some() {
+            series::held(self.site.name()).set(0.0);
+        }
+        placed
+    }
+
+    /// Show that a dead letter has no place, and log it where the reason or the
+    /// files that wait are new.
+    async fn hold(&self, why: &'static str) {
+        let site = self.site.name();
+        series::held(site).set(1.0);
+        let files = self.gaps.waiting().await;
+        let files = files.unwrap_or_else(|e| format!("can't be read: {e}"));
+        let now = Some((why, files));
+        let mut unplaced = self.unplaced.lock();
+        if unplaced.said == now {
+            return;
+        }
+        unplaced.said = now;
+        if let Some((why, files)) = &unplaced.said {
+            error!(
+                site,
+                error = why,
+                %files,
+                "A dead letter of a site has no place in the queue, so its file waits"
+            );
+        }
     }
 
     /// Hold each of `rows` to the site's rules: those to send, and those to

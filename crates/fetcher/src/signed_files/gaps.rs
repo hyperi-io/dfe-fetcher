@@ -26,6 +26,8 @@ use crate::signed_files::series;
 
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 const FAIL_WARN_EVERY_MS: u64 = 60_000;
+/// The most runs of files a log line names of one generation.
+const RUNS_SAID: usize = 16;
 
 /// What has been logged and counted of each site served, kept over a reload.
 /// Each site has its own lock, as a look at one can take a while.
@@ -144,6 +146,42 @@ impl Gaps {
         Ok(finished)
     }
 
+    /// The numbers of the files that are neither finished nor in a gap, by
+    /// generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the reader is closed.
+    pub async fn waiting(&self) -> TransportResult<String> {
+        let gaps = self.receiver.gaps().await?;
+        let mut all = Vec::new();
+        for start in self.receiver.sites().await? {
+            let generation = start.generation;
+            let mut done = self.receiver.finished(&start.site, generation).await?;
+            let missing = gaps.iter().filter(|gap| gap.generation == generation);
+            done.extend(missing.map(|gap| (gap.first, gap.last)));
+            let left = left_of(start.highest, done);
+            if left.is_empty() {
+                continue;
+            }
+            let more = if left.len() > RUNS_SAID {
+                " and more"
+            } else {
+                ""
+            };
+            let runs: Vec<String> = left
+                .iter()
+                .take(RUNS_SAID)
+                .map(|(first, last)| match last - first {
+                    0 => first.to_string(),
+                    _ => format!("{first}-{last}"),
+                })
+                .collect();
+            all.push(format!("{} of {generation}{more}", runs.join(", ")));
+        }
+        Ok(all.join(" and "))
+    }
+
     /// Set the time of the last finished file when there are more of them.
     async fn time_finished(&self, known: &mut Known) -> TransportResult<()> {
         for (generation, count) in self.finished().await? {
@@ -225,5 +263,42 @@ impl Gaps {
             }
         }
         Ok(())
+    }
+}
+
+/// The runs of 1 to `highest` that are in none of `done`.
+fn left_of(highest: u64, mut done: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    done.sort_unstable();
+    let (mut left, mut next) = (Vec::new(), 1);
+    for (first, last) in done {
+        if first > next {
+            left.push((next, first - 1));
+        }
+        next = next.max(last.saturating_add(1));
+    }
+    if next <= highest {
+        left.push((next, highest));
+    }
+    left
+}
+
+#[cfg(test)]
+mod tests {
+    use super::left_of;
+
+    #[test]
+    fn the_files_left_are_those_in_no_run() {
+        for (highest, done, left) in [
+            (0, vec![], vec![]),
+            (3, vec![], vec![(1, 3)]),
+            (
+                9,
+                vec![(7, 7), (2, 3), (3, 5)],
+                vec![(1, 1), (6, 6), (8, 9)],
+            ),
+            (4, vec![(1, 4)], vec![]),
+        ] {
+            assert_eq!(left_of(highest, done.clone()), left, "{highest}: {done:?}");
+        }
     }
 }
