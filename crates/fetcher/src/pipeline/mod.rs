@@ -664,9 +664,27 @@ impl AckControl for IntakeAcks {
     }
 }
 
-/// Each letter beside its entry in the DLQ.
-fn with_entries(letters: Vec<DeadLetter>) -> impl Iterator<Item = (DlqEntry, DeadLetter)> {
-    letters.into_iter().map(|letter| (letter.entry(), letter))
+/// Each letter beside its entry in `dlq`, which takes its payload. A letter keeps
+/// a payload that the entry has only a part of.
+fn with_entries(
+    dlq: &Dlq,
+    letters: Vec<DeadLetter>,
+) -> impl Iterator<Item = (DlqEntry, DeadLetter)> {
+    letters.into_iter().map(|mut letter| {
+        let entry = dlq.cap(letter.entry());
+        if entry.payload.len() == letter.payload.len() {
+            letter.payload = Bytes::new();
+        }
+        (entry, letter)
+    })
+}
+
+/// `letter` with the payload that its `entry` took.
+fn whole_again(entry: DlqEntry, mut letter: DeadLetter) -> DeadLetter {
+    if letter.payload.is_empty() {
+        letter.payload = entry.payload.into();
+    }
+    letter
 }
 
 /// Log a write of `records` letters that failed, and answer its error.
@@ -1120,7 +1138,7 @@ impl PipelineState {
             return Ok(DeadLettered::NoQueue);
         };
         let records = letters.len();
-        let entries: Vec<(DlqEntry, DeadLetter)> = with_entries(letters).collect();
+        let entries: Vec<(DlqEntry, DeadLetter)> = with_entries(dlq, letters).collect();
         let (_place, hold) = self.dlq_line.join();
         let give_up = Instant::now().checked_add(hold);
         let placement = dlq
@@ -1134,7 +1152,8 @@ impl PipelineState {
             return Err(write_failed(dlq_err, records));
         }
         let placed = placement.placed.into_iter().map(|(_, letter)| letter);
-        let dropped = placement.dropped.into_iter().map(|dropped| dropped.tag);
+        let dropped = placement.dropped.into_iter();
+        let dropped = dropped.map(|dropped| whole_again(dropped.entry, dropped.tag));
         Ok(self.count_dead_letters(placed, dropped))
     }
 
@@ -1152,8 +1171,9 @@ impl PipelineState {
         let Screened {
             mut writable,
             refused,
-        } = dlq.screen(with_entries(letters));
-        let mut dropped: Vec<DeadLetter> = refused.into_iter().map(|r| r.tag).collect();
+        } = dlq.screen(with_entries(dlq, letters));
+        let refused = refused.into_iter();
+        let mut dropped: Vec<DeadLetter> = refused.map(|r| whole_again(r.entry, r.tag)).collect();
         if !writable.is_empty() {
             let _place = self.dlq_line.join();
             let entries = writable.iter().map(|(entry, _)| entry.clone()).collect();
@@ -1163,7 +1183,8 @@ impl PipelineState {
                     let (gone, kept): (Vec<_>, Vec<_>) = writable
                         .into_iter()
                         .partition(|(entry, _)| over.contains(entry));
-                    dropped.extend(gone.into_iter().map(|(_, letter)| letter));
+                    let gone = gone.into_iter();
+                    dropped.extend(gone.map(|(entry, letter)| whole_again(entry, letter)));
                     writable = kept;
                 }
                 Err(dlq_err) => return Err(write_failed(dlq_err, records)),
@@ -2389,6 +2410,21 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).expect("a DLQ entry"))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_letters_payload_is_kept_once_and_comes_back_whole() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let dlq = file_dlq(dir.path(), Some(2_000));
+        for (bytes, beside) in [(1_000, 0), (4_000, 4_000)] {
+            let letter = letter_of("t_land", bytes);
+            let payload = letter.payload.clone();
+            let mut filed = with_entries(&dlq, vec![letter]);
+            let (entry, letter) = filed.next().expect("an entry");
+            assert_eq!(letter.payload.len(), beside, "{bytes}");
+            assert_eq!(entry.payload.len() == bytes, beside == 0, "{bytes}");
+            assert_eq!(whole_again(entry, letter).payload, payload, "{bytes}");
+        }
     }
 
     fn file_dlq(dir: &std::path::Path, max_payload_bytes: Option<usize>) -> Dlq {
