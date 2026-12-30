@@ -19,7 +19,7 @@ signed_files:
 - An outbound `drop` filter of your own drops the records it matches. `transport_filtered_total` counts them, and they count as delivered too.
 - A site whose output is down waits, with its files on disk. The other sites go on.
 - A site whose state can't be opened is logged with the reason and tried again, at most a minute apart. The other sites go on, and the pod stays ready.
-- A site whose folder or state volume fails later shows as `degraded` under `signed_files:<site>` at `/health/detailed` on the ingest port. The pod stays ready while `health.report_only` has `transport:signed-files`, its default.
+- A site whose folder or state volume fails later shows as `degraded` under `signed_files:<site>` at `/health/detailed` on the ingest port. With `ingest` off, look in the log for `A component's health changed`, which names the component and its state. The pod stays ready while `health.report_only` has `transport:signed-files`, its default.
 - The state volume needs room for a copy of each file being read, `max_open_files` for each site.
 - The fetcher never deletes from `path`. Clear old files with a job of your own, once `signed_files_missing` has been 0 since they came.
 

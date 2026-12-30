@@ -879,12 +879,9 @@ impl PipelineState {
         true
     }
 
-    /// What `/readyz` answers: memory pressure, NOT output health.
-    ///
-    /// Every replica shares the output, so failing the probe on it fails them
-    /// all at once -- and an unready pod blocks a Deployment rollout, so an
-    /// output outage during a rollout stalls it indefinitely. Stalling the
-    /// fetch loop is [`Self::is_ready`]'s job and stays where it is.
+    /// The fetcher's own part of `/readyz`: memory pressure. scalo adds the
+    /// components in its health registry, so `/readyz` is also 503 while
+    /// `transport:kafka` is unhealthy, as it is until a broker answers.
     pub fn probe_ready(&self) -> bool {
         !self.memory_guard.under_pressure()
     }

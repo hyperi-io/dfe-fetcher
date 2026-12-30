@@ -448,6 +448,7 @@ async fn run_fetcher_service(
     // Use ServiceRuntime's pre-wired MetricsManager (already started, serving /metrics)
     // and shutdown token (signal handler already installed with K8s pre-stop delay).
     let shutdown_token = runtime.shutdown.clone();
+    tokio::spawn(dfe_fetcher::health::log_changes(shutdown_token.clone()));
 
     // The fetcher's own metric descriptions go to the global recorder, and the
     // service metric set to the runtime's manager.
@@ -545,8 +546,7 @@ async fn run_fetcher_service(
     // is added here.
     {
         let ready_state = Arc::clone(&pipeline_state);
-        // probe_ready, not is_ready: the probe must not fail this pod for an
-        // output outage every replica shares, which would also stall a rollout.
+        // /readyz fails on this or on an unhealthy component of scalo's registry.
         runtime
             .metrics
             .set_readiness_check(move || ready_state.probe_ready());

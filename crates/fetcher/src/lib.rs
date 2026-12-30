@@ -44,6 +44,7 @@ pub mod driver;
 pub mod emit;
 pub mod error;
 pub mod extractor;
+pub mod health;
 pub mod ingest;
 pub mod intakes;
 pub mod json_unwrap;

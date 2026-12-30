@@ -145,13 +145,17 @@ impl Fetcher {
             eprintln!("Skipping: no live Kafka and Docker unavailable for testcontainer");
             return None;
         };
+        Some(Self::on(kafka, broker))
+    }
+
+    fn on(kafka: KafkaTestConfig, broker: Option<SharedContainer>) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join("incoming")).expect("the folder files arrive in");
-        Some(Self {
+        Self {
             dir,
             kafka,
             _broker: broker,
-        })
+        }
     }
 
     fn path(&self) -> &Path {
@@ -499,6 +503,52 @@ async fn the_config_closes_a_gap_and_a_reload_accepts_a_second_generation() {
     assert_eq!(count(&[closed]), 1, "{log}");
 }
 
+/// Two addresses nothing listens on.
+#[cfg(target_os = "linux")]
+fn closed_ports() -> [String; 2] {
+    let bind = || std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    [bind(), bind()].map(|port| port.local_addr().expect("its address").to_string())
+}
+
+/// With ingest off no port names the component that fails, so the log does.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn with_no_broker_the_pod_is_live_and_not_ready_and_the_log_names_kafka() {
+    let [brokers, metrics] = closed_ports();
+    let kafka = KafkaTestConfig {
+        brokers,
+        security_protocol: "PLAINTEXT".into(),
+        sasl_mechanism: None,
+        sasl_user: None,
+        sasl_password: None,
+    };
+    let fetcher = Fetcher::on(kafka, None);
+    let north = Site::new(fetcher.path(), "north-1", "acme", &["signed-no-broker"]).await;
+    fetcher.configure(&[&north]);
+    let _running = fetcher.start_on(&metrics);
+
+    let named = ["health changed", "transport:kafka", "unhealthy"];
+    fetcher.logged(&named).await;
+    for _ in 0..7 {
+        for (path, status, body) in [("livez", 200, "alive"), ("readyz", 503, "not_ready")] {
+            let answer = reqwest::get(format!("http://{metrics}/{path}")).await;
+            let answer = answer.expect("an answer");
+            assert_eq!(
+                answer.status().as_u16(),
+                status,
+                "{path}\n{}",
+                fetcher.log()
+            );
+            let text = answer.text().await.expect("a body");
+            assert!(text.contains(body), "{path}: {text}");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let log = fetcher.log();
+    let has_all = |line: &&str| named.iter().all(|part| line.contains(part));
+    assert_eq!(log.lines().filter(has_all).count(), 1, "{log}");
+}
+
 /// The components of signed files that aren't healthy, by name.
 #[cfg(target_os = "linux")]
 async fn faults(ingest: &str) -> Option<Vec<String>> {
@@ -524,10 +574,7 @@ async fn a_folder_that_goes_shows_in_health_and_the_pod_stays_ready() {
     };
     let north = Site::new(fetcher.path(), "north-1", "acme", &["signed-health"]).await;
     fetcher.configure(&[&north]);
-    let addresses = {
-        let bind = || std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-        [bind(), bind()].map(|port| port.local_addr().expect("its address").to_string())
-    };
+    let addresses = closed_ports();
     let [metrics, ingest] = &addresses;
     fetcher.reconfigure(|config| {
         config["ingest"] =

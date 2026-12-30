@@ -754,8 +754,8 @@ resolves the credential and, for a minting mode, exchanges it for a token.
 The health check runs from the tests, never from a deployed fetcher: the
 `<source>_health_check` live tests in
 `crates/fetcher/tests/e2e/smoke_remote.rs` call it, for the sources that have one. `/readyz` answers from
-startup and memory pressure alone, so a running fetcher shows a bad credential
-first as the `unit tick failed` warning and `dfe_fetcher_api_errors_total`.
+startup, memory pressure and the health of the fetcher's own components, so a
+running fetcher shows a bad credential first as the `unit tick failed` warning and `dfe_fetcher_api_errors_total`.
 
 ## Templates
 
