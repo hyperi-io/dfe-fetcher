@@ -53,6 +53,7 @@ scalo = { workspace = true, features = [
     "transport-grpc",
     "transport-grpc-vector-compat",
     "transport-memory",
+    "transport-signed-files",
     "spool",
     "tiered-sink",
     "secrets",

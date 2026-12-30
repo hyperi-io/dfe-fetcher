@@ -80,4 +80,4 @@ release:
   helm:
     enabled: true
     contract: emit
-    library: "2.15.1"
+    library: "2.15.2"
