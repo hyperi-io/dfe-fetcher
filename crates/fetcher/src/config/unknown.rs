@@ -26,7 +26,6 @@ const SCALO_KEYS: &[&str] = &[
     "edge",
     "expression",
     "geoip",
-    "health",
     "http_client",
     "http_server",
     "log_format",

@@ -429,6 +429,7 @@ async fn run_fetcher_service(
 
     // Register config in the global config registry (enables /config debug endpoint)
     config.register_in_registry();
+    config.health.apply();
 
     // Log startup configuration at debug level for observability
     debug!(

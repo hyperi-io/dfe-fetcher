@@ -241,7 +241,12 @@ impl Fetcher {
     }
 
     fn start(&self) -> Running {
-        self.start_by(Command::new(env!("CARGO_BIN_EXE_dfe-fetcher")))
+        self.start_on("127.0.0.1:0")
+    }
+
+    /// Start the binary with its metrics port at `metrics`.
+    fn start_on(&self, metrics: &str) -> Running {
+        self.start_by(Command::new(env!("CARGO_BIN_EXE_dfe-fetcher")), metrics)
     }
 
     /// Start the binary with none of its files let past `bytes`, as if its disk
@@ -254,10 +259,10 @@ impl Fetcher {
             .args(["-c", r#"trap "" XFSZ; exec prlimit "$@""#, "sh"])
             .arg(format!("--fsize={bytes}:"))
             .arg(env!("CARGO_BIN_EXE_dfe-fetcher"));
-        self.start_by(command)
+        self.start_by(command, "127.0.0.1:0")
     }
 
-    fn start_by(&self, mut command: Command) -> Running {
+    fn start_by(&self, mut command: Command, metrics: &str) -> Running {
         let log = File::options()
             .create(true)
             .append(true)
@@ -271,7 +276,7 @@ impl Fetcher {
         let child = command
             .arg("--config")
             .arg(self.path().join("fetcher.yaml"))
-            .args(["--metrics-addr", "127.0.0.1:0"])
+            .args(["--metrics-addr", metrics])
             .args(["--log-format", "text", "run"])
             // The test machine is not a deployment: no release check phones home.
             .env("DFE_FETCHER_VERSION_CHECK__ENABLED", "false")
@@ -492,6 +497,82 @@ async fn the_config_closes_a_gap_and_a_reload_accepts_a_second_generation() {
     };
     assert_eq!(count(&waits), 1, "{log}");
     assert_eq!(count(&[closed]), 1, "{log}");
+}
+
+/// The components of signed files that aren't healthy, by name.
+#[cfg(target_os = "linux")]
+async fn faults(ingest: &str) -> Option<Vec<String>> {
+    let answer = reqwest::get(format!("http://{ingest}/health/detailed")).await;
+    let body: Value = answer.ok()?.json().await.ok()?;
+    let mut names: Vec<String> = body["components"]
+        .as_array()?
+        .iter()
+        .filter(|component| component["status"] != "healthy")
+        .filter_map(|component| Some(component["name"].as_str()?.to_owned()))
+        .filter(|name| name.contains("signed"))
+        .collect();
+    names.sort();
+    Some(names)
+}
+
+/// `/readyz` answers ready on the metrics port and on the ingest port.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_folder_that_goes_shows_in_health_and_the_pod_stays_ready() {
+    let Some(fetcher) = Fetcher::new().await else {
+        return;
+    };
+    let north = Site::new(fetcher.path(), "north-1", "acme", &["signed-health"]).await;
+    fetcher.configure(&[&north]);
+    let addresses = {
+        let bind = || std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        [bind(), bind()].map(|port| port.local_addr().expect("its address").to_string())
+    };
+    let [metrics, ingest] = &addresses;
+    fetcher.reconfigure(|config| {
+        config["ingest"] =
+            json!({"enabled": true, "bind_address": ingest, "allow_unauthenticated": true});
+    });
+    let _running = fetcher.start_on(metrics);
+
+    let is_ready = async || {
+        for address in &addresses {
+            let answer = reqwest::get(format!("http://{address}/readyz")).await;
+            if !answer.is_ok_and(|answer| answer.status().is_success()) {
+                return false;
+            }
+        }
+        true
+    };
+    let starting = tokio::time::timeout(Duration::from_secs(60), async {
+        while !is_ready().await {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    assert!(starting.await.is_ok(), "never ready:\n{}", fetcher.log());
+
+    let folder = fetcher.path().join("incoming");
+    let aside = fetcher.path().join("aside");
+    let both: &[&str] = &["signed_files:north-1", "transport:signed-files"];
+    for (step, moved, wanted) in [
+        ("as started", None, &[][..]),
+        ("taken away", Some((&folder, &aside)), both),
+        ("put back", Some((&aside, &folder)), &[]),
+    ] {
+        if let Some((from, to)) = moved {
+            std::fs::rename(from, to).expect("move the folder");
+        }
+        let mut last = None;
+        let showing = tokio::time::timeout(Duration::from_secs(60), async {
+            while last.as_deref().is_none_or(|names| names != wanted) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                last = faults(ingest).await;
+            }
+        });
+        let is_shown = showing.await.is_ok();
+        assert!(is_shown, "{step}: {last:?}\n{}", fetcher.log());
+        assert!(is_ready().await, "{step}: not ready\n{}", fetcher.log());
+    }
 }
 
 /// Kafka takes 500 KB here, so the dead-letter file is the only place for the

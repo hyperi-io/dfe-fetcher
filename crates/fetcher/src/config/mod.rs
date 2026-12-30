@@ -110,6 +110,7 @@ pub type SharedConfig = scalo::config::shared::SharedConfig<Config>;
 /// - `rest_client.*` -- the REST client and credential exchange client are
 ///   built at startup
 /// - `scaling.*` -- scaling pressure is built at startup
+/// - `health.*` -- the list is handed to scalo at startup
 /// - `version_check.*` -- the check is set up at startup
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
@@ -128,6 +129,12 @@ pub struct Config {
 
     /// Signed files from remote sites, read from a folder.
     pub signed_files: SignedFilesConfig,
+
+    /// Components whose failure shows in health and never fails `/readyz`, read
+    /// at startup. A list here replaces the default, which names the readers of
+    /// signed files.
+    #[serde(default = "default_health")]
+    pub health: scalo::health::HealthConfig,
 
     /// Kafka producer configuration (output).
     pub kafka: KafkaConfig,
@@ -357,6 +364,13 @@ fn fill_dlq(dlq: &mut DlqConfig, written: &serde_json::Value) {
     }
 }
 
+/// The `health` section of a config that has none.
+fn default_health() -> scalo::health::HealthConfig {
+    scalo::health::HealthConfig {
+        report_only: vec!["transport:signed-files".to_owned()],
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -365,6 +379,7 @@ impl Default for Config {
             extractors: ExtractorsConfig::default(),
             ingest: IngestConfig::default(),
             signed_files: SignedFilesConfig::default(),
+            health: default_health(),
             kafka: KafkaConfig::default(),
             metrics: MetricsConfig::default(),
             dlq: default_dlq(),
@@ -557,6 +572,7 @@ impl Config {
         registry::register("extractors", &self.extractors);
         registry::register("ingest", &self.ingest);
         registry::register("signed_files", &self.signed_files);
+        registry::register("health", &self.health);
         registry::register("kafka", &self.kafka);
         registry::register("metrics", &self.metrics);
         registry::register("dlq", &self.dlq);

@@ -841,7 +841,7 @@ ingest:
     enabled: true
 
 # =============================================================================
-# Signed files -- HOT-RELOADED: a change closes the reader and opens it again
+# Signed files -- HOT-RELOADED: a changed site's reader closes and opens again
 # =============================================================================
 # Reads the numbered, signed files a dfe-receiver at a remote site writes, from
 # the folder they are copied to. Each site writes to its own orgs and sources
@@ -872,6 +872,14 @@ signed_files:
   quiet_ms: 7200000           # 2 h without a list, then a site is quiet
   max_open_files: 2           # of one site. state_path needs room for that many a site
   max_record_bytes: 16777216  # 16MB, never below the site's own
+
+# =============================================================================
+# Health -- REQUIRES RESTART
+# =============================================================================
+# Components whose failure shows in health and never fails /readyz. A list here
+# replaces the default, which is the readers of signed files.
+health:
+  report_only: [transport:signed-files]
 
 # =============================================================================
 # Output transport -- REQUIRES RESTART

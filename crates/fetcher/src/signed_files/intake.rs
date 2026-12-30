@@ -11,8 +11,8 @@
 //! a reader of its own, so a site whose records can't be sent holds up no other.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -238,14 +238,14 @@ impl Settings {
     /// Open the site's reader, for as long as that takes, and read until `stop`.
     async fn read(self, common: Arc<Common>, stop: CancellationToken) -> anyhow::Result<()> {
         let site = self.name.as_str();
-        let is_failing = Arc::new(AtomicBool::new(false));
-        let shown = Arc::clone(&is_failing);
+        let opened = Arc::new(OnceLock::<Arc<SignedFileReceiver>>::new());
+        let shown = Arc::clone(&opened);
         // scalo's readiness fails on Unhealthy alone.
         let _health = HealthRegistry::register_scoped(format!("signed_files:{site}"), move || {
-            if shown.load(Ordering::Relaxed) {
-                HealthStatus::Degraded
-            } else {
+            if shown.get().is_some_and(|receiver| receiver.is_healthy()) {
                 HealthStatus::Healthy
+            } else {
+                HealthStatus::Degraded
             }
         });
         let (mut failures, mut said) = (0_u32, String::new());
@@ -254,7 +254,6 @@ impl Settings {
                 Ok(reader) => break reader,
                 Err(e) => format!("{e:#}"),
             };
-            is_failing.store(true, Ordering::Relaxed);
             failures = failures.saturating_add(1);
             if why != said {
                 error!(
@@ -269,7 +268,7 @@ impl Settings {
                 () = tokio::time::sleep(OPEN_BACKOFF.delay(failures)) => {}
             }
         };
-        is_failing.store(false, Ordering::Relaxed);
+        opened.get_or_init(|| Arc::clone(&reader.receiver));
         info!(site, path = %self.listen.path.display(), "Reading a site's signed files");
         reader.run(stop).await
     }

@@ -48,6 +48,7 @@ description: |-
   - `rest_client.*` -- the REST client and credential exchange client are
     built at startup
   - `scaling.*` -- scaling pressure is built at startup
+  - `health.*` -- the list is handed to scalo at startup
   - `version_check.*` -- the check is set up at startup
 type: object
 properties:
@@ -220,6 +221,15 @@ properties:
       quiet_ms: 7200000
       max_open_files: 2
       max_record_bytes: 16777216
+  health:
+    description: |-
+      Components whose failure shows in health and never fails `/readyz`, read
+      at startup. A list here replaces the default, which names the readers of
+      signed files.
+    $ref: "#/$defs/HealthConfig"
+    default:
+      report_only:
+      - transport:signed-files
   kafka:
     description: Kafka producer configuration (output).
     $ref: "#/$defs/KafkaConfig"
@@ -7405,6 +7415,19 @@ $defs:
         description: The reason, kept with the gap.
         type: string
         default: ""
+    additionalProperties: false
+  HealthConfig:
+    description: The `health` config section.
+    type: object
+    properties:
+      report_only:
+        description: |-
+          Components whose failure is reported but never fails `/readyz`, by
+          registry name: `transport:kafka`, `circuit_breaker`, `tiered_sink_drain`.
+        type: array
+        items:
+          type: string
+        default: []
     additionalProperties: false
   KafkaConfig:
     description: |-

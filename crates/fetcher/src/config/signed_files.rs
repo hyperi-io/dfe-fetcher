@@ -797,6 +797,21 @@ mod tests {
     }
 
     #[test]
+    fn a_health_section_replaces_the_components_that_never_fail_readiness() {
+        for (config, wanted) in [
+            (json!({}), vec!["transport:signed-files"]),
+            (json!({"health": {"report_only": []}}), vec![]),
+            (
+                json!({"health": {"report_only": ["circuit_breaker"]}}),
+                vec!["circuit_breaker"],
+            ),
+        ] {
+            let loaded = load(config.clone()).expect("the config");
+            assert_eq!(loaded.health.report_only, wanted, "{config}");
+        }
+    }
+
+    #[test]
     fn listen_carries_every_setting_to_scalo() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = good(dir.path());
