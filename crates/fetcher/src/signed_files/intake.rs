@@ -829,7 +829,7 @@ mod tests {
         config.site = name.into();
         config.signing_key_file = dir.join(format!("{name}.key"));
         config.pickup_path = Some(dir.join("incoming"));
-        config.max_unpacked_bytes = 1024 * 1024;
+        config.max_unpacked_bytes = 4 * 1024 * 1024;
         let sender = SignedFileSender::open(&config).await.unwrap();
         let records: Vec<Record> = payloads
             .into_iter()
@@ -843,9 +843,22 @@ mod tests {
                 },
             })
             .collect();
+        let before = files(dir);
         let sent = sender.send_batch(&records).await;
         assert!(matches!(sent, SendResult::Ok), "{sent:?}");
         sender.close().await.unwrap();
+        assert_eq!(files(dir), before + 1, "the sender cuts at its own limit");
+    }
+
+    /// How many files are in the folder.
+    fn files(dir: &Path) -> usize {
+        std::fs::read_dir(dir.join("incoming"))
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().ends_with(".ndjson.zst")
+            })
+            .count()
     }
 
     /// Readers of the sites of `config` that deliver to `pipeline`.
@@ -1303,11 +1316,12 @@ mod tests {
     /// The gauge is read once, at the end, as a read sets it to 0.
     #[tokio::test]
     async fn a_site_is_held_until_its_letters_have_a_place_and_for_good_after_one_left_out() {
-        let (short, long) = ("not JSON".to_owned(), "x".repeat(4096));
-        for (first, held, lines) in [
-            (vec![short.clone()], 0.0, 1),
-            (vec![long, short.clone()], 1.0, 2),
-        ] {
+        let short = "not JSON".to_owned();
+        // More bytes than a group has, so letters of one file are left out twice.
+        let long = std::iter::repeat_n("x".repeat(4096), 300);
+        let two_groups: Vec<String> = [short.clone()].into_iter().chain(long).collect();
+        for (first, held, lines) in [(vec![short.clone()], 0.0, 1), (two_groups, 1.0, 2)] {
+            let bytes: u64 = first.iter().map(|payload| payload.len() as u64).sum();
             let recorder = Recorder::new();
             let _recording = recorder.install();
             let errors = crate::logged::Events::at(tracing::Level::ERROR, READER);
@@ -1339,10 +1353,13 @@ mod tests {
             wait("the log line", &|| errors.count() > 0).await;
             let line = errors.last();
             assert!(line.contains("takes nothing now"), "{line}");
+            // Both groups, as the second is read while the first waits.
+            let is_held = |bytes| pipeline.memory_guard().current_bytes() == bytes;
+            wait("the whole first file", &|| is_held(bytes)).await;
 
             std::fs::remove_file(&service).unwrap();
             std::fs::rename(&aside, &service).unwrap();
-            wait("the first file's letter", &|| filed() == 1).await;
+            wait("the first file's letter", &|| filed() == 1 && is_held(0)).await;
             arrive_with(dir.path(), "north-1", [short.clone()]).await;
             wait("the second file's letter", &|| filed() == 2).await;
             readers.close().await.unwrap();
