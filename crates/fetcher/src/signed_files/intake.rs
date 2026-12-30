@@ -1303,11 +1303,11 @@ mod tests {
     /// The gauge is read once, at the end, as a read sets it to 0.
     #[tokio::test]
     async fn a_site_is_held_until_its_letters_have_a_place_and_for_good_after_one_left_out() {
-        let short = "not JSON".to_owned();
-        // More bytes than a group has, so letters of one file are left out twice.
-        let long = std::iter::repeat_n("x".repeat(4096), 300);
-        let two_groups: Vec<String> = [short.clone()].into_iter().chain(long).collect();
-        for (first, held, lines) in [(vec![short.clone()], 0.0, 1), (two_groups, 1.0, 2)] {
+        let (short, long) = ("not JSON".to_owned(), "x".repeat(4096));
+        for (first, held, lines) in [
+            (vec![short.clone()], 0.0, 1),
+            (vec![long, short.clone()], 1.0, 2),
+        ] {
             let recorder = Recorder::new();
             let _recording = recorder.install();
             let errors = crate::logged::Events::at(tracing::Level::ERROR, READER);
