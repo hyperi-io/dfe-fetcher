@@ -166,7 +166,7 @@ impl ServiceApp for App {
         // run_fetcher_service stack-allocates large state.
         Box::pin(run_fetcher_service(&self.common, config, runtime))
             .await
-            .map_err(|e| CliError::Service(with_causes(&e)))
+            .map_err(|e| CliError::Service(with_causes(&*e)))
     }
 
     fn scaling_components(&self, _config: &Config) -> Vec<ScalingComponent> {
@@ -635,11 +635,14 @@ async fn run_fetcher_service(
             tokio::spawn(intakes.watch(shared))
         }
         Err(e) => {
-            error!(error = %e, "An intake failed to start: shutting down to exit non-zero");
+            error!(
+                error = with_causes(&*e),
+                "An intake failed to start: shutting down to exit non-zero"
+            );
             shutdown_token.cancel();
             tokio::spawn(async move {
                 if let Err(close) = intakes.close().await {
-                    warn!(error = %close, "Error stopping the intakes");
+                    warn!(error = with_causes(&*close), "Error stopping the intakes");
                 }
                 Err(e)
             })
@@ -655,9 +658,9 @@ async fn run_fetcher_service(
     shutdown_token.cancel();
     let intakes = intakes.await;
     if let Err(e) = run {
-        error!(error = %e, "Pipeline error");
+        error!(error = with_causes(&e), "Pipeline error");
         if let Ok(Err(e)) = &intakes {
-            error!(error = with_causes(e), "An intake ended with an error");
+            error!(error = with_causes(&**e), "An intake ended with an error");
         }
         std::process::exit(1);
     }
@@ -667,9 +670,20 @@ async fn run_fetcher_service(
     Ok(())
 }
 
-/// The text of `e` and of each cause under it.
-fn with_causes(e: &anyhow::Error) -> String {
-    format!("{e:#}")
+/// The text of `e` and of each cause under it that the text before it doesn't
+/// end with.
+fn with_causes(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut under = e.source();
+    while let Some(cause) = under {
+        let why = cause.to_string();
+        if !text.ends_with(&why) {
+            text.push_str(": ");
+            text.push_str(&why);
+        }
+        under = cause.source();
+    }
+    text
 }
 
 /// The fetcher's one scaling component. The memory gate and the output circuit
@@ -740,8 +754,20 @@ mod tests {
 
     #[test]
     fn an_error_is_logged_with_its_causes() {
-        let e = anyhow::anyhow!("the disk is full").context("the reader ended");
-        assert_eq!(with_causes(&e), "the reader ended: the disk is full");
+        let full = || std::io::Error::other("the disk is full");
+        let quoted = dfe_fetcher::Error::from(full());
+        let wrapped = anyhow::Error::from(full())
+            .context("a part")
+            .context("the reader ended");
+        for (logged, wanted) in [
+            (with_causes(&quoted), "I/O error: the disk is full"),
+            (
+                with_causes(&*wrapped),
+                "the reader ended: a part: the disk is full",
+            ),
+        ] {
+            assert_eq!(logged, wanted);
+        }
     }
 
     /// A CPU limit under 2 leaves tokio one worker, and a call that blocks it stops `/livez` answering.
