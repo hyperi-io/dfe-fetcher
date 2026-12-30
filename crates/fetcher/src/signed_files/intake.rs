@@ -716,6 +716,7 @@ mod tests {
     use std::path::Path;
 
     use metrics_util::debugging::DebugValue;
+    use scalo::dlq::{Dlq, DlqConfig, DlqMode};
     use scalo::transport::filter::{FilterAction, FilterRule};
     use scalo::transport::{
         MemoryConfig, MemoryTransport, PayloadFormat, Record, RecordMeta, SendResult,
@@ -756,6 +757,27 @@ mod tests {
             Some(OutputManager::memory(Arc::clone(output))),
         );
         Arc::new(pipeline.limited_to(limit))
+    }
+
+    /// A pipeline to `output` with a dead-letter queue of files under `dir`,
+    /// its settings changed by `change`.
+    fn pipeline_with_queue(
+        dir: &Path,
+        output: MemoryTransport,
+        change: impl FnOnce(&mut DlqConfig),
+    ) -> Arc<PipelineState> {
+        let mut queue = Config::default().dlq;
+        queue.enabled = true;
+        queue.mode = DlqMode::FileOnly;
+        queue.file.path = dir.join("dlq");
+        change(&mut queue);
+        let queue = Dlq::spawn(&queue, "dfe-fetcher", None, CancellationToken::new());
+        Arc::new(PipelineState::for_tests_with_dlq(
+            SharedConfig::new(Config::default()),
+            Arc::new(Metrics::new()),
+            Some(OutputManager::memory(Arc::new(output))),
+            queue.unwrap(),
+        ))
     }
 
     /// A folder for signed files, and the config that reads it for the sites `names`.
@@ -1151,7 +1173,8 @@ mod tests {
         readers.close().await.unwrap();
     }
 
-    /// A letter the queue doesn't hold isn't counted as dead-lettered.
+    /// A letter the queue doesn't hold isn't counted as dead-lettered. A record
+    /// an output's filter drops counts as delivered too.
     #[tokio::test]
     async fn a_sites_records_are_counted_by_what_came_of_them() {
         let bodies: [(usize, &str, &str); 8] = [
@@ -1182,44 +1205,43 @@ mod tests {
         ];
         let north = [("site", "north-1")];
         let labels = bodies.map(|(_, _, reason)| [("site", "north-1"), ("reason", reason)]);
-        let mut wanted: Vec<(&str, &[(&str, &str)])> = vec![(series::DELIVERED, &north)];
+        let dropped = r#"{"_org_id":"acme","_source":"north-1","id":"d"}"#;
+        let drops = [("direction", "out"), ("action", "drop")];
+        let mut wanted: Vec<(&str, &[(&str, &str)])> = vec![
+            (series::DELIVERED, &north),
+            ("transport_filtered_total", &drops),
+        ];
         wanted.extend(labels[1..].iter().map(|l| (series::DEAD_LETTERED, &l[..])));
 
         for is_queue_on in [true, false] {
             let recorder = Recorder::new();
             let _recording = recorder.install();
+            let errors = crate::logged::Events::at(tracing::Level::ERROR, READER);
+            let _logging = tracing::subscriber::set_default(errors.clone());
             let (dir, config) = folder(&["north-1"]);
             let payloads = bodies
                 .iter()
-                .flat_map(|(count, body, _)| std::iter::repeat_n((*body).to_owned(), *count));
+                .map(|(count, body, _)| (*count, *body))
+                .chain([(9, dropped)])
+                .flat_map(|(count, body)| std::iter::repeat_n(body.to_owned(), count));
             arrive_with(dir.path(), "north-1", payloads).await;
 
-            let mut queue = Config::default().dlq;
-            queue.enabled = is_queue_on;
-            queue.mode = scalo::dlq::DlqMode::FileOnly;
-            queue.file.path = dir.path().join("dlq");
-            let queue =
-                scalo::dlq::Dlq::spawn(&queue, "dfe-fetcher", None, CancellationToken::new())
-                    .unwrap();
             let output = MemoryTransport::new(&MemoryConfig {
-                filters_out: vec![FilterRule {
-                    expression: r#"id == "r""#.into(),
-                    action: FilterAction::Dlq,
-                }],
+                filters_out: [("r", FilterAction::Dlq), ("d", FilterAction::Drop)]
+                    .map(|(id, action)| FilterRule {
+                        expression: format!(r#"id == "{id}""#),
+                        action,
+                    })
+                    .into(),
                 ..MemoryConfig::default()
             })
             .unwrap();
-            let metrics = Arc::new(Metrics::new());
-            let pipeline = Arc::new(PipelineState::for_tests_with_dlq(
-                SharedConfig::new(Config::default()),
-                Arc::clone(&metrics),
-                Some(OutputManager::memory(Arc::new(output))),
-                queue,
-            ));
+            let pipeline =
+                pipeline_with_queue(dir.path(), output, |queue| queue.enabled = is_queue_on);
             let mut readers = reading(&whole(&config), &pipeline).await;
 
             let mut counts = vec![0; wanted.len()];
-            let mut last_finished = 0.0_f64;
+            let (mut last_finished, mut held) = (0.0_f64, 0.0_f64);
             // Whether the file is through. A read sets every series to 0.
             let mut read = || {
                 for (name, carried, value) in recorder.snapshot() {
@@ -1234,6 +1256,7 @@ mod tests {
                         DebugValue::Gauge(at) if name == series::LAST_FINISHED => {
                             last_finished = last_finished.max(at.0);
                         }
+                        DebugValue::Gauge(at) if name == series::HELD => held = held.max(at.0),
                         _ => {}
                     }
                 }
@@ -1253,7 +1276,7 @@ mod tests {
             readers.close().await.unwrap();
             read();
 
-            let mut expected = vec![3];
+            let mut expected = vec![3 + 9, 9];
             expected.extend(
                 bodies[1..]
                     .iter()
@@ -1261,6 +1284,67 @@ mod tests {
             );
             assert_eq!(counts, expected, "queue on: {is_queue_on}, of {wanted:?}");
             assert_eq!(last_finished > 0.0, is_queue_on);
+            let (gauge, lines) = if is_queue_on { (0.0, 0) } else { (1.0, 1) };
+            let line = errors.last();
+            assert_eq!((held, errors.count()), (gauge, lines), "{line}");
+            if !is_queue_on {
+                for part in ["north-1", "the dead-letter queue is off", "files=1 of "] {
+                    assert!(line.contains(part), "{part}: {line}");
+                }
+            }
+        }
+    }
+
+    /// The gauge is read once, at the end, as a read sets it to 0.
+    #[tokio::test]
+    async fn a_site_is_held_until_its_letters_have_a_place_and_for_good_after_one_left_out() {
+        let (short, long) = ("not JSON".to_owned(), "x".repeat(4096));
+        for (first, held, lines) in [
+            (vec![short.clone()], 0.0, 1),
+            (vec![long, short.clone()], 1.0, 2),
+        ] {
+            let recorder = Recorder::new();
+            let _recording = recorder.install();
+            let errors = crate::logged::Events::at(tracing::Level::ERROR, READER);
+            let _logging = tracing::subscriber::set_default(errors.clone());
+            let (dir, config) = folder(&["north-1"]);
+            let output = MemoryTransport::new(&MemoryConfig::default()).unwrap();
+            let pipeline = pipeline_with_queue(dir.path(), output, |queue| {
+                queue.max_payload_bytes = Some(2048);
+            });
+            let service = dir.path().join("dlq/dfe-fetcher");
+            let aside = dir.path().join("aside");
+            std::fs::rename(&service, &aside).unwrap();
+            std::fs::write(&service, "a file for the folder").unwrap();
+
+            arrive_with(dir.path(), "north-1", first).await;
+            let mut readers = reading(&whole(&config), &pipeline).await;
+            let wait = async |what: &str, is_met: &dyn Fn() -> bool| {
+                let waiting = tokio::time::timeout(Duration::from_secs(30), async {
+                    while !is_met() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+                assert!(waiting.await.is_ok(), "{what}: {}", errors.last());
+            };
+            let filed = || {
+                let text = std::fs::read_to_string(service.join("dlq.ndjson"));
+                text.unwrap_or_default().lines().count()
+            };
+            wait("the log line", &|| errors.count() > 0).await;
+            let line = errors.last();
+            assert!(line.contains("takes nothing now"), "{line}");
+
+            std::fs::remove_file(&service).unwrap();
+            std::fs::rename(&aside, &service).unwrap();
+            wait("the first file's letter", &|| filed() == 1).await;
+            arrive_with(dir.path(), "north-1", [short.clone()]).await;
+            wait("the second file's letter", &|| filed() == 2).await;
+            readers.close().await.unwrap();
+
+            let gauges = recorder.gauges(&[(series::HELD, &[("site", "north-1")])]);
+            assert_eq!(gauges, [Some(held)], "{}", errors.last());
+            assert_eq!(errors.count(), lines, "{}", errors.last());
         }
     }
 }

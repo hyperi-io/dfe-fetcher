@@ -988,7 +988,25 @@ exit 0
         }
     }
 
-    /// A site a reload takes out has a gauge that no alert matches.
+    #[tokio::test]
+    async fn the_watch_answers_the_whole_error_an_intake_ended_with() {
+        let config = Config::default();
+        let (mut intakes, _shutdown) = intakes(&config);
+        let ending = async { Err(anyhow::anyhow!("the disk is full").context("a part")) };
+        intakes.ingest = Some(Running {
+            fingerprint: 0,
+            cancel: CancellationToken::new(),
+            task: Some(tokio::spawn(ending)),
+        });
+        let watching = Box::pin(intakes.watch(SharedConfig::new(config)));
+        let ended = watching.await.unwrap_err();
+        assert_eq!(
+            format!("{ended:#}"),
+            "ingest server ended: a part: the disk is full"
+        );
+    }
+
+    /// A site a reload takes out has gauges that no alert matches.
     #[tokio::test]
     async fn every_series_of_a_configured_site_is_served_at_0_before_its_first_file() {
         let recorder = Recorder::new();
@@ -1023,10 +1041,10 @@ exit 0
             let labels = Fault::ALL.map(|fault| [("site", name), ("reason", fault.label())]);
             let mut wanted: Vec<(&str, &[(&str, &str)])> = vec![(series::DELIVERED, &site)];
             wanted.extend(labels.iter().map(|l| (series::DEAD_LETTERED, &l[..])));
-            let last = recorder.gauges(&[(series::LAST_FINISHED, &site)])[0];
-            (recorder.counters(&wanted), last)
+            let gauges = recorder.gauges(&[(series::LAST_FINISHED, &site), (series::HELD, &site)]);
+            (recorder.counters(&wanted), gauges)
         };
-        let zeros = (vec![Some(0); 1 + Fault::ALL.len()], Some(0.0));
+        let zeros = (vec![Some(0); 1 + Fault::ALL.len()], vec![Some(0.0); 2]);
 
         let config = on(&["north-1", "south-1"]);
         let (mut intakes, _shutdown) = intakes_with_queue(&config);
@@ -1037,8 +1055,9 @@ exit 0
 
         assert!(intakes.reload(&on(&["south-1", "west-1"])).await);
         // First, as a read sets every gauge to 0.
-        let (_, last) = served("north-1");
-        assert!(last.is_some_and(f64::is_nan), "{last:?}");
+        let (_, gauges) = served("north-1");
+        let is_out = |gauge: &Option<f64>| gauge.is_some_and(f64::is_nan);
+        assert!(gauges.iter().all(is_out), "{gauges:?}");
         for name in ["south-1", "west-1"] {
             assert_eq!(served(name), zeros, "{name} after the reload");
         }

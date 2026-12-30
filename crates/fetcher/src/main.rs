@@ -166,7 +166,7 @@ impl ServiceApp for App {
         // run_fetcher_service stack-allocates large state.
         Box::pin(run_fetcher_service(&self.common, config, runtime))
             .await
-            .map_err(|e| CliError::Service(format!("{e:#}")))
+            .map_err(|e| CliError::Service(with_causes(&e)))
     }
 
     fn scaling_components(&self, _config: &Config) -> Vec<ScalingComponent> {
@@ -657,7 +657,7 @@ async fn run_fetcher_service(
     if let Err(e) = run {
         error!(error = %e, "Pipeline error");
         if let Ok(Err(e)) = &intakes {
-            error!(error = format!("{e:#}"), "An intake ended with an error");
+            error!(error = with_causes(e), "An intake ended with an error");
         }
         std::process::exit(1);
     }
@@ -665,6 +665,11 @@ async fn run_fetcher_service(
 
     info!("Shutdown complete");
     Ok(())
+}
+
+/// The text of `e` and of each cause under it.
+fn with_causes(e: &anyhow::Error) -> String {
+    format!("{e:#}")
 }
 
 /// The fetcher's one scaling component. The memory gate and the output circuit
@@ -732,6 +737,12 @@ mod tests {
 
     /// Serialises the tests that set process-wide env vars.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn an_error_is_logged_with_its_causes() {
+        let e = anyhow::anyhow!("the disk is full").context("the reader ended");
+        assert_eq!(with_causes(&e), "the reader ended: the disk is full");
+    }
 
     /// A CPU limit under 2 leaves tokio one worker, and a call that blocks it stops `/livez` answering.
     #[test]
