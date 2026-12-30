@@ -17,6 +17,7 @@
 //! drawn in the README's architecture diagram.
 
 use std::fmt::NumBuffer;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -591,6 +592,39 @@ impl DeadLetter {
     }
 }
 
+/// The writes to the DLQ now. scalo makes them one at a time.
+struct DlqLine {
+    /// How long one can take, from the settings the DLQ was started with.
+    one: Duration,
+    writes: AtomicU32,
+}
+
+/// A place in a [`DlqLine`], given up when dropped.
+struct InLine<'l>(&'l AtomicU32);
+
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl DlqLine {
+    fn new(dlq: &DlqConfig) -> Self {
+        let send = Duration::from_millis(dlq.kafka.send_timeout_ms);
+        Self {
+            one: send.saturating_add(DLQ_PURGE_WAIT),
+            writes: AtomicU32::new(0),
+        }
+    }
+
+    /// Join the line. Answers how long this write can take after those ahead.
+    fn join(&self) -> (InLine<'_>, Duration) {
+        let ahead = self.writes.fetch_add(1, Ordering::Relaxed);
+        let hold = self.one.saturating_mul(ahead.saturating_add(1));
+        (InLine(&self.writes), hold)
+    }
+}
+
 /// Whether a file can be written in `folder`, which is made where it's missing.
 fn takes_files(folder: &std::path::Path) -> bool {
     std::fs::create_dir_all(folder)
@@ -694,6 +728,7 @@ pub struct PipelineState {
     dlq: Option<Dlq>,
     /// The largest letter `dlq` keeps whole, 0 for none.
     dlq_keeps: usize,
+    dlq_line: DlqLine,
     metrics: Arc<Metrics>,
     /// The extractor tasks shutdown waits for before the outputs close.
     intake: TaskTracker,
@@ -747,6 +782,7 @@ impl PipelineState {
             memory_guard,
             dlq,
             dlq_keeps,
+            dlq_line: DlqLine::new(&config.dlq),
             metrics,
             intake: TaskTracker::new(),
             shutdown,
@@ -783,6 +819,7 @@ impl PipelineState {
             )),
             dlq: None,
             dlq_keeps: usize::MAX,
+            dlq_line: DlqLine::new(&DlqConfig::default()),
             metrics,
             intake: TaskTracker::new(),
             shutdown: CancellationToken::new(),
@@ -1084,8 +1121,7 @@ impl PipelineState {
         };
         let records = letters.len();
         let entries: Vec<(DlqEntry, DeadLetter)> = with_entries(letters).collect();
-        let send_timeout = self.shared_config.with(|c| c.dlq.kafka.send_timeout_ms);
-        let hold = Duration::from_millis(send_timeout).saturating_add(DLQ_PURGE_WAIT);
+        let (_place, hold) = self.dlq_line.join();
         let give_up = Instant::now().checked_add(hold);
         let placement = dlq
             .place_confirmed(entries, give_up, std::future::pending())
@@ -1119,6 +1155,7 @@ impl PipelineState {
         } = dlq.screen(with_entries(letters));
         let mut dropped: Vec<DeadLetter> = refused.into_iter().map(|r| r.tag).collect();
         if !writable.is_empty() {
+            let _place = self.dlq_line.join();
             let entries = writable.iter().map(|(entry, _)| entry.clone()).collect();
             match dlq.write_confirmed(entries).await {
                 Ok(()) => {}
@@ -1160,7 +1197,7 @@ impl PipelineState {
             }
         }
         {
-            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::sync::atomic::AtomicU64;
             static DLQ_SAMPLES: AtomicU64 = AtomicU64::new(0);
             for letter in placed {
                 self.metrics.inc_messages_dlq();
@@ -1202,17 +1239,18 @@ impl PipelineState {
         for (letter, tag) in letters {
             let entry = dlq.map(|dlq| dlq.cap(letter.entry()));
             if let Some(entry) = entry.filter(|e| e.payload.len() == letter.payload.len()) {
-                entries.push((entry, (letter, tag)));
+                entries.push((entry, (letter.reason, tag)));
             }
         }
         let mut held = Vec::with_capacity(entries.len());
         if let Some(dlq) = dlq {
+            let _place = self.dlq_line.join();
             let placement = dlq
                 .place_confirmed(entries, None, std::future::pending())
                 .await;
-            for (_, (letter, tag)) in placement.placed {
+            for (_, (reason, tag)) in placement.placed {
                 self.metrics.inc_messages_dlq();
-                security::record_dlq("relayed_record", &letter.reason, None);
+                security::record_dlq("relayed_record", &reason, None);
                 held.push(tag);
             }
         }
@@ -1981,6 +2019,7 @@ mod tests {
             })),
             dlq: None,
             dlq_keeps: 0,
+            dlq_line: DlqLine::new(&DlqConfig::default()),
             metrics,
             intake: TaskTracker::new(),
             shutdown: CancellationToken::new(),
@@ -2439,6 +2478,34 @@ mod tests {
 
     /// A letter counts once a write holds it, and names a destination only
     /// where it has one.
+    /// A reload changes no DLQ, so its time is the one it was started with.
+    #[tokio::test]
+    async fn a_dead_letter_waits_out_the_writes_ahead_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.dlq.enabled = true;
+        config.dlq.file.path = dir.path().to_path_buf();
+        config.dlq.kafka.send_timeout_ms = 2_000;
+        let shared = SharedConfig::new(config.clone());
+        let state = PipelineState::new(
+            shared.clone(),
+            Arc::new(Metrics::new()),
+            None,
+            CancellationToken::new(),
+        )
+        .unwrap();
+        config.dlq.kafka.send_timeout_ms = 10;
+        shared.update(config);
+
+        let hold = |secs| Duration::from_secs(secs);
+        let (first, one) = state.dlq_line.join();
+        let (_second, two) = state.dlq_line.join();
+        assert_eq!((one, two), (hold(7), hold(14)));
+        drop(first);
+        let (_third, two) = state.dlq_line.join();
+        assert_eq!(two, hold(14));
+    }
+
     #[tokio::test]
     async fn a_failed_write_holds_no_letter_until_a_later_one_lands() {
         let recorder = crate::metrics::recorded::Recorder::new();
@@ -2494,6 +2561,7 @@ mod tests {
             )),
             dlq: None,
             dlq_keeps: 0,
+            dlq_line: DlqLine::new(&DlqConfig::default()),
             metrics: Arc::clone(&metrics),
             intake: TaskTracker::new(),
             shutdown: CancellationToken::new(),
