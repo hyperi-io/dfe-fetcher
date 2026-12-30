@@ -73,7 +73,21 @@ impl Reported {
 
 impl Known {
     /// Go on from a state just opened, in which `finished` files are finished.
-    fn open(&mut self, site: &str, entry: &SignedSite, finished: BTreeMap<String, u64>) {
+    fn open(
+        &mut self,
+        site: &str,
+        entry: &SignedSite,
+        finished: BTreeMap<String, u64>,
+        has_no_state: bool,
+    ) {
+        if has_no_state && !self.is_opened {
+            warn!(
+                %site,
+                "A site has files in the folder and no state, because it's new or its state is \
+                 lost: every file there is read, missing numbers before them show as gaps, and \
+                 a generation with no file there shows none"
+            );
+        }
         for generation in self.finished.keys() {
             if !finished.contains_key(generation) {
                 warn!(
@@ -125,7 +139,8 @@ pub struct Gaps {
 
 impl Gaps {
     /// Watch `site`, the one site `receiver` reads. A file finished before this
-    /// process started doesn't move the time of the last one.
+    /// process started doesn't move the time of the last one. `has_no_state` says
+    /// the site had files in the folder and no state before `receiver` opened.
     ///
     /// # Errors
     ///
@@ -135,6 +150,7 @@ impl Gaps {
         site: &str,
         entry: &SignedSite,
         reported: &Mutex<Reported>,
+        has_no_state: bool,
     ) -> TransportResult<Self> {
         let gaps = Self {
             receiver,
@@ -144,7 +160,10 @@ impl Gaps {
             fail_warned_at: AtomicU64::new(0),
         };
         let finished = gaps.finished().await?;
-        gaps.known.lock().await.open(site, entry, finished);
+        gaps.known
+            .lock()
+            .await
+            .open(site, entry, finished, has_no_state);
         Ok(gaps)
     }
 
@@ -366,6 +385,7 @@ mod tests {
                         "north-1",
                         &SignedSite::default(),
                         finished.into_iter().collect(),
+                        false,
                     );
                 } else {
                     moved += u32::from(looks(&mut known, count));
@@ -395,10 +415,10 @@ mod tests {
             accept_generation: Some("b".into()),
             ..SignedSite::default()
         };
-        known.open("north-1", &entry, state(&["a", "b"]));
+        known.open("north-1", &entry, state(&["a", "b"]), false);
         known.entries = [("a".into(), 1, 9), ("a".into(), 2, 9)].into();
         known.unknown = ["a".into(), "b".into()].into();
-        known.open("north-1", &entry, state(&["b", "c"]));
+        known.open("north-1", &entry, state(&["b", "c"]), true);
         assert_eq!(warned.count(), 1);
         assert!(known.entries.iter().eq(&[("a".to_owned(), 2, 9)]));
         assert!(known.unknown.iter().eq(["b"]));

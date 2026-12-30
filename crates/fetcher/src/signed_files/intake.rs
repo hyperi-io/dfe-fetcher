@@ -11,6 +11,7 @@
 //! a reader of its own, so a site whose records can't be sent holds up no other.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -321,11 +322,26 @@ impl SiteReader {
     /// Open the reader of `site`. Nothing stays open on an error.
     async fn open(site: &Settings, common: &Arc<Common>) -> anyhow::Result<Self> {
         let (listen, pem) = (site.listen.clone(), site.pem.clone());
-        tokio::task::spawn_blocking(move || write_keys(&listen, &pem)).await??;
+        let of_site = format!("{}.", site.name);
+        // scalo makes the state of the files it finds as soon as it opens.
+        let has_no_state = tokio::task::spawn_blocking(move || {
+            write_keys(&listen, &pem)?;
+            let is_there = |folder: &Path| has_entry(folder, &of_site);
+            Ok::<_, Error>(!is_there(&listen.state_path) && is_there(&listen.path))
+        })
+        .await??;
         let receiver = Arc::new(SignedFileReceiver::open(&site.listen).await?);
         let held = Arc::clone(&receiver);
         series::held(&site.name).set(0.0);
-        let gaps = match Gaps::new(held, &site.name, &site.entry, &common.reported).await {
+        let gaps = match Gaps::new(
+            held,
+            &site.name,
+            &site.entry,
+            &common.reported,
+            has_no_state,
+        )
+        .await
+        {
             Ok(gaps) => Arc::new(gaps),
             Err(e) => {
                 receiver.close().await?;
@@ -506,6 +522,13 @@ impl SiteReader {
             );
         }
     }
+}
+
+/// Whether the name of anything in `folder` starts with `start`.
+fn has_entry(folder: &Path, start: &str) -> bool {
+    let is_it = |name: std::ffi::OsString| name.to_string_lossy().starts_with(start);
+    std::fs::read_dir(folder)
+        .is_ok_and(|entries| entries.flatten().any(|entry| is_it(entry.file_name())))
 }
 
 /// What the tokens of one reading of a file share: scalo writes a token as
@@ -743,8 +766,6 @@ impl Sending {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::path::Path;
-
     use metrics_util::debugging::DebugValue;
     use scalo::dlq::{Dlq, DlqConfig, DlqMode};
     use scalo::transport::filter::{FilterAction, FilterRule};
@@ -1131,6 +1152,38 @@ mod tests {
 
         assert!(OPEN_BACKOFF.delay(1) < Duration::from_secs(2));
         assert!((1..100).all(|n| OPEN_BACKOFF.delay(n) <= Duration::from_secs(60)));
+    }
+
+    /// Each step is a start of the process on what the one before it left.
+    #[tokio::test]
+    async fn a_start_with_files_and_no_state_is_warned_of_once() {
+        let target = "dfe_fetcher::signed_files::gaps";
+        let warned = crate::logged::Events::at(tracing::Level::WARN, target);
+        let _logging = tracing::subscriber::set_default(warned.clone());
+        let (dir, section) = folder(&["north-1", "south-1"]);
+        let output = Arc::new(MemoryTransport::new(&MemoryConfig::default()).unwrap());
+        let pipeline = pipeline_to(&output, 1024 * 1024 * 1024);
+        for (case, is_sent, is_lost, lines) in [
+            ("an empty folder", false, false, 0),
+            ("the state is there", true, false, 0),
+            ("the state is gone", false, true, 1),
+            ("the state is new", false, false, 1),
+        ] {
+            if is_lost {
+                std::fs::remove_dir_all(dir.path().join("state")).unwrap();
+            }
+            let mut readers = reading(&whole(&section), &pipeline).await;
+            if is_sent {
+                arrive(dir.path(), "north-1", 10).await;
+            }
+            if is_sent || is_lost {
+                read_slowly(&output, 10).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            readers.close().await.unwrap();
+            assert_eq!(warned.count(), lines, "{case}: {}", warned.last());
+        }
+        assert!(warned.last().contains("north-1"), "{}", warned.last());
     }
 
     #[tokio::test]
