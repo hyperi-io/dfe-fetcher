@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{error, info, warn};
 
-use crate::config::{Config, SharedConfig, keeps_records_whole};
+use crate::config::{Config, SharedConfig, largest_kept_whole};
 use crate::error::{Error, Result};
 use crate::metrics::{DroppedDeadLetter, Metrics};
 use crate::output::{OutputManager, Taken};
@@ -593,6 +593,13 @@ impl DeadLetter {
     }
 }
 
+/// Whether a file can be written in `folder`, which is made where it's missing.
+fn takes_files(folder: &std::path::Path) -> bool {
+    std::fs::create_dir_all(folder)
+        .and_then(|()| tempfile::tempfile_in(folder))
+        .is_ok()
+}
+
 /// An intake's acknowledgement in the shape scalo's guarantee reads. Enabled,
 /// it answers only once its records are delivered or held by the DLQ: a
 /// scheduled source advances its cursor then (`Pull`), the ingest listener
@@ -687,8 +694,8 @@ pub struct PipelineState {
     output: Option<Arc<OutputManager>>,
     memory_guard: Arc<MemoryGuard>,
     dlq: Option<Dlq>,
-    /// Whether `dlq` keeps a site's largest record whole.
-    dlq_keeps_whole: bool,
+    /// The largest letter `dlq` keeps whole, 0 for none.
+    dlq_keeps: usize,
     metrics: Arc<Metrics>,
     /// The extractor tasks shutdown waits for before the outputs close.
     intake: TaskTracker,
@@ -720,10 +727,12 @@ impl PipelineState {
 
         // A file that is the only backend and can't open stops the start, and any other backend
         // that can't start is left out.
-        let mut dlq_keeps_whole = false;
+        let mut dlq_keeps = 0;
         let dlq = if config.dlq.enabled {
             let (dlq_config, dlq_kafka) = dlq_backends(&config);
-            dlq_keeps_whole = keeps_records_whole(&dlq_config);
+            if takes_files(&dlq_config.file.path) {
+                dlq_keeps = largest_kept_whole(&dlq_config);
+            }
             Some(Dlq::spawn(
                 &dlq_config,
                 "dfe-fetcher",
@@ -739,7 +748,7 @@ impl PipelineState {
             output: output.map(Arc::new),
             memory_guard,
             dlq,
-            dlq_keeps_whole,
+            dlq_keeps,
             metrics,
             intake: TaskTracker::new(),
             shutdown,
@@ -775,7 +784,7 @@ impl PipelineState {
                 scalo::memory::UsageSource::Reservations,
             )),
             dlq: None,
-            dlq_keeps_whole: false,
+            dlq_keeps: 0,
             metrics,
             intake: TaskTracker::new(),
             shutdown: CancellationToken::new(),
@@ -1174,10 +1183,10 @@ impl PipelineState {
         DeadLettered::Held { dropped: lost }
     }
 
-    /// Whether the dead-letter queue, as it was built at the start, keeps a
-    /// site's largest record whole.
-    pub(crate) fn dlq_keeps_whole(&self) -> bool {
-        self.dlq_keeps_whole
+    /// The largest letter the dead-letter queue, as it was built at the start,
+    /// keeps whole, 0 for none.
+    pub(crate) fn dlq_keeps(&self) -> usize {
+        self.dlq_keeps
     }
 
     /// Write `letters`, each with the caller's tag, to the dead-letter queue
@@ -1983,7 +1992,7 @@ mod tests {
                 ..Default::default()
             })),
             dlq: None,
-            dlq_keeps_whole: false,
+            dlq_keeps: 0,
             metrics,
             intake: TaskTracker::new(),
             shutdown: CancellationToken::new(),
@@ -2496,7 +2505,7 @@ mod tests {
                 scalo::memory::UsageSource::Reservations,
             )),
             dlq: None,
-            dlq_keeps_whole: false,
+            dlq_keeps: 0,
             metrics: Arc::clone(&metrics),
             intake: TaskTracker::new(),
             shutdown: CancellationToken::new(),

@@ -8,14 +8,18 @@
 
 //! The `signed_files` section: the folder remote sites' signed files arrive in.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use rustls::pki_types::SubjectPublicKeyInfoDer;
+use rustls::pki_types::pem::PemObject;
 use scalo::dlq::{DlqConfig, DlqMode};
 use scalo::transport::signed_files::SignedFilesListenConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::signed_files::record::MAX_STAMP;
 
 const GENERATION: &str =
     "must be the generation as the site's file names have it, a lowercase UUID";
@@ -27,6 +31,19 @@ pub const MAX_RECORD: usize = 900 * 1024;
 const KEYS: &str = "keys";
 /// The folder under the state with a folder for each site's reader.
 const SITES: &str = "sites";
+
+/// The most bytes read of a site's key file, room for 17 keys.
+const MAX_KEY_FILE: u64 = 64 * 1024;
+/// How the DER of an ML-DSA-87 public key starts. Any 2592 bytes after it are a
+/// key.
+const KEY_START: [u8; 22] = [
+    0x30, 0x82, 0x0a, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03,
+    0x13, 0x03, 0x82, 0x0a, 0x21, 0x00,
+];
+const KEY_BYTES: usize = KEY_START.len() + 2592;
+
+/// The public keys of each site in PEM, read once.
+pub type SiteKeys = BTreeMap<String, Vec<u8>>;
 
 /// Reads the numbered, signed files a dfe-receiver at a remote site writes.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -48,17 +65,21 @@ pub struct SignedFilesConfig {
 
     /// How long after the reader hears of a file it counts as missing, in
     /// milliseconds.
+    #[schemars(range(min = 1))]
     pub settle_ms: u64,
 
     /// How old a site's newest list can be before the site counts as quiet, in
     /// milliseconds.
+    #[schemars(range(min = 1))]
     pub quiet_ms: u64,
 
     /// Files of one site read at once. The state's volume needs room for a copy
     /// of that many files a site.
+    #[schemars(range(min = 1, max = 512))]
     pub max_open_files: usize,
 
     /// The largest record, as a line of its file. Never below the site's own.
+    #[schemars(range(min = 1024, max = 1_073_741_824))]
     pub max_record_bytes: usize,
 }
 
@@ -134,18 +155,9 @@ impl SignedFilesConfig {
     /// # Errors
     ///
     /// Names `state_path` when neither says where the state goes.
-    pub fn listen(
-        &self,
-        cursor_directory: &str,
-        name: &str,
-        site: &SignedSite,
-    ) -> Result<SignedFilesListenConfig> {
+    pub fn listen(&self, cursor_directory: &str, name: &str) -> Result<SignedFilesListenConfig> {
         let state = self.state_directory(cursor_directory)?;
-        let keys = if site.public_keys.is_empty() {
-            site.public_keys_file.clone()
-        } else {
-            keys_file(&state, name)
-        };
+        let keys = keys_file(&state, name);
         let mut listen = SignedFilesListenConfig::default();
         listen.path.clone_from(&self.path);
         listen.state_path = state.join(SITES).join(name);
@@ -158,20 +170,17 @@ impl SignedFilesConfig {
         Ok(listen)
     }
 
-    /// Write each site's `public_keys` to the file [`Self::listen`] names for it.
+    /// Write each site's keys to the file [`Self::listen`] names for it.
     ///
     /// # Errors
     ///
     /// Names the file that can't be written.
-    pub fn write_keys(&self, cursor_directory: &str) -> Result<()> {
+    pub fn write_keys(&self, cursor_directory: &str, keys: &SiteKeys) -> Result<()> {
         let state = self.state_directory(cursor_directory)?;
-        for (name, site) in &self.sites {
-            if site.public_keys.is_empty() {
-                continue;
-            }
+        for (name, pem) in keys {
             let file = keys_file(&state, name);
             std::fs::create_dir_all(state.join(KEYS))
-                .and_then(|()| std::fs::write(&file, site.public_keys.join("\n")))
+                .and_then(|()| std::fs::write(&file, pem))
                 .map_err(|e| {
                     let file = file.display();
                     Error::Config(format!("signed_files: `{file}` can't be written: {e}"))
@@ -180,18 +189,36 @@ impl SignedFilesConfig {
         Ok(())
     }
 
-    /// The digest that moves with any setting here and with the contents of
-    /// each key file, which scalo reads only when it opens the folder.
+    /// The keys of every site.
     ///
     /// # Errors
     ///
-    /// Names the `public_keys_file` that can't be read.
-    pub fn fingerprint(&self) -> Result<u64> {
-        let keys = self
-            .sites
-            .iter()
-            .map(|(name, site)| site.read_keys(name))
-            .collect::<Result<Vec<Vec<u8>>>>()?;
+    /// Names the setting that holds no ML-DSA-87 public key or can't be read, or
+    /// the two sites that hold the same one.
+    pub fn read_keys(&self) -> Result<SiteKeys> {
+        let mut owners: HashMap<Vec<u8>, &str> = HashMap::new();
+        let mut all = SiteKeys::new();
+        for (name, site) in &self.sites {
+            let (pem, keys) = site.read_keys(name)?;
+            for key in keys {
+                if let Some(other) = owners.insert(key, name)
+                    && other != name
+                {
+                    let why = format!("`{other}` and `{name}` hold the same public key");
+                    return refuse("sites", &why);
+                }
+            }
+            all.insert(name.clone(), pem);
+        }
+        Ok(all)
+    }
+
+    /// The digest that moves with any setting here and with `keys`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a setting can't be written out.
+    pub fn fingerprint(&self, keys: &SiteKeys) -> Result<u64> {
         crate::scheduler::fingerprint(&(self, keys))
             .map_err(|e| Error::Config(format!("signed_files cannot be read: {e}")))
     }
@@ -205,10 +232,23 @@ impl SignedFilesConfig {
             return refuse("path", "is required: the folder the files arrive in");
         }
         let state = self.state_directory(cursor_directory)?;
-        if real_path(&state)?.starts_with(real_path(&self.path)?) {
+        let (real_state, incoming) = (real_path(&state)?, real_path(&self.path)?);
+        if real_state.starts_with(&incoming) || incoming.starts_with(&real_state) {
             let (state, path) = (state.display(), self.path.display());
-            let why = format!("`{state}` is inside signed_files.path `{path}`");
+            let why = format!("`{state}` is, holds or is inside signed_files.path `{path}`");
             return refuse("state_path", &why);
+        }
+        // scalo has the same limits, and its check isn't public.
+        for (key, value) in [("settle_ms", self.settle_ms), ("quiet_ms", self.quiet_ms)] {
+            if value == 0 {
+                return refuse(key, "must be above 0");
+            }
+        }
+        if !(1..=512).contains(&self.max_open_files) {
+            return refuse("max_open_files", "must be 1 to 512");
+        }
+        if !(1024..=1 << 30).contains(&self.max_record_bytes) {
+            return refuse("max_record_bytes", "must be 1024 to 1073741824");
         }
         if self.sites.is_empty() {
             return refuse("sites", "is required: name each site whose files are read");
@@ -216,7 +256,13 @@ impl SignedFilesConfig {
         self.sites
             .iter()
             .try_for_each(|(name, site)| site.validate(name))?;
-        validate_dlq(dlq)
+        self.read_keys()?;
+        validate_dlq(dlq, self.largest_letter())
+    }
+
+    /// The largest dead letter: a record as long as scalo delivers, stamped.
+    pub(crate) fn largest_letter(&self) -> usize {
+        self.max_record_bytes.saturating_add(MAX_STAMP)
     }
 
     fn state_directory(&self, cursor_directory: &str) -> Result<PathBuf> {
@@ -261,11 +307,10 @@ impl SignedSite {
             }
             _ => {}
         }
-        if let Some(at) = self.public_keys.iter().position(|key| !is_public_key(key)) {
-            let why = "must be one public key in PEM";
+        if let Some(at) = self.public_keys.iter().position(|key| !is_one_key(key)) {
+            let why = "must be one ML-DSA-87 public key in PEM";
             return refuse(&format!("public_keys[{at}]"), why);
         }
-        self.read_keys(name)?;
 
         if self.writes.is_empty() {
             return refuse(
@@ -308,24 +353,65 @@ impl SignedSite {
         Ok(())
     }
 
-    /// What the key file holds, nothing where the keys are in the config.
-    fn read_keys(&self, name: &str) -> Result<Vec<u8>> {
-        if self.public_keys_file.as_os_str().is_empty() {
-            return Ok(Vec::new());
+    /// The site's keys in PEM and each in DER. The path stays out of an error, as
+    /// a key can be pasted there.
+    fn read_keys(&self, name: &str) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+        let refuse = |key: &str, why: &str| refuse(&format!("sites.{name}.{key}"), why);
+        let (key, pem) = if self.public_keys_file.as_os_str().is_empty() {
+            ("public_keys", self.public_keys.join("\n").into_bytes())
+        } else {
+            match off_the_runtime(|| read_key_file(&self.public_keys_file)) {
+                Ok(pem) => ("public_keys_file", pem),
+                Err(e) => return refuse("public_keys_file", &format!("can't be read: {e}")),
+            }
+        };
+        match public_keys(&pem) {
+            Some(keys) => Ok((pem, keys)),
+            None => refuse(key, "must hold ML-DSA-87 public keys in PEM, and no other"),
         }
-        std::fs::read(&self.public_keys_file).or_else(|e| {
-            let why = format!("`{}` can't be read: {e}", self.public_keys_file.display());
-            refuse(&format!("sites.{name}.public_keys_file"), &why)
-        })
     }
 }
 
-/// Refuse a dead-letter queue that would cut or lose a site's largest record.
-fn validate_dlq(dlq: &DlqConfig) -> Result<()> {
+/// Run `read`, which can block, with this thread's other tasks moved off it.
+fn off_the_runtime<T>(read: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current().map(|on| on.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(read),
+        _ => read(),
+    }
+}
+
+fn read_key_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    // An open of a pipe waits for its writer.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("it's not a file"));
+    }
+    let mut pem = Vec::new();
+    let file = std::fs::File::open(path)?;
+    file.take(MAX_KEY_FILE + 1).read_to_end(&mut pem)?;
+    if pem.len() as u64 > MAX_KEY_FILE {
+        return Err(std::io::Error::other("it's over 64 KiB"));
+    }
+    Ok(pem)
+}
+
+/// Each public key of `pem` in DER, `None` where one isn't ML-DSA-87 or there is
+/// none. The parser's error can quote the text, so it's dropped.
+fn public_keys(pem: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let keys = SubjectPublicKeyInfoDer::pem_slice_iter(pem)
+        .map(|key| {
+            let key = key.ok()?.to_vec();
+            (key.len() == KEY_BYTES && key.starts_with(&KEY_START)).then_some(key)
+        })
+        .collect::<Option<Vec<Vec<u8>>>>()?;
+    (!keys.is_empty()).then_some(keys)
+}
+
+/// Refuse a dead-letter queue that would cut or lose a letter of `largest` bytes.
+fn validate_dlq(dlq: &DlqConfig, largest: usize) -> Result<()> {
     let refuse = |key: &str, why: &str| {
         Err(Error::Config(format!(
-            "dlq.{key} {why} while signed_files is enabled, so that a dead letter keeps a record \
-             of {MAX_RECORD} bytes whole"
+            "dlq.{key} {why} while signed_files is enabled, so that a dead letter keeps a site's \
+             record whole"
         )))
     };
     if !dlq.enabled {
@@ -340,35 +426,42 @@ fn validate_dlq(dlq: &DlqConfig) -> Result<()> {
     if dlq.mode == DlqMode::KafkaOnly {
         return refuse("mode", "can't be kafka_only");
     }
-    if dlq.max_payload_bytes.is_some_and(|most| most < MAX_RECORD) {
-        return refuse("max_payload_bytes", "is too small");
+    if dlq.max_payload_bytes.is_some_and(|most| most < largest) {
+        let why = format!(
+            "has to be {largest} or more, signed_files.max_record_bytes and {MAX_STAMP} for the \
+             stamps,"
+        );
+        return refuse("max_payload_bytes", &why);
     }
     Ok(())
 }
 
-/// Whether a queue built on `dlq` keeps a site's largest record whole. With no
+/// The largest letter a queue built on `dlq` keeps whole, 0 for none. With no
 /// cap set, Kafka can take the start of one beside a file that fails.
-pub(crate) fn keeps_records_whole(dlq: &DlqConfig) -> bool {
+pub(crate) fn largest_kept_whole(dlq: &DlqConfig) -> usize {
     let files_alone = !dlq.kafka.enabled || dlq.mode == DlqMode::FileOnly;
-    validate_dlq(dlq).is_ok() && (files_alone || dlq.max_payload_bytes.is_some())
+    if validate_dlq(dlq, 0).is_err() {
+        return 0;
+    }
+    match dlq.max_payload_bytes {
+        Some(most) => most,
+        None if files_alone => usize::MAX,
+        None => 0,
+    }
 }
 
 fn keys_file(state: &Path, site: &str) -> PathBuf {
     state.join(KEYS).join(format!("{site}.pub"))
 }
 
-/// Whether `text` is one public key in PEM. Its algorithm is checked when the
-/// reader opens.
-fn is_public_key(text: &str) -> bool {
-    text.trim()
+/// Whether `text` is one public key in PEM and nothing else.
+fn is_one_key(text: &str) -> bool {
+    let is_alone = text
+        .trim()
         .strip_prefix("-----BEGIN PUBLIC KEY-----")
         .and_then(|rest| rest.strip_suffix("-----END PUBLIC KEY-----"))
-        .is_some_and(|body| {
-            let is_base64 = |b: u8| {
-                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\r' | b'\n')
-            };
-            !body.trim().is_empty() && body.bytes().all(is_base64)
-        })
+        .is_some_and(|body| !body.contains("-----"));
+    is_alone && public_keys(text.as_bytes()).is_some_and(|keys| keys.len() == 1)
 }
 
 fn is_generation(text: &str) -> bool {
@@ -413,15 +506,21 @@ mod tests {
     use crate::config::Config;
 
     const START: &str = "0198c0de-0000-7000-8000-00000000000a";
-    const KEY: &str = "-----BEGIN PUBLIC KEY-----\nMIIB+/8=\n-----END PUBLIC KEY-----\n";
+
+    /// A key that `fill` tells from another.
+    fn key(fill: u8) -> String {
+        let der = [&KEY_START[..], &[fill; 2592]].concat();
+        let body = base64::Engine::encode(&base64::prelude::BASE64_STANDARD, der);
+        format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n")
+    }
 
     /// A config `validate` takes, over a folder and a key file in `dir`.
     fn good(dir: &Path) -> Value {
         std::fs::create_dir_all(dir.join("incoming")).unwrap();
-        std::fs::write(dir.join("north-1.pub"), "a key").unwrap();
+        std::fs::write(dir.join("north-1.pub"), key(1)).unwrap();
         json!({
             "kafka": {"brokers": ["localhost:9092"]},
-            "dlq": {"max_payload_bytes": 1024 * 1024, "file": {"durable": true}},
+            "dlq": {"max_payload_bytes": 17 * 1024 * 1024, "file": {"durable": true}},
             "signed_files": {
                 "enabled": true,
                 "path": dir.join("incoming"),
@@ -453,10 +552,8 @@ mod tests {
         section: &SignedFilesConfig,
         cursors: &str,
     ) -> BTreeMap<String, SignedFilesListenConfig> {
-        let of = |(name, site): (&String, &SignedSite)| {
-            (name.clone(), section.listen(cursors, name, site).unwrap())
-        };
-        section.sites.iter().map(of).collect()
+        let of = |name: &String| (name.clone(), section.listen(cursors, name).unwrap());
+        section.sites.keys().map(of).collect()
     }
 
     #[test]
@@ -485,6 +582,42 @@ mod tests {
                 std::os::unix::fs::symlink(dir.join("incoming"), dir.join("link")).unwrap();
                 s["state_path"] = json!(dir.join("link/state"));
             }),
+            ("signed_files.state_path `", |s, dir| {
+                s["state_path"] = json!(dir);
+            }),
+            ("signed_files.state_path `", |s, dir| {
+                std::os::unix::fs::symlink(dir, dir.join("up")).unwrap();
+                s["state_path"] = json!(dir.join("up"));
+            }),
+            ("signed_files.settle_ms ", |s, _| s["settle_ms"] = json!(0)),
+            ("signed_files.quiet_ms ", |s, _| s["quiet_ms"] = json!(0)),
+            ("signed_files.max_open_files ", |s, _| {
+                s["max_open_files"] = json!(0);
+            }),
+            ("signed_files.max_open_files ", |s, _| {
+                s["max_open_files"] = json!(513);
+            }),
+            ("signed_files.max_record_bytes ", |s, _| {
+                s["max_record_bytes"] = json!(1023);
+            }),
+            ("signed_files.max_record_bytes ", |s, _| {
+                s["max_record_bytes"] = json!((1 << 30) + 1);
+            }),
+            (
+                "`north-1` and `south-1` hold the same public key",
+                |s, _| {
+                    s["sites"]["south-1"] = s["sites"]["north-1"].clone();
+                },
+            ),
+            (
+                "`north-1` and `south-1` hold the same public key",
+                |s, _| {
+                    let mut south = s["sites"]["north-1"].clone();
+                    south["public_keys_file"] = json!("");
+                    south["public_keys"] = json!([key(2), key(1).replace('\n', "\r\n")]);
+                    s["sites"]["south-1"] = south;
+                },
+            ),
             ("signed_files.sites is required", |s, _| {
                 s["sites"] = json!({});
             }),
@@ -506,26 +639,43 @@ mod tests {
                 n["public_keys_file"] = json!("");
             }),
             ("north-1.public_keys can't be set beside", |n, _| {
-                n["public_keys"] = json!([KEY]);
+                n["public_keys"] = json!([key(1)]);
             }),
-            ("north-1.public_keys[1] must be one public key", |n, _| {
+            ("north-1.public_keys[1] must be one ML-DSA-87", |n, _| {
                 n["public_keys_file"] = json!("");
-                n["public_keys"] = json!([KEY, "a key"]);
+                n["public_keys"] = json!([key(1), "a key"]);
             }),
-            ("north-1.public_keys[0] must be one public key", |n, _| {
+            ("north-1.public_keys[0] must be one ML-DSA-87", |n, _| {
                 n["public_keys_file"] = json!("");
-                n["public_keys"] = json!([KEY.replace("PUBLIC", "PRIVATE")]);
+                n["public_keys"] = json!([key(1).replace("PUBLIC", "PRIVATE")]);
             }),
-            ("north-1.public_keys[0] must be one public key", |n, _| {
+            ("north-1.public_keys[0] must be one ML-DSA-87", |n, _| {
                 n["public_keys_file"] = json!("");
-                n["public_keys"] = json!([format!("{KEY}{KEY}")]);
+                n["public_keys"] = json!([key(1) + &key(2)]);
             }),
-            ("north-1.public_keys[0] must be one public key", |n, _| {
+            ("north-1.public_keys[0] must be one ML-DSA-87", |n, _| {
                 n["public_keys_file"] = json!("");
-                n["public_keys"] = json!([KEY.replace("MIIB+/8=", "")]);
+                n["public_keys"] = json!([key(1).replacen("MIIK", "MIIB", 1)]);
             }),
-            ("north-1.public_keys_file `", |n, dir| {
+            ("north-1.public_keys_file can't be read", |n, dir| {
                 n["public_keys_file"] = json!(dir.join("absent.pub"));
+            }),
+            (
+                "north-1.public_keys_file can't be read: it's not",
+                |n, dir| {
+                    n["public_keys_file"] = json!(dir);
+                },
+            ),
+            (
+                "north-1.public_keys_file can't be read: it's over",
+                |n, dir| {
+                    std::fs::write(dir.join("long.pub"), key(1).repeat(20)).unwrap();
+                    n["public_keys_file"] = json!(dir.join("long.pub"));
+                },
+            ),
+            ("north-1.public_keys_file must hold", |n, dir| {
+                std::fs::write(dir.join("other.pub"), "a key").unwrap();
+                n["public_keys_file"] = json!(dir.join("other.pub"));
             }),
             ("north-1.writes is required", |n, _| {
                 n["writes"] = json!([]);
@@ -576,20 +726,25 @@ mod tests {
                 d["mode"] = json!("kafka_only");
             }),
             ("dlq.max_payload_bytes ", |d, _| {
-                d["max_payload_bytes"] = json!(900 * 1024 - 1);
+                d["max_payload_bytes"] = json!(16 * 1024 * 1024 + MAX_STAMP - 1);
             }),
             ("dlq.max_payload_bytes ", |d, _| {
                 *d = json!({"mode": "file_only", "max_payload_bytes": 1024, "file": {"durable": true}});
             }),
         ];
 
+        let kafka: &[(&str, Change)] = &[("producer's acks is 0", |k, _| {
+            k["producer"] = json!({"acks": "0"});
+        })];
+
+        let kafka = kafka.iter().map(|case| ("/kafka", case));
         let dlq = dlq.iter().map(|case| ("/dlq", case));
         let section = section.iter().map(|case| ("/signed_files", case));
         let site = site
             .iter()
             .map(|case| ("/signed_files/sites/north-1", case));
         let mut wrong: Vec<String> = Vec::new();
-        for (at, (named, change)) in section.chain(site).chain(dlq) {
+        for (at, (named, change)) in section.chain(site).chain(dlq).chain(kafka) {
             let dir = tempfile::tempdir().unwrap();
             let mut config = good(dir.path());
             load(config.clone()).expect("the config is good before the change");
@@ -606,7 +761,7 @@ mod tests {
     #[test]
     fn a_dead_letter_queue_that_keeps_a_record_whole_is_taken() {
         for dlq in [
-            json!({"max_payload_bytes": 900 * 1024}),
+            json!({"max_payload_bytes": 16 * 1024 * 1024 + MAX_STAMP}),
             json!({"max_payload_bytes": null}),
             json!({"mode": "cascade"}),
             json!({"mode": "fan_out"}),
@@ -620,7 +775,7 @@ mod tests {
             let config = load(config).unwrap_or_else(|refused| panic!("{dlq}: {refused}"));
             let most = config.runnable_dlq().max_payload_bytes;
             assert!(
-                most.is_some_and(|most| most >= MAX_RECORD),
+                most.is_some_and(|most| most >= config.signed_files.largest_letter()),
                 "{dlq}: {most:?}"
             );
         }
@@ -669,7 +824,11 @@ mod tests {
         let mut expected = SignedFilesListenConfig::default();
         expected.path = dir.path().join("incoming");
         expected.state_path = dir.path().join("state/sites/north-1");
-        expected.sites = [("north-1".to_owned(), dir.path().join("north-1.pub"))].into();
+        expected.sites = [(
+            "north-1".to_owned(),
+            dir.path().join("state/keys/north-1.pub"),
+        )]
+        .into();
         expected.settle_ms = 11;
         expected.quiet_ms = 12;
         expected.max_open_files = 26;
@@ -681,28 +840,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sites_reader_opens_the_files_max_open_files_says() {
-        // `max_open_files`, what scalo is given and whether scalo takes it.
-        for (files, given, is_taken) in [(0, 0, false), (1, 2, true), (2, 4, true)] {
+    async fn scalo_takes_the_least_and_the_most_of_each_limit() {
+        for (files, given, record) in [(1, 2, 1024), (512, 1024, 1 << 30)] {
             let dir = tempfile::tempdir().unwrap();
             let mut config = good(dir.path());
-            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
-            std::fs::write(dir.path().join("north-1.pub"), key.public_key_pem()).unwrap();
-            config["signed_files"]["max_open_files"] = json!(files);
-
-            let listen = &listen(&section(config), "")["north-1"];
-            assert_eq!(listen.max_open_files, given, "{files}");
-            match SignedFileReceiver::open(listen).await {
-                Ok(receiver) => {
-                    assert!(is_taken, "{files} is refused");
-                    receiver.close().await.unwrap();
-                }
-                Err(refused) => {
-                    let refused = refused.to_string();
-                    assert!(!is_taken, "{files}: {refused}");
-                    assert!(refused.contains("max_open_files"), "{files}: {refused}");
-                }
+            config["dlq"]["max_payload_bytes"] = json!(null);
+            for (key, value) in [
+                ("max_open_files", files),
+                ("max_record_bytes", record),
+                ("settle_ms", 1),
+                ("quiet_ms", 1),
+            ] {
+                config["signed_files"][key] = json!(value);
             }
+            let section = section(config);
+            section
+                .write_keys("", &section.read_keys().unwrap())
+                .unwrap();
+            let listen = &listen(&section, "")["north-1"];
+            assert_eq!(listen.max_open_files, given);
+            let receiver = SignedFileReceiver::open(listen).await.unwrap();
+            receiver.close().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn no_key_is_in_an_error() {
+        let secret = "MIIsecret";
+        let pasted = format!("-----BEGIN PRIVATE KEY-----\n{secret}\n-----END PRIVATE KEY-----");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("wrong.pub"), &pasted).unwrap();
+        for (key, value) in [
+            ("public_keys_file", json!(pasted)),
+            ("public_keys_file", json!(dir.path().join("wrong.pub"))),
+            ("public_keys", json!([pasted])),
+        ] {
+            let mut config = good(dir.path());
+            let site = &mut config["signed_files"]["sites"]["north-1"];
+            site["public_keys_file"] = json!("");
+            site[key] = value;
+            let refused = load(config).expect_err("no public key");
+            assert!(!refused.contains(secret), "{refused}");
         }
     }
 
@@ -712,16 +890,19 @@ mod tests {
         let mut config = good(dir.path());
         let site = &mut config["signed_files"]["sites"]["north-1"];
         site["public_keys_file"] = json!("");
-        site["public_keys"] = json!([KEY, KEY.trim_end()]);
         let site = site.clone();
         // Two are named as folders of the state are.
         let names = ["keys", "north-1", "sites"];
-        for name in names {
-            config["signed_files"]["sites"][name] = site.clone();
+        for (fill, name) in (1_u8..).zip(names) {
+            let mut site = site.clone();
+            site["public_keys"] = json!([key(fill), key(fill + 100).trim_end()]);
+            config["signed_files"]["sites"][name] = site;
         }
         let section = section(config);
 
-        section.write_keys("").unwrap();
+        section
+            .write_keys("", &section.read_keys().unwrap())
+            .unwrap();
         let state = dir.path().join("state");
         let listen = listen(&section, "");
         assert!(listen.keys().eq(&names));
@@ -739,14 +920,18 @@ mod tests {
     fn the_fingerprint_moves_with_a_setting_and_with_a_key_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = good(dir.path());
-        let first = section(config.clone()).fingerprint().unwrap();
-        assert_eq!(section(config.clone()).fingerprint().unwrap(), first);
+        let digest = |config: &Value| {
+            let section = section(config.clone());
+            section.fingerprint(&section.read_keys().unwrap()).unwrap()
+        };
+        let first = digest(&config);
+        assert_eq!(digest(&config), first);
 
-        std::fs::write(dir.path().join("north-1.pub"), "another key").unwrap();
-        let rekeyed = section(config.clone()).fingerprint().unwrap();
+        std::fs::write(dir.path().join("north-1.pub"), key(2)).unwrap();
+        let rekeyed = digest(&config);
         assert_ne!(rekeyed, first);
 
         config["signed_files"]["sites"]["north-1"]["writes"][0]["sources"] = json!(["web"]);
-        assert_ne!(section(config).fingerprint().unwrap(), rekeyed);
+        assert_ne!(digest(&config), rekeyed);
     }
 }

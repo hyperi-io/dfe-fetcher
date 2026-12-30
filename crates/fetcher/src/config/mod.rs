@@ -34,8 +34,10 @@ mod signed_files;
 mod unknown;
 
 pub use builtin::{Block, BuiltinInstance, REGISTRY};
-pub(crate) use signed_files::keeps_records_whole;
-pub use signed_files::{ClosedGap, MAX_RECORD, SignedFilesConfig, SignedSite, SignedSiteWrites};
+pub(crate) use signed_files::largest_kept_whole;
+pub use signed_files::{
+    ClosedGap, MAX_RECORD, SignedFilesConfig, SignedSite, SignedSiteWrites, SiteKeys,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -743,6 +745,15 @@ impl Config {
 
         self.signed_files
             .validate(&self.cursor.directory, &self.runnable_dlq())?;
+        if self.signed_files.enabled
+            && self.output.includes_kafka()
+            && !crate::output::awaits_brokers(&self.output, &self.kafka)
+        {
+            return Err(Error::Config(
+                "signed_files needs Kafka to acknowledge each record, and the producer's acks is 0"
+                    .into(),
+            ));
+        }
 
         // Validate source filter expressions (CEL). Driven by the same table
         // the pipeline routes on, so a filter cannot be validated here and then

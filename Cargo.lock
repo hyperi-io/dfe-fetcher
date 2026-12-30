@@ -2022,6 +2022,7 @@ dependencies = [
  "prost",
  "rcgen",
  "reqwest 0.13.5",
+ "rustls",
  "scalo",
  "schemars 1.2.3",
  "serde",

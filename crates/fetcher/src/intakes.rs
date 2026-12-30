@@ -243,17 +243,19 @@ impl Intakes {
         let cursors = &config.cursor.directory;
         let digest = section
             .enabled
-            .then(|| -> anyhow::Result<u64> {
+            .then(|| -> anyhow::Result<_> {
                 // A held record's topic is already built, so the suffix is part of it.
                 let suffix = self.pipeline.topic_suffix();
-                Ok(fingerprint(&(section.fingerprint()?, cursors, suffix))?)
+                let keys = section.read_keys()?;
+                let digest = section.fingerprint(&keys)?;
+                Ok((fingerprint(&(digest, cursors, suffix))?, keys))
             })
             .transpose();
-        if let Ok(Some(digest)) = digest
+        if let Ok(Some((digest, _))) = &digest
             && self
                 .signed_files
                 .as_ref()
-                .is_some_and(|r| r.fingerprint == digest)
+                .is_some_and(|r| r.fingerprint == *digest)
         {
             return Ok(());
         }
@@ -261,12 +263,13 @@ impl Intakes {
             warn!(error = %e, "the replaced signed files reader did not stop cleanly");
         }
         self.signed_files_reported.lock().await.serve(section);
-        let Some(digest) = digest? else {
+        let Some((digest, keys)) = digest? else {
             return Ok(());
         };
         let cancel = self.shutdown.child_token();
         let task = signed_files::intake::spawn(
             section,
+            keys,
             cursors,
             Arc::clone(&self.pipeline),
             Arc::clone(&self.metrics),
@@ -1260,6 +1263,7 @@ exit 0
     async fn signed_files_run_on_a_queue_built_to_keep_their_records_whole() {
         for (case, enabled_at_start, mode, is_run) in [
             ("on at the start", true, DlqMode::Cascade, true),
+            ("a file for a folder", true, DlqMode::Cascade, false),
             ("on by a reload", false, DlqMode::Cascade, false),
             (
                 "on by a reload, files alone",
@@ -1281,6 +1285,9 @@ exit 0
             config.dlq.enabled = true;
             config.dlq.mode = mode;
             config.dlq.file.path = dir.path().join("dlq");
+            if case == "a file for a folder" {
+                std::fs::write(&config.dlq.file.path, "").unwrap();
+            }
             config.dlq.file.write.durable = true;
             config.signed_files.enabled = enabled_at_start;
             config.signed_files.path = incoming;

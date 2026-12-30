@@ -29,7 +29,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use crate::config::{SignedFilesConfig, SignedSite};
+use crate::config::{SignedFilesConfig, SignedSite, SiteKeys};
 use crate::emit::{BACKPRESSURE_BACKOFF, SHUTDOWN_RESEND_FOR, USAGE_INGESTED_BYTES_TOTAL};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
@@ -61,8 +61,13 @@ const WAIT_WARN_EVERY_MS: u64 = 30_000;
 ///
 /// Returns an error when the dead-letter queue would cut a record, a key can't
 /// be written or read, or scalo refuses the settings or a site's state.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a handle the reader shares"
+)]
 pub async fn spawn(
     config: &SignedFilesConfig,
+    keys: SiteKeys,
     cursor_directory: &str,
     pipeline: Arc<PipelineState>,
     metrics: Arc<Metrics>,
@@ -71,14 +76,15 @@ pub async fn spawn(
     stop: CancellationToken,
 ) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
     // The queue is built once, at the start.
-    if !pipeline.dlq_keeps_whole() {
+    if pipeline.dlq_keeps() < config.largest_letter() {
         anyhow::bail!(
             "the dead-letter queue was started with settings that can't keep a signed file's \
-             records whole, so restart dfe-fetcher to read signed files"
+             records whole, or its folder can't be written, so restart dfe-fetcher to read signed files"
         );
     }
     let sites = open(
         config,
+        keys,
         cursor_directory,
         &pipeline,
         &metrics,
@@ -97,19 +103,20 @@ pub async fn spawn(
 /// Write the keys and open the reader of each site.
 async fn open(
     config: &SignedFilesConfig,
+    keys: SiteKeys,
     cursor_directory: &str,
     pipeline: &Arc<PipelineState>,
     metrics: &Arc<Metrics>,
     pressure: Option<Arc<UnifiedPressure>>,
     reported: &Mutex<Reported>,
 ) -> anyhow::Result<Vec<SiteReader>> {
-    let (keys, directory) = (config.clone(), cursor_directory.to_owned());
-    tokio::task::spawn_blocking(move || keys.write_keys(&directory)).await??;
+    let (section, directory) = (config.clone(), cursor_directory.to_owned());
+    tokio::task::spawn_blocking(move || section.write_keys(&directory, &keys)).await??;
     let count = u64::try_from(config.sites.len()).unwrap_or(u64::MAX).max(1);
     let share = pipeline.memory_guard().limit_bytes() / SHARE / count;
     let mut sites = Vec::with_capacity(config.sites.len());
     for (name, site) in &config.sites {
-        let listen = config.listen(cursor_directory, name, site)?;
+        let listen = config.listen(cursor_directory, name)?;
         let sending = Sending {
             pipeline: Arc::clone(pipeline),
             metrics: Arc::clone(metrics),
@@ -628,7 +635,8 @@ mod tests {
 
     async fn opened(config: &SignedFilesConfig, pipeline: &Arc<PipelineState>) -> Vec<SiteReader> {
         let (metrics, reported) = (Arc::new(Metrics::new()), Mutex::default());
-        open(config, "", pipeline, &metrics, None, &reported)
+        let keys = config.read_keys().unwrap();
+        open(config, keys, "", pipeline, &metrics, None, &reported)
             .await
             .unwrap()
     }
@@ -636,7 +644,7 @@ mod tests {
     /// The runs of the files of `name` that are finished, once its reader is
     /// closed.
     async fn finished(config: &SignedFilesConfig, name: &str) -> Vec<(u64, u64)> {
-        let listen = config.listen("", name, &config.sites[name]).unwrap();
+        let listen = config.listen("", name).unwrap();
         let receiver = SignedFileReceiver::open(&listen).await.unwrap();
         let mut finished = Vec::new();
         for start in receiver.sites().await.unwrap() {
@@ -834,7 +842,15 @@ mod tests {
             reported.serve(&config);
             let stop = CancellationToken::new();
             let reported = Mutex::new(reported);
-            let sites = open(&config, "", &pipeline, &metrics, None, &reported);
+            let sites = open(
+                &config,
+                config.read_keys().unwrap(),
+                "",
+                &pipeline,
+                &metrics,
+                None,
+                &reported,
+            );
             let running = tokio::spawn(run(sites.await.unwrap(), stop.clone()));
 
             let mut counts = vec![0; wanted.len()];

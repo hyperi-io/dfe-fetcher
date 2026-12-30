@@ -105,6 +105,8 @@ bytes = { workspace = true }
 
 chrono = { workspace = true }
 
+# Its PEM reader is the one scalo reads site keys with.
+rustls = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 

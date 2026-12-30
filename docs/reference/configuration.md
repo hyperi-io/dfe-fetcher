@@ -128,25 +128,25 @@ The fetcher is built without the AWS Secrets Manager resolver. An `aws:` spec fa
 |---|---|---|
 | `enabled` | `false` | reads the folder |
 | `path` | required | the folder, never written to |
-| `state_path` | `<cursor.directory>/signed-files` | what has been read, on a volume that outlives the pod and outside `path` |
-| `settle_ms` | `3600000` | how long until a file counts as missing |
-| `quiet_ms` | `7200000` | how old a site's newest list can be |
-| `max_open_files` | `2` | files of one site read at once. The volume of `state_path` needs room for a copy of that many files a site. Records read ahead take up to twice that many MiB of memory a site, 4 MiB at the default, or more where one record is over 1 MiB, and the memory guard doesn't count them |
-| `max_record_bytes` | `16777216` | largest record as a line of its file, never below the site's own |
+| `state_path` | `<cursor.directory>/signed-files` | what has been read, on a volume that outlives the pod. Neither this nor `path` can hold the other |
+| `settle_ms` | `3600000` | how long until a file counts as missing, above 0 |
+| `quiet_ms` | `7200000` | how old a site's newest list can be, above 0 |
+| `max_open_files` | `2` | files of one site read at once, 1 to 512. The volume of `state_path` needs room for a copy of that many files a site. Records read ahead take up to twice that many MiB of memory a site, 4 MiB at the default, or more where one record is over 1 MiB, and the memory guard doesn't count them |
+| `max_record_bytes` | `16777216` | largest record as a line of its file, 1024 to 1073741824 and never below the site's own |
 
 Each entry of `sites` is a site's name (1 to 64 of `a-z`, `0-9` and `-`) with these keys:
 
 | Key | What it does |
 |---|---|
-| `public_keys_file` | the file of the site's public keys in PEM, read again on each reload |
+| `public_keys_file` | the file of the site's ML-DSA-87 public keys in PEM, 64 KiB at most, read again on each reload |
 | `public_keys` | the keys themselves, one PEM text each. Set this or `public_keys_file`, not both |
 | `writes` | a list of `org` and its `sources`, each org once |
 | `closed_gaps` | missing files to stop reporting: `generation`, `first`, `last` and `why` |
 | `accept_generation` | the new generation, after the site's sender was meant to start again |
 
-The generation is the UUID in the site's file names.
+Two sites can't hold the same public key. The generation is the UUID in the site's file names.
 
-While it's enabled, the dead-letter queue has to keep a 900 KiB record whole or the load fails. That takes `dlq.enabled`, `dlq.file.enabled`, `dlq.file.durable` and any `dlq.mode` but `kafka_only`. Unset, `dlq.max_payload_bytes` then cuts nothing. A value under `921600` is refused.
+While it's enabled, the dead-letter queue has to keep a site's largest record whole or the load fails. That takes `dlq.enabled`, `dlq.file.enabled`, `dlq.file.durable` and any `dlq.mode` but `kafka_only`. Unset, `dlq.max_payload_bytes` then cuts nothing. A value under `max_record_bytes` and 137 more for the stamps, `16777353` at the default, is refused. So is a Kafka output whose producer `acks` is `0`.
 
 ## REST client TLS
 

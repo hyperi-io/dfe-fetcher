@@ -45,6 +45,18 @@ const RESERVED: [&str; 5] = [
 /// What a replaced value's key ends in.
 const PARK: &str = "_original";
 
+/// The most bytes stamping adds to a record: both times, and the key a replaced
+/// `_timestamp_received` is kept under.
+pub const MAX_STAMP: usize = member(RECEIVED_FIELD.len(), U64_DIGITS)
+    + member(RECEIVED_FIELD.len() + PARK.len(), U64_DIGITS)
+    + member(RELAYED_FIELD.len(), U64_DIGITS);
+const U64_DIGITS: usize = 20;
+
+/// A member's quotes, colon and comma, beside its name and value.
+const fn member(name: usize, value: usize) -> usize {
+    name + value + 4
+}
+
 /// Most characters of a site's own reason a dead letter's `reason` takes. The
 /// payload keeps all of it.
 const MAX_REASON: usize = 256;
@@ -335,6 +347,19 @@ mod tests {
         let sent = site.check(&record.into(), NOW, "_land")?;
         assert_eq!(sent.org, "acme");
         Ok((sent.topic, sent.payload))
+    }
+
+    #[test]
+    fn stamping_adds_no_more_than_its_most() {
+        for (received, added) in [("", 71), (r#","_timestamp_received":"x""#, 80)] {
+            let record = format!(r#"{{"_org_id":"acme","_source":"web"{received}}}"#);
+            let length = record.len();
+            let (_, sent) = check(record).unwrap();
+            assert_eq!(sent.len() - length, added);
+            assert!(added <= MAX_STAMP);
+        }
+        // As docs/reference/configuration.md has it.
+        assert_eq!(MAX_STAMP, 137);
     }
 
     /// The org of a line in the dead-letter queue.

@@ -166,7 +166,7 @@ impl ServiceApp for App {
         // run_fetcher_service stack-allocates large state.
         Box::pin(run_fetcher_service(&self.common, config, runtime))
             .await
-            .map_err(|e| CliError::Service(e.to_string()))
+            .map_err(|e| CliError::Service(format!("{e:#}")))
     }
 
     fn scaling_components(&self, _config: &Config) -> Vec<ScalingComponent> {
@@ -655,6 +655,9 @@ async fn run_fetcher_service(
     let intakes = intakes.await;
     if let Err(e) = run {
         error!(error = %e, "Pipeline error");
+        if let Ok(Err(e)) = &intakes {
+            error!(error = format!("{e:#}"), "An intake ended with an error");
+        }
         std::process::exit(1);
     }
     intakes.map_err(|e| anyhow::anyhow!("intake task: {e}"))??;

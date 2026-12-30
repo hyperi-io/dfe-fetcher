@@ -744,6 +744,14 @@ pub fn build_scalo_kafka_config(legacy: &LegacyKafkaConfig) -> ScaloKafkaConfig 
     config
 }
 
+/// Whether the Kafka output waits for a broker to acknowledge a record.
+pub(crate) fn awaits_brokers(output: &OutputConfig, legacy_kafka: &LegacyKafkaConfig) -> bool {
+    let overrides = resolve_kafka_config(output, legacy_kafka).librdkafka_overrides;
+    ["acks", "request.required.acks"]
+        .iter()
+        .all(|name| overrides.get(*name).is_none_or(|acks| acks.trim() != "0"))
+}
+
 /// librdkafka's two names for each property the `producer` section maps: with
 /// both names in one map, which value runs is down to hash order.
 const PRODUCER_ALIASES: [(&str, &str); 4] = [

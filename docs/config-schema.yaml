@@ -7304,7 +7304,7 @@ $defs:
           milliseconds.
         type: integer
         format: uint64
-        minimum: 0
+        minimum: 1
         default: 3600000
       quiet_ms:
         description: |-
@@ -7312,7 +7312,7 @@ $defs:
           milliseconds.
         type: integer
         format: uint64
-        minimum: 0
+        minimum: 1
         default: 7200000
       max_open_files:
         description: |-
@@ -7320,13 +7320,15 @@ $defs:
           of that many files a site.
         type: integer
         format: uint
-        minimum: 0
+        minimum: 1
+        maximum: 512
         default: 2
       max_record_bytes:
         description: The largest record, as a line of its file. Never below the site's own.
         type: integer
         format: uint
-        minimum: 0
+        minimum: 1024
+        maximum: 1073741824
         default: 16777216
     additionalProperties: false
   SignedSite:

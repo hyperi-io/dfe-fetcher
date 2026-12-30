@@ -8335,28 +8335,30 @@
           "description": "How long after the reader hears of a file it counts as missing, in\nmilliseconds.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "default": 3600000
         },
         "quiet_ms": {
           "description": "How old a site's newest list can be before the site counts as quiet, in\nmilliseconds.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "default": 7200000
         },
         "max_open_files": {
           "description": "Files of one site read at once. The state's volume needs room for a copy\nof that many files a site.",
           "type": "integer",
           "format": "uint",
-          "minimum": 0,
+          "minimum": 1,
+          "maximum": 512,
           "default": 2
         },
         "max_record_bytes": {
           "description": "The largest record, as a line of its file. Never below the site's own.",
           "type": "integer",
           "format": "uint",
-          "minimum": 0,
+          "minimum": 1024,
+          "maximum": 1073741824,
           "default": 16777216
         }
       },

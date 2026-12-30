@@ -846,13 +846,13 @@ ingest:
 # Reads the numbered, signed files a dfe-receiver at a remote site writes, from
 # the folder they are copied to. Each site writes to its own orgs and sources
 # alone. See docs/reference/configuration.md.
-# Enabled, it needs dlq.file.durable: true, and dlq.max_payload_bytes unset or at
-# least 921600.
+# Enabled, it needs dlq.enabled: true, dlq.file.durable: true, Kafka acks other
+# than 0, and dlq.max_payload_bytes unset or at least max_record_bytes + 137.
 signed_files:
   enabled: false
   # path: /srv/incoming                       # never written to
-  # One reader to a directory, on a volume that outlives the pod and outside
-  # `path`. Unset: <cursor.directory>/signed-files
+  # One reader to a directory, on a volume that outlives the pod. Neither this
+  # nor `path` can hold the other. Unset: <cursor.directory>/signed-files
   # state_path: /var/lib/dfe-fetcher/signed-files
   # sites:
   #   north-1:
