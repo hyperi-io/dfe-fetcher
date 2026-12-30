@@ -10,14 +10,16 @@
 //! once every record in it is delivered or in the dead-letter queue. Each site has
 //! a reader of its own, so a site whose records can't be sent holds up no other.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt;
+use scalo::backoff::Backoff;
 use scalo::governor::UnifiedPressure;
+use scalo::health::{HealthRegistry, HealthStatus};
 use scalo::memory::MemoryLease;
 use scalo::transport::signed_files::SignedFilesListenConfig;
 use scalo::transport::{
@@ -29,12 +31,13 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use crate::config::{SignedFilesConfig, SignedSite, SiteKeys};
+use crate::config::{Config, SignedSite, write_keys};
 use crate::emit::{BACKPRESSURE_BACKOFF, SHUTDOWN_RESEND_FOR, USAGE_INGESTED_BYTES_TOTAL};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::output::Taken;
 use crate::pipeline::{DeadLetter, PipelineState, unix_now_ms};
+use crate::scheduler::fingerprint;
 use crate::signed_files::gaps::{Gaps, Reported};
 use crate::signed_files::record::{Fault, Refused, Site};
 use crate::signed_files::series;
@@ -55,87 +58,223 @@ const CHECKS_IN_A_TURN: usize = 32;
 /// Least time between two warnings of a site that waits.
 const WAIT_WARN_EVERY_MS: u64 = 30_000;
 
-/// Open a reader for each site and deliver their records until `stop`.
-///
-/// # Errors
-///
-/// Returns an error when the dead-letter queue would cut a record, a key can't
-/// be written or read, or scalo refuses the settings or a site's state.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "each is a handle the reader shares"
-)]
-pub async fn spawn(
-    config: &SignedFilesConfig,
-    keys: SiteKeys,
-    cursor_directory: &str,
+/// Opening is tried again after half a second, doubling to a minute.
+const OPEN_BACKOFF: Backoff = Backoff::new(Duration::from_millis(500), Duration::from_secs(60));
+
+/// What every site's reader shares.
+struct Common {
     pipeline: Arc<PipelineState>,
     metrics: Arc<Metrics>,
     pressure: Option<Arc<UnifiedPressure>>,
-    reported: Arc<Mutex<Reported>>,
-    stop: CancellationToken,
-) -> anyhow::Result<JoinHandle<anyhow::Result<()>>> {
-    // The queue is built once, at the start.
-    if pipeline.dlq_keeps() < config.largest_letter() {
-        anyhow::bail!(
-            "the dead-letter queue was started with settings that can't keep a signed file's \
-             records whole, or its folder can't be written, so restart dfe-fetcher to read signed files"
-        );
-    }
-    let sites = open(
-        config,
-        keys,
-        cursor_directory,
-        &pipeline,
-        &metrics,
-        pressure,
-        &reported,
-    )
-    .await?;
-    // Every site's reader acknowledges alike.
-    if let Some(first) = sites.first() {
-        pipeline.publish_guarantee("signed_files", first.receiver.ack_control());
-    }
-    info!(sites = sites.len(), path = %config.path.display(), "Reading signed files");
-    Ok(pipeline.intake().spawn(run(sites, stop.child_token())))
+    reported: Mutex<Reported>,
+    /// The bytes a site holds at most, which its last record can run past.
+    share: AtomicU64,
 }
 
-/// Write the keys and open the reader of each site.
-async fn open(
-    config: &SignedFilesConfig,
-    keys: SiteKeys,
-    cursor_directory: &str,
-    pipeline: &Arc<PipelineState>,
-    metrics: &Arc<Metrics>,
-    pressure: Option<Arc<UnifiedPressure>>,
-    reported: &Mutex<Reported>,
-) -> anyhow::Result<Vec<SiteReader>> {
-    let (section, directory) = (config.clone(), cursor_directory.to_owned());
-    tokio::task::spawn_blocking(move || section.write_keys(&directory, &keys)).await??;
-    let count = u64::try_from(config.sites.len()).unwrap_or(u64::MAX).max(1);
-    let share = pipeline.memory_guard().limit_bytes() / SHARE / count;
-    let mut sites = Vec::with_capacity(config.sites.len());
-    for (name, site) in &config.sites {
-        let listen = config.listen(cursor_directory, name)?;
-        let sending = Sending {
-            pipeline: Arc::clone(pipeline),
-            metrics: Arc::clone(metrics),
-            site: rules(name, site),
-            wait_warned_at: AtomicU64::new(0),
+/// The reader of each site, in a task of its own.
+pub struct Readers {
+    common: Arc<Common>,
+    shutdown: CancellationToken,
+    slots: BTreeMap<String, Slot>,
+}
+
+struct Slot {
+    digest: u64,
+    stop: CancellationToken,
+    task: JoinHandle<anyhow::Result<()>>,
+}
+
+impl Readers {
+    /// Nothing is read until [`Readers::apply`].
+    #[must_use]
+    pub fn new(
+        pipeline: Arc<PipelineState>,
+        metrics: Arc<Metrics>,
+        pressure: Option<Arc<UnifiedPressure>>,
+        shutdown: CancellationToken,
+    ) -> Self {
+        let common = Common {
+            pipeline,
+            metrics,
+            pressure,
+            reported: Mutex::default(),
+            share: AtomicU64::new(0),
         };
-        let pressure = pressure.clone();
-        match SiteReader::open(&listen, sending, site, share, pressure, reported).await {
-            Ok(reader) => sites.push(reader),
-            Err(e) => {
-                // Lets go of the state of each, for the next try.
-                for reader in sites {
-                    reader.receiver.close().await?;
-                }
-                return Err(e);
+        Self {
+            common: Arc::new(common),
+            shutdown,
+            slots: BTreeMap::new(),
+        }
+    }
+
+    /// Read the sites `config` names. A site that can't be opened is tried again
+    /// in its own task.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, with every reader left as it was, when the dead-letter
+    /// queue would cut a record or a site's keys can't be read.
+    pub async fn apply(&mut self, config: &Config) -> anyhow::Result<()> {
+        let wanted = self.wanted(config)?;
+        let is_same = self.slots.len() == wanted.len()
+            && wanted.iter().all(|(name, (digest, _))| {
+                self.slots
+                    .get(name)
+                    .is_some_and(|slot| slot.digest == *digest)
+            });
+        if is_same {
+            return Ok(());
+        }
+        if let Err(e) = end(std::mem::take(&mut self.slots)).await {
+            warn!(
+                error = format!("{e:#}"),
+                "A replaced signed files reader did not stop cleanly"
+            );
+        }
+        self.common
+            .reported
+            .lock()
+            .await
+            .serve(&config.signed_files);
+        let count = u64::try_from(wanted.len()).unwrap_or(u64::MAX).max(1);
+        let limit = self.common.pipeline.memory_guard().limit_bytes();
+        self.common
+            .share
+            .store(limit / SHARE / count, Ordering::Relaxed);
+        for (name, (digest, site)) in wanted {
+            if self.slots.contains_key(&name) {
+                continue;
+            }
+            let stop = self.shutdown.child_token();
+            let reading = site.read(Arc::clone(&self.common), stop.clone());
+            let task = self.common.pipeline.intake().spawn(reading);
+            self.slots.insert(name, Slot { digest, stop, task });
+        }
+        Ok(())
+    }
+
+    /// Each site of `config` with its digest, none while the section is off.
+    fn wanted(&self, config: &Config) -> anyhow::Result<BTreeMap<String, (u64, Settings)>> {
+        let section = &config.signed_files;
+        if !section.enabled {
+            return Ok(BTreeMap::new());
+        }
+        // The queue is built once, at the start.
+        if self.common.pipeline.dlq_keeps() < section.largest_letter() {
+            anyhow::bail!(
+                "the dead-letter queue was started with settings that can't keep a signed file's \
+                 records whole, or its folder can't be written, so restart dfe-fetcher to read signed files"
+            );
+        }
+        let mut keys = section.read_keys()?;
+        let mut wanted = BTreeMap::new();
+        for (name, entry) in &section.sites {
+            let site = Settings {
+                name: name.clone(),
+                listen: section.listen(&config.cursor.directory, name)?,
+                pem: keys.remove(name).unwrap_or_default(),
+                entry: entry.clone(),
+                topic_suffix: config.topic_suffix().to_owned(),
+            };
+            wanted.insert(name.clone(), (fingerprint(&site)?, site));
+        }
+        Ok(wanted)
+    }
+
+    /// Resolve when a site's reader ends by itself, with the site's name.
+    pub async fn ended(&mut self) -> (String, std::result::Result<anyhow::Result<()>, JoinError>) {
+        if self.slots.is_empty() {
+            return std::future::pending().await;
+        }
+        let tasks = self.slots.values_mut().map(|slot| &mut slot.task);
+        let (ended, at, _) = futures::future::select_all(tasks).await;
+        let name = self.slots.keys().nth(at).cloned().unwrap_or_default();
+        // A finished task can't be awaited again.
+        self.slots.remove(&name);
+        (name, ended)
+    }
+
+    /// Stop every reader and wait for its last group.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error a reader ended with.
+    pub async fn close(&mut self) -> anyhow::Result<()> {
+        end(std::mem::take(&mut self.slots)).await
+    }
+}
+
+/// Stop the readers of `slots` together. Answers the first error.
+async fn end(slots: BTreeMap<String, Slot>) -> anyhow::Result<()> {
+    for slot in slots.values() {
+        slot.stop.cancel();
+    }
+    let mut first = Ok(());
+    for (name, slot) in slots {
+        if let Err(e) = slot.task.await.map_err(anyhow::Error::from).flatten() {
+            if first.is_ok() {
+                first = Err(e.context(format!("the signed files reader of site `{name}`")));
+            } else {
+                error!(
+                    site = %name,
+                    error = format!("{e:#}"),
+                    "A signed files reader ended with an error"
+                );
             }
         }
     }
-    Ok(sites)
+    first
+}
+
+/// One site as the config has it, which its reader keeps until it ends.
+#[derive(serde::Serialize)]
+struct Settings {
+    name: String,
+    listen: SignedFilesListenConfig,
+    pem: Vec<u8>,
+    entry: SignedSite,
+    topic_suffix: String,
+}
+
+impl Settings {
+    /// Open the site's reader, for as long as that takes, and read until `stop`.
+    async fn read(self, common: Arc<Common>, stop: CancellationToken) -> anyhow::Result<()> {
+        let site = self.name.as_str();
+        let is_failing = Arc::new(AtomicBool::new(false));
+        let shown = Arc::clone(&is_failing);
+        // scalo's readiness fails on Unhealthy alone.
+        let _health = HealthRegistry::register_scoped(format!("signed_files:{site}"), move || {
+            if shown.load(Ordering::Relaxed) {
+                HealthStatus::Degraded
+            } else {
+                HealthStatus::Healthy
+            }
+        });
+        let (mut failures, mut said) = (0_u32, String::new());
+        let reader = loop {
+            let why = match SiteReader::open(&self, &common).await {
+                Ok(reader) => break reader,
+                Err(e) => format!("{e:#}"),
+            };
+            is_failing.store(true, Ordering::Relaxed);
+            failures = failures.saturating_add(1);
+            if why != said {
+                error!(
+                    site,
+                    error = %why,
+                    "A site's signed files can't be opened, so they wait and it's tried again"
+                );
+                said = why;
+            }
+            tokio::select! {
+                () = stop.cancelled() => return Ok(()),
+                () = tokio::time::sleep(OPEN_BACKOFF.delay(failures)) => {}
+            }
+        };
+        is_failing.store(false, Ordering::Relaxed);
+        info!(site, path = %self.listen.path.display(), "Reading a site's signed files");
+        reader.run(stop).await
+    }
 }
 
 fn rules(name: &str, site: &SignedSite) -> Site {
@@ -144,26 +283,6 @@ fn rules(name: &str, site: &SignedSite) -> Site {
         writes.sources.iter().map(move |s| (org, s.as_str()))
     });
     Site::new(name, pairs)
-}
-
-/// Run every site until `stop`, or until one ends, which cancels `stop`. Answers
-/// the first error.
-async fn run(sites: Vec<SiteReader>, stop: CancellationToken) -> anyhow::Result<()> {
-    let mut running = JoinSet::new();
-    for site in sites {
-        running.spawn(site.run(stop.clone()));
-    }
-    let mut first = Ok(());
-    while let Some(ended) = running.join_next().await {
-        if let Err(e) = ended.map_err(anyhow::Error::from).flatten() {
-            if first.is_ok() {
-                first = Err(e);
-            } else {
-                error!(error = %e, "signed files: another site's reader ended with an error");
-            }
-        }
-    }
-    first
 }
 
 /// Records of a site that are sent together.
@@ -191,55 +310,53 @@ struct SiteReader {
     receiver: Arc<SignedFileReceiver>,
     sending: Arc<Sending>,
     gaps: Arc<Gaps>,
-    pressure: Option<Arc<UnifiedPressure>>,
+    common: Arc<Common>,
     /// Holds one task at most.
     out: JoinSet<Sent>,
     waiting: Option<Group>,
     /// Payload bytes of the group out and of the one waiting.
     bytes: u64,
-    /// The bytes the site holds at most, which its last record can run past.
-    share: u64,
-    limits: RecvLimits,
 }
 
 impl SiteReader {
-    /// Open the reader of `site`, which holds up to `share` bytes.
-    async fn open(
-        listen: &SignedFilesListenConfig,
-        sending: Sending,
-        site: &SignedSite,
-        share: u64,
-        pressure: Option<Arc<UnifiedPressure>>,
-        reported: &Mutex<Reported>,
-    ) -> anyhow::Result<Self> {
-        let receiver = Arc::new(SignedFileReceiver::open(listen).await?);
-        let name = sending.site.name();
-        let gaps = Gaps::new(Arc::clone(&receiver), name, site, reported).await?;
+    /// Open the reader of `site`. Nothing stays open on an error.
+    async fn open(site: &Settings, common: &Arc<Common>) -> anyhow::Result<Self> {
+        let (listen, pem) = (site.listen.clone(), site.pem.clone());
+        tokio::task::spawn_blocking(move || write_keys(&listen, &pem)).await??;
+        let receiver = Arc::new(SignedFileReceiver::open(&site.listen).await?);
+        let held = Arc::clone(&receiver);
+        let gaps = match Gaps::new(held, &site.name, &site.entry, &common.reported).await {
+            Ok(gaps) => gaps,
+            Err(e) => {
+                receiver.close().await?;
+                return Err(e.into());
+            }
+        };
+        let pipeline = &common.pipeline;
+        pipeline.publish_guarantee("signed_files", receiver.ack_control());
+        let sending = Sending {
+            pipeline: Arc::clone(pipeline),
+            metrics: Arc::clone(&common.metrics),
+            site: rules(&site.name, &site.entry),
+            wait_warned_at: AtomicU64::new(0),
+        };
         Ok(Self {
             receiver,
             sending: Arc::new(sending),
             gaps: Arc::new(gaps),
-            pressure,
+            common: Arc::clone(common),
             out: JoinSet::new(),
             waiting: None,
             bytes: 0,
-            share,
-            limits: RecvLimits {
-                max_records: GROUP_RECORDS,
-                max_bytes: share.clamp(1, GROUP_BYTES),
-            },
         })
     }
 
-    /// Read until `stop`, which the end of this loop cancels too.
+    /// Read until `stop`.
     async fn run(mut self, stop: CancellationToken) -> anyhow::Result<()> {
         let gaps = Arc::clone(&self.gaps);
-        let read = {
-            let _others = stop.clone().drop_guard();
-            tokio::select! {
-                read = self.read(&stop) => read,
-                never = gaps.watch() => match never {},
-            }
+        let read = tokio::select! {
+            read = self.read(&stop) => read,
+            never = gaps.watch() => match never {},
         };
         self.drain().await;
         let closed = self.receiver.close().await;
@@ -247,11 +364,22 @@ impl SiteReader {
         Ok(closed?)
     }
 
+    /// The bytes this site holds at most, which moves with the number of sites.
+    fn share(&self) -> u64 {
+        self.common.share.load(Ordering::Relaxed)
+    }
+
+    fn limits(&self) -> RecvLimits {
+        RecvLimits {
+            max_records: GROUP_RECORDS,
+            max_bytes: self.share().clamp(1, GROUP_BYTES),
+        }
+    }
+
     async fn read(&mut self, stop: &CancellationToken) -> anyhow::Result<()> {
         let receiver = Arc::clone(&self.receiver);
-        let limits = self.limits;
         loop {
-            let is_open = self.is_open();
+            let (is_open, limits) = (self.is_open(), self.limits());
             let arriving = async {
                 if is_open {
                     return receiver.recv_limited(limits).await.map(Some);
@@ -277,14 +405,18 @@ impl SiteReader {
     fn is_open(&self) -> bool {
         self.has_room()
             && self.sending.pipeline.probe_ready()
-            && !self.pressure.as_ref().is_some_and(|p| p.should_hold())
+            && !self
+                .common
+                .pressure
+                .as_ref()
+                .is_some_and(|p| p.should_hold())
     }
 
     /// Whether another group stays under the share. A site that holds nothing
     /// always has room for one.
     fn has_room(&self) -> bool {
-        let with_another = self.bytes.saturating_add(self.limits.max_bytes);
-        self.waiting.is_none() && (self.bytes == 0 || with_another <= self.share)
+        let with_another = self.bytes.saturating_add(self.limits().max_bytes);
+        self.waiting.is_none() && (self.bytes == 0 || with_another <= self.share())
     }
 
     fn take(&mut self, batch: WorkBatch<SignedFileToken>) {
@@ -521,7 +653,6 @@ impl Sending {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::path::Path;
 
     use metrics_util::debugging::DebugValue;
@@ -533,10 +664,12 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::config::{Config, SharedConfig, SignedSiteWrites};
+    use crate::config::{SharedConfig, SignedFilesConfig, SignedSiteWrites};
     use crate::metrics::recorded::{Recorder, carries};
     use crate::output::OutputManager;
 
+    /// The target of the reader's log lines.
+    const READER: &str = "dfe_fetcher::signed_files::intake";
     const SLOTS: usize = 1000;
     /// Over two groups, so some of a file stays on disk while two are held.
     const RECORDS: u64 = 3000;
@@ -633,12 +766,20 @@ mod tests {
         sender.close().await.unwrap();
     }
 
-    async fn opened(config: &SignedFilesConfig, pipeline: &Arc<PipelineState>) -> Vec<SiteReader> {
-        let (metrics, reported) = (Arc::new(Metrics::new()), Mutex::default());
-        let keys = config.read_keys().unwrap();
-        open(config, keys, "", pipeline, &metrics, None, &reported)
-            .await
-            .unwrap()
+    /// Readers of the sites of `config` that deliver to `pipeline`.
+    async fn reading(config: &Config, pipeline: &Arc<PipelineState>) -> Readers {
+        let (metrics, shutdown) = (Arc::new(Metrics::new()), CancellationToken::new());
+        let mut readers = Readers::new(Arc::clone(pipeline), metrics, None, shutdown);
+        readers.apply(config).await.unwrap();
+        readers
+    }
+
+    /// A config of `section` alone.
+    fn whole(section: &SignedFilesConfig) -> Config {
+        Config {
+            signed_files: section.clone(),
+            ..Config::default()
+        }
     }
 
     /// The runs of the files of `name` that are finished, once its reader is
@@ -707,8 +848,7 @@ mod tests {
             }
             let output = full_output().await;
             let pipeline = pipeline_to(&output, limit);
-            let stop = CancellationToken::new();
-            let running = tokio::spawn(run(opened(&config, &pipeline).await, stop.clone()));
+            let mut readers = reading(&whole(&config), &pipeline).await;
 
             holds_over(&pipeline, least).await;
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -723,8 +863,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(3)).await;
             let more = output.recv(SLOTS).await.unwrap().records.len();
             assert_eq!(more, 0, "no record comes twice");
-            stop.cancel();
-            running.await.unwrap().unwrap();
+            readers.close().await.unwrap();
             for name in names {
                 assert_eq!(finished(&config, name).await, [(1, 1)], "{name}");
             }
@@ -737,40 +876,96 @@ mod tests {
         let names = ["north-1", "south-1", "west-1"];
         for (is_error, is_read) in [(true, true), (false, true), (false, false)] {
             let case = format!("error: {is_error}, read: {is_read}");
-            let (dir, config) = folder(&names);
+            let (dir, section) = folder(&names);
             let mut bytes = 0;
             for name in names {
                 bytes += arrive(dir.path(), name, 100).await;
             }
             let output = full_output().await;
             let pipeline = pipeline_to(&output, 1024 * 1024 * 1024);
-            let stop = CancellationToken::new();
-            let sites = opened(&config, &pipeline).await;
-            let first = Arc::clone(&sites[0].receiver);
-            let running = tokio::spawn(run(sites, stop.clone()));
+            let mut readers = reading(&whole(&section), &pipeline).await;
             holds_over(&pipeline, bytes - 1).await;
 
             if is_error {
-                first.close().await.unwrap();
-            } else {
-                stop.cancel();
+                readers.slots["north-1"].task.abort();
+                let ended = tokio::time::timeout(Duration::from_secs(5), readers.ended());
+                let (site, ended) = ended.await.expect("the end is seen");
+                assert_eq!((site.as_str(), ended.is_err()), ("north-1", true), "{case}");
             }
-            let ending =
-                tokio::time::timeout(SHUTDOWN_RESEND_FOR + Duration::from_secs(3), running);
-            let reading = async {
+            let ending = tokio::time::timeout(
+                SHUTDOWN_RESEND_FOR + Duration::from_secs(3),
+                readers.close(),
+            );
+            let left = names.len() - usize::from(is_error);
+            let emptying = async {
                 if is_read {
-                    let seen = read_slowly(&output, 300).await;
+                    let seen = read_slowly(&output, 100 * left as u64).await;
                     assert!(seen.values().all(|of| of.len() == 100), "{case}");
                 }
             };
-            let (ended, ()) = tokio::join!(ending, reading);
+            let (ended, ()) = tokio::join!(ending, emptying);
             let ended = ended.unwrap_or_else(|_| panic!("{case}: every site ends in time"));
-            assert_eq!(ended.unwrap().is_err(), is_error, "{case}");
+            ended.unwrap();
             let wanted: &[(u64, u64)] = if is_read { &[(1, 1)] } else { &[] };
             for name in &names[usize::from(is_error)..] {
-                assert_eq!(finished(&config, name).await, wanted, "{case}: {name}");
+                assert_eq!(finished(&section, name).await, wanted, "{case}: {name}");
             }
         }
+    }
+
+    /// The health of the process shows the site, and stays ready.
+    #[tokio::test]
+    async fn a_site_that_cannot_open_is_tried_again_while_the_others_read() {
+        let errors = crate::logged::Events::at(tracing::Level::ERROR, READER);
+        let _logging = tracing::subscriber::set_default(errors.clone());
+        let (dir, section) = folder(&["north-1", "south-1"]);
+        for name in ["north-1", "south-1"] {
+            arrive(dir.path(), name, 10).await;
+        }
+        let state = dir.path().join("state/sites/north-1");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, "a file where the state goes").unwrap();
+        let output = Arc::new(MemoryTransport::new(&MemoryConfig::default()).unwrap());
+        let pipeline = pipeline_to(&output, 1024 * 1024 * 1024);
+        let mut readers = reading(&whole(&section), &pipeline).await;
+        let health = || {
+            let all = HealthRegistry::components();
+            let of = |name| all.iter().find(|(n, _)| n == name).map(|(_, at)| *at);
+            assert!(HealthRegistry::is_ready());
+            (of("signed_files:north-1"), of("signed_files:south-1"))
+        };
+
+        let seen = read_slowly(&output, 10).await;
+        assert!(seen.keys().eq(["south-1"]), "{seen:?}");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(errors.count(), 1, "said once: {}", errors.last());
+        assert!(errors.last().contains("north-1"), "{}", errors.last());
+        let opened = Some(HealthStatus::Healthy);
+        assert_eq!(health(), (Some(HealthStatus::Degraded), opened));
+
+        // The site's key file is written, so another reader can hold its state.
+        std::fs::remove_file(&state).unwrap();
+        let listen = section.listen("", "north-1").unwrap();
+        let other = SignedFileReceiver::open(&listen).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while errors.count() < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a new reason is said");
+        other.close().await.unwrap();
+        // scalo counts a closed receiver as unhealthy until it's dropped.
+        drop(other);
+        let seen = read_slowly(&output, 10).await;
+        assert!(seen.keys().eq(["north-1"]), "{seen:?}");
+        assert_eq!(health(), (opened, opened));
+        assert_eq!(errors.count(), 2, "{}", errors.last());
+        readers.close().await.unwrap();
+        assert_eq!(health(), (None, None));
+
+        assert!(OPEN_BACKOFF.delay(1) < Duration::from_secs(2));
+        assert!((1..100).all(|n| OPEN_BACKOFF.delay(n) <= Duration::from_secs(60)));
     }
 
     /// A letter the queue doesn't hold isn't counted as dead-lettered.
@@ -838,20 +1033,7 @@ mod tests {
                 Some(OutputManager::memory(Arc::new(output))),
                 queue,
             ));
-            let mut reported = Reported::default();
-            reported.serve(&config);
-            let stop = CancellationToken::new();
-            let reported = Mutex::new(reported);
-            let sites = open(
-                &config,
-                config.read_keys().unwrap(),
-                "",
-                &pipeline,
-                &metrics,
-                None,
-                &reported,
-            );
-            let running = tokio::spawn(run(sites.await.unwrap(), stop.clone()));
+            let mut readers = reading(&whole(&config), &pipeline).await;
 
             let mut counts = vec![0; wanted.len()];
             let mut last_finished = 0.0_f64;
@@ -885,8 +1067,7 @@ mod tests {
             })
             .await
             .expect("the file is read");
-            stop.cancel();
-            running.await.unwrap().unwrap();
+            readers.close().await.unwrap();
             read();
 
             let mut expected = vec![3];

@@ -170,25 +170,6 @@ impl SignedFilesConfig {
         Ok(listen)
     }
 
-    /// Write each site's keys to the file [`Self::listen`] names for it.
-    ///
-    /// # Errors
-    ///
-    /// Names the file that can't be written.
-    pub fn write_keys(&self, cursor_directory: &str, keys: &SiteKeys) -> Result<()> {
-        let state = self.state_directory(cursor_directory)?;
-        for (name, pem) in keys {
-            let file = keys_file(&state, name);
-            std::fs::create_dir_all(state.join(KEYS))
-                .and_then(|()| std::fs::write(&file, pem))
-                .map_err(|e| {
-                    let file = file.display();
-                    Error::Config(format!("signed_files: `{file}` can't be written: {e}"))
-                })?;
-        }
-        Ok(())
-    }
-
     /// The keys of every site.
     ///
     /// # Errors
@@ -211,16 +192,6 @@ impl SignedFilesConfig {
             all.insert(name.clone(), pem);
         }
         Ok(all)
-    }
-
-    /// The digest that moves with any setting here and with `keys`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a setting can't be written out.
-    pub fn fingerprint(&self, keys: &SiteKeys) -> Result<u64> {
-        crate::scheduler::fingerprint(&(self, keys))
-            .map_err(|e| Error::Config(format!("signed_files cannot be read: {e}")))
     }
 
     /// Refuse an enabled section the reader can't run on.
@@ -448,6 +419,23 @@ pub(crate) fn largest_kept_whole(dlq: &DlqConfig) -> usize {
         None if files_alone => usize::MAX,
         None => 0,
     }
+}
+
+/// Write a site's keys to the file `listen` names.
+///
+/// # Errors
+///
+/// Names the file that can't be written.
+pub(crate) fn write_keys(listen: &SignedFilesListenConfig, pem: &[u8]) -> Result<()> {
+    for file in listen.sites.values() {
+        std::fs::create_dir_all(file.parent().unwrap_or(file))
+            .and_then(|()| std::fs::write(file, pem))
+            .map_err(|e| {
+                let file = file.display();
+                Error::Config(format!("signed_files: `{file}` can't be written: {e}"))
+            })?;
+    }
+    Ok(())
 }
 
 fn keys_file(state: &Path, site: &str) -> PathBuf {
@@ -854,10 +842,8 @@ mod tests {
                 config["signed_files"][key] = json!(value);
             }
             let section = section(config);
-            section
-                .write_keys("", &section.read_keys().unwrap())
-                .unwrap();
             let listen = &listen(&section, "")["north-1"];
+            write_keys(listen, &section.read_keys().unwrap()["north-1"]).unwrap();
             assert_eq!(listen.max_open_files, given);
             let receiver = SignedFileReceiver::open(listen).await.unwrap();
             receiver.close().await.unwrap();
@@ -900,13 +886,12 @@ mod tests {
         }
         let section = section(config);
 
-        section
-            .write_keys("", &section.read_keys().unwrap())
-            .unwrap();
+        let keys = section.read_keys().unwrap();
         let state = dir.path().join("state");
         let listen = listen(&section, "");
         assert!(listen.keys().eq(&names));
         for (name, listen) in listen {
+            write_keys(&listen, &keys[&name]).unwrap();
             assert_eq!(listen.state_path, state.join("sites").join(&name));
             let file = state.join("keys").join(format!("{name}.pub"));
             assert_eq!(listen.sites, BTreeMap::from([(name, file.clone())]));
@@ -914,24 +899,5 @@ mod tests {
             assert_eq!(written.matches("BEGIN PUBLIC KEY").count(), 2);
             assert!(!written.contains("----------"), "{written}");
         }
-    }
-
-    #[test]
-    fn the_fingerprint_moves_with_a_setting_and_with_a_key_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = good(dir.path());
-        let digest = |config: &Value| {
-            let section = section(config.clone());
-            section.fingerprint(&section.read_keys().unwrap()).unwrap()
-        };
-        let first = digest(&config);
-        assert_eq!(digest(&config), first);
-
-        std::fs::write(dir.path().join("north-1.pub"), key(2)).unwrap();
-        let rekeyed = digest(&config);
-        assert_ne!(rekeyed, first);
-
-        config["signed_files"]["sites"]["north-1"]["writes"][0]["sources"] = json!(["web"]);
-        assert_ne!(digest(&config), rekeyed);
     }
 }

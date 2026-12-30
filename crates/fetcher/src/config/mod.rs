@@ -34,10 +34,10 @@ mod signed_files;
 mod unknown;
 
 pub use builtin::{Block, BuiltinInstance, REGISTRY};
-pub(crate) use signed_files::largest_kept_whole;
 pub use signed_files::{
     ClosedGap, MAX_RECORD, SignedFilesConfig, SignedSite, SignedSiteWrites, SiteKeys,
 };
+pub(crate) use signed_files::{largest_kept_whole, write_keys};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

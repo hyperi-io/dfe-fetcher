@@ -784,7 +784,7 @@ impl PipelineState {
                 scalo::memory::UsageSource::Reservations,
             )),
             dlq: None,
-            dlq_keeps: 0,
+            dlq_keeps: usize::MAX,
             metrics,
             intake: TaskTracker::new(),
             shutdown: CancellationToken::new(),

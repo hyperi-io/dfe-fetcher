@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use scalo::governor::UnifiedPressure;
-use tokio::sync::{Mutex, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
+use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -30,8 +30,7 @@ use crate::ingest;
 use crate::metrics::Metrics;
 use crate::pipeline::PipelineState;
 use crate::scheduler::fingerprint;
-use crate::signed_files;
-use crate::signed_files::gaps::Reported;
+use crate::signed_files::intake::Readers;
 
 /// The pause before a reload is tried again when its `ingest.auth_token` did not
 /// resolve, or when it left an intake stopped.
@@ -69,8 +68,7 @@ pub struct Intakes {
     shutdown: CancellationToken,
     /// `None` in `task` while the listener is disabled.
     ingest: Option<Running<Option<Server>>>,
-    signed_files: Option<Running<Option<Server>>>,
-    signed_files_reported: Arc<Mutex<Reported>>,
+    signed_files: Readers,
     containers: BTreeMap<String, ContainerSlot>,
     vector: Option<Running<VectorManager>>,
     /// The sections that last started, for a reload that cannot to go back to.
@@ -91,14 +89,19 @@ impl Intakes {
         pressure: Option<Arc<UnifiedPressure>>,
         shutdown: CancellationToken,
     ) -> Self {
+        let signed_files = Readers::new(
+            Arc::clone(&pipeline),
+            Arc::clone(&metrics),
+            pressure.clone(),
+            shutdown.clone(),
+        );
         Self {
             pipeline,
             metrics,
             pressure,
             shutdown,
             ingest: None,
-            signed_files: None,
-            signed_files_reported: Arc::default(),
+            signed_files,
             containers: BTreeMap::new(),
             vector: None,
             last_ingest: None,
@@ -113,11 +116,11 @@ impl Intakes {
     ///
     /// # Errors
     ///
-    /// Returns an error when the ingest listener, the signed files reader or
-    /// the Vector extractor cannot start, which leaves an intake dead.
+    /// Returns an error when the ingest listener or the Vector extractor cannot
+    /// start, or `signed_files` can't be used, which leaves an intake dead.
     pub async fn apply(&mut self, config: &Config) -> anyhow::Result<()> {
         self.apply_ingest(&config.ingest).await?;
-        self.apply_signed_files(config).await?;
+        self.signed_files.apply(config).await?;
         self.apply_containers(&config.extractors.containers)?;
         self.apply_vector(&config.extractors.vector).await
     }
@@ -127,18 +130,22 @@ impl Intakes {
     /// on, and holds up no other. One whose credential or TLS changed is left
     /// stopped, so what the reload replaced is never served again. An ingest
     /// listener whose new token does not resolve keeps its last token, and one
-    /// that asked for none is stopped. A signed files reader that cannot start
-    /// is left stopped, as its files wait in their folder. Returns `false` when
-    /// one is held back or left stopped, which a later try may start.
+    /// that asked for none is stopped. Signed files whose settings can't be used
+    /// are read on the last ones. Returns `false` when one is held back or left
+    /// stopped, which a later try may start.
     async fn reload(&mut self, config: &Config) -> bool {
         let mut serving = self.reload_ingest(config.ingest.clone()).await;
         if let Err(e) = self.apply_containers(&config.extractors.containers) {
             error!(error = %e, "the reloaded container extractors cannot be read, so they are unchanged");
         }
         serving &= self.reload_vector(&config.extractors.vector).await;
-        if let Err(e) = self.apply_signed_files(config).await {
-            let back = Err(anyhow::anyhow!("its files wait in their folder"));
-            serving &= gone_back("signed files reader", &e, back);
+        if let Err(e) = self.signed_files.apply(config).await {
+            error!(
+                error = format!("{e:#}"),
+                retry_secs = RELOAD_RETRY.as_secs(),
+                "the reloaded signed_files can't be used, so its readers are unchanged"
+            );
+            serving = false;
         }
         serving
     }
@@ -233,56 +240,6 @@ impl Intakes {
             task,
         });
         self.last_ingest = Some(config.clone());
-        Ok(())
-    }
-
-    /// Open, close or reopen the signed files reader. Settings or keys that
-    /// can't be read close it.
-    async fn apply_signed_files(&mut self, config: &Config) -> anyhow::Result<()> {
-        let section = &config.signed_files;
-        let cursors = &config.cursor.directory;
-        let digest = section
-            .enabled
-            .then(|| -> anyhow::Result<_> {
-                // A held record's topic is already built, so the suffix is part of it.
-                let suffix = self.pipeline.topic_suffix();
-                let keys = section.read_keys()?;
-                let digest = section.fingerprint(&keys)?;
-                Ok((fingerprint(&(digest, cursors, suffix))?, keys))
-            })
-            .transpose();
-        if let Ok(Some((digest, _))) = &digest
-            && self
-                .signed_files
-                .as_ref()
-                .is_some_and(|r| r.fingerprint == *digest)
-        {
-            return Ok(());
-        }
-        if let Err(e) = retire(&mut self.signed_files).await {
-            warn!(error = %e, "the replaced signed files reader did not stop cleanly");
-        }
-        self.signed_files_reported.lock().await.serve(section);
-        let Some((digest, keys)) = digest? else {
-            return Ok(());
-        };
-        let cancel = self.shutdown.child_token();
-        let task = signed_files::intake::spawn(
-            section,
-            keys,
-            cursors,
-            Arc::clone(&self.pipeline),
-            Arc::clone(&self.metrics),
-            self.pressure.clone(),
-            Arc::clone(&self.signed_files_reported),
-            cancel.clone(),
-        )
-        .await?;
-        self.signed_files = Some(Running {
-            fingerprint: digest,
-            cancel,
-            task: Some(task),
-        });
         Ok(())
     }
 
@@ -400,7 +357,7 @@ impl Intakes {
     ///
     /// Returns the own failure of the ingest server or the signed files reader.
     pub async fn close(mut self) -> anyhow::Result<()> {
-        let signed_files = retire(&mut self.signed_files).await;
+        let signed_files = self.signed_files.close().await;
         let vector = self.retire_vector().await;
         for slot in self.containers.values() {
             slot.cancel.cancel();
@@ -430,7 +387,10 @@ impl Intakes {
                 biased;
                 () = self.shutdown.cancelled() => break None,
                 e = ended("ingest server", &mut self.ingest) => break Some(e),
-                e = ended("signed files reader", &mut self.signed_files) => break Some(e),
+                (site, end) = self.signed_files.ended() => {
+                    let name = format!("the signed files reader of site `{site}`");
+                    break Some(why_ended(&name, end));
+                }
                 changed = versions.changed(), if reloads => {
                     reloads = changed.is_ok();
                     if !reloads {
@@ -506,6 +466,10 @@ async fn ended(name: &str, slot: &mut Option<Running<Option<Server>>>) -> anyhow
     if let Some(running) = slot.as_mut() {
         running.task = None;
     }
+    why_ended(name, ended)
+}
+
+fn why_ended(name: &str, ended: Result<anyhow::Result<()>, JoinError>) -> anyhow::Error {
     match ended {
         Ok(Ok(())) => anyhow::anyhow!("{name} stopped"),
         Ok(Err(e)) => e.context(format!("{name} ended")),
@@ -1295,7 +1259,7 @@ exit 0
             let (mut intakes, shutdown) = intakes_with_queue(&config);
 
             config.signed_files.enabled = true;
-            let applied = intakes.apply_signed_files(&config).await;
+            let applied = intakes.signed_files.apply(&config).await;
             assert_eq!(applied.is_ok(), is_run, "{case}: {applied:?}");
             if let Err(refused) = applied {
                 let refused = refused.to_string();
