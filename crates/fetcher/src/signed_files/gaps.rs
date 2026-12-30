@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{error, info, warn};
 
-use crate::config::{SignedFilesConfig, SignedSite};
+use crate::config::{ClosedGap, SignedFilesConfig, SignedSite};
 use crate::pipeline::unix_now_ms;
 use crate::signed_files::series;
 
@@ -36,6 +36,8 @@ pub struct Reported(BTreeMap<String, Arc<Mutex<Known>>>);
 
 #[derive(Debug, Default)]
 struct Known {
+    /// Whether the site's state was read before in this process.
+    is_opened: bool,
     /// How many files were finished at the last look, by generation.
     finished: BTreeMap<String, u64>,
     /// Each `closed_gaps` entry that closed a gap or was warned of.
@@ -69,6 +71,49 @@ impl Reported {
     }
 }
 
+impl Known {
+    /// Go on from a state just opened, in which `finished` files are finished.
+    fn open(&mut self, site: &str, entry: &SignedSite, finished: BTreeMap<String, u64>) {
+        for generation in self.finished.keys() {
+            if !finished.contains_key(generation) {
+                warn!(
+                    %site,
+                    %generation,
+                    "A site's state has lost a generation: files still in the folder are read \
+                     again, and older ones that are missing no longer show"
+                );
+            }
+        }
+        let last = std::mem::take(&mut self.finished);
+        for (generation, count) in finished {
+            // A file finished since the last look has yet to be timed.
+            let timed = match last.get(&generation) {
+                Some(timed) => count.min(*timed),
+                None if self.is_opened => 0,
+                None => count,
+            };
+            self.finished.insert(generation, timed);
+        }
+        self.is_opened = true;
+        self.entries.retain(|(generation, first, last)| {
+            let is_same = |gap: &ClosedGap| {
+                (&gap.generation, gap.first, gap.last) == (generation, *first, *last)
+            };
+            entry.closed_gaps.iter().any(is_same)
+        });
+        self.unknown
+            .retain(|generation| entry.accept_generation.as_ref() == Some(generation));
+    }
+
+    /// Take the `count` files finished of `generation` now. Answers whether one
+    /// was finished since the last look.
+    fn is_moved(&mut self, generation: String, count: u64) -> bool {
+        // The count falls while a finished number has another file to read.
+        let last = self.finished.insert(generation, count);
+        count > last.unwrap_or(0)
+    }
+}
+
 /// Holds one site's reader to the site's entry in the config.
 pub struct Gaps {
     receiver: Arc<SignedFileReceiver>,
@@ -79,8 +124,8 @@ pub struct Gaps {
 }
 
 impl Gaps {
-    /// Watch `site`, the one site `receiver` reads. A file finished before now
-    /// doesn't move the time of the last one.
+    /// Watch `site`, the one site `receiver` reads. A file finished before this
+    /// process started doesn't move the time of the last one.
     ///
     /// # Errors
     ///
@@ -99,11 +144,7 @@ impl Gaps {
             fail_warned_at: AtomicU64::new(0),
         };
         let finished = gaps.finished().await?;
-        let mut known = gaps.known.lock().await;
-        for (generation, count) in finished {
-            known.finished.entry(generation).or_insert(count);
-        }
-        drop(known);
+        gaps.known.lock().await.open(site, entry, finished);
         Ok(gaps)
     }
 
@@ -185,11 +226,8 @@ impl Gaps {
     /// Set the time of the last finished file when there are more of them.
     async fn time_finished(&self, known: &mut Known) -> TransportResult<()> {
         for (generation, count) in self.finished().await? {
-            let counted = known.finished.entry(generation).or_default();
-            // The count falls while a finished number has another file to read.
-            if count > *counted {
+            if known.is_moved(generation, count) {
                 series::last_finished(&self.site).set(unix_now_ms() as f64 / 1_000.0);
-                *counted = count;
             }
         }
         Ok(())
@@ -284,7 +322,87 @@ fn left_of(highest: u64, mut done: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::left_of;
+    use super::{BTreeMap, ClosedGap, Known, SignedSite, left_of};
+
+    /// Each step opens the site's state or looks at it, with the files finished.
+    #[test]
+    fn a_file_finished_since_the_last_look_is_timed_once() {
+        let looks = |known: &mut Known, count| known.is_moved("a".into(), count);
+        for (case, steps, timed) in [
+            ("done before the start", vec![(true, 5), (false, 5)], 0),
+            ("one more", vec![(true, 5), (false, 6), (false, 6)], 1),
+            (
+                "done as a reload began",
+                vec![(true, 5), (true, 6), (false, 6)],
+                1,
+            ),
+            (
+                "a first file, then a reload",
+                vec![(true, 0), (true, 1), (false, 1)],
+                1,
+            ),
+            (
+                "state lost",
+                vec![(true, 9), (true, 0), (false, 1), (false, 2)],
+                2,
+            ),
+            (
+                "state from a copy",
+                vec![(true, 9), (true, 4), (false, 5)],
+                1,
+            ),
+            (
+                "a second file of a number",
+                vec![(true, 5), (false, 4), (false, 5)],
+                1,
+            ),
+        ] {
+            let mut known = Known::default();
+            let mut moved = 0;
+            for (is_open, count) in steps {
+                if is_open {
+                    let finished = (count > 0).then(|| ("a".to_owned(), count));
+                    known.open(
+                        "north-1",
+                        &SignedSite::default(),
+                        finished.into_iter().collect(),
+                    );
+                } else {
+                    moved += u32::from(looks(&mut known, count));
+                }
+            }
+            assert_eq!(moved, timed, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_generation_the_state_has_lost_is_logged_and_old_entries_are_dropped() {
+        let target = "dfe_fetcher::signed_files::gaps";
+        let warned = crate::logged::Events::at(tracing::Level::WARN, target);
+        let _logging = tracing::subscriber::set_default(warned.clone());
+        let mut known = Known::default();
+        let state = |names: &[&str]| -> BTreeMap<String, u64> {
+            names.iter().map(|name| ((*name).to_owned(), 3)).collect()
+        };
+        let gap = |first| ClosedGap {
+            generation: "a".into(),
+            first,
+            last: 9,
+            why: "lost".into(),
+        };
+        let entry = SignedSite {
+            closed_gaps: vec![gap(2)],
+            accept_generation: Some("b".into()),
+            ..SignedSite::default()
+        };
+        known.open("north-1", &entry, state(&["a", "b"]));
+        known.entries = [("a".into(), 1, 9), ("a".into(), 2, 9)].into();
+        known.unknown = ["a".into(), "b".into()].into();
+        known.open("north-1", &entry, state(&["b", "c"]));
+        assert_eq!(warned.count(), 1);
+        assert!(known.entries.iter().eq(&[("a".to_owned(), 2, 9)]));
+        assert!(known.unknown.iter().eq(["b"]));
+    }
 
     #[test]
     fn the_files_left_are_those_in_no_run() {

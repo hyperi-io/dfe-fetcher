@@ -1055,7 +1055,14 @@ exit 0
 
         assert!(intakes.reload(&on(&["south-1", "west-1"])).await);
         // First, as a read sets every gauge to 0.
-        let (_, gauges) = served("north-1");
+        let site = [("site", "north-1")];
+        let gauges = [
+            series::LAST_FINISHED,
+            series::HELD,
+            series::MISSING,
+            series::QUIET,
+        ];
+        let gauges = recorder.gauges(&gauges.map(|name| (name, &site[..])));
         let is_out = |gauge: &Option<f64>| gauge.is_some_and(f64::is_nan);
         assert!(gauges.iter().all(is_out), "{gauges:?}");
         for name in ["south-1", "west-1"] {

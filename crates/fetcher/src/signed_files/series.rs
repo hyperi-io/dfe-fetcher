@@ -21,6 +21,10 @@ pub const DEAD_LETTERED: &str = "dfe_fetcher_signed_files_records_dead_lettered_
 pub const LAST_FINISHED: &str = "dfe_fetcher_signed_files_last_finished_timestamp_seconds";
 /// 1 while a dead letter of a site has no place in the queue.
 pub const HELD: &str = "dfe_fetcher_signed_files_held";
+/// scalo's count of a site's missing files.
+pub const MISSING: &str = "signed_files_missing";
+/// scalo's 1 for a site that sends no list.
+pub const QUIET: &str = "signed_files_site_quiet";
 
 pub(super) fn delivered(site: &str) -> Counter {
     metrics::counter!(DELIVERED, "site" => site.to_owned())
@@ -48,9 +52,11 @@ pub(super) fn start(site: &str) {
     held(site).set(0.0);
 }
 
-/// Take `site` out of the alerts on its gauges. A series can't be removed while
-/// the process runs, and NaN is neither over nor under a threshold.
+/// Take `site`, whose reader has closed, out of the alerts on its gauges. A
+/// series can't be removed while the process runs, and NaN is neither over nor
+/// under a threshold.
 pub(super) fn stop(site: &str) {
-    last_finished(site).set(f64::NAN);
-    held(site).set(f64::NAN);
+    for name in [LAST_FINISHED, HELD, MISSING, QUIET] {
+        metrics::gauge!(name, "site" => site.to_owned()).set(f64::NAN);
+    }
 }
