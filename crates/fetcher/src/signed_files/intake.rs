@@ -107,8 +107,9 @@ impl Readers {
         }
     }
 
-    /// Read the sites `config` names. A site that can't be opened is tried again
-    /// in its own task.
+    /// Read the sites `config` names. A site whose settings, keys and topic suffix
+    /// are the same reads on. One that can't be opened is tried again in its own
+    /// task.
     ///
     /// # Errors
     ///
@@ -116,16 +117,13 @@ impl Readers {
     /// queue would cut a record or a site's keys can't be read.
     pub async fn apply(&mut self, config: &Config) -> anyhow::Result<()> {
         let wanted = self.wanted(config)?;
-        let is_same = self.slots.len() == wanted.len()
-            && wanted.iter().all(|(name, (digest, _))| {
-                self.slots
-                    .get(name)
-                    .is_some_and(|slot| slot.digest == *digest)
-            });
-        if is_same {
-            return Ok(());
-        }
-        if let Err(e) = end(std::mem::take(&mut self.slots)).await {
+        let is_moved = |name: &String, slot: &mut Slot| {
+            wanted
+                .get(name)
+                .is_none_or(|(digest, _)| *digest != slot.digest)
+        };
+        let moved = self.slots.extract_if(.., is_moved).collect();
+        if let Err(e) = end(moved).await {
             warn!(
                 error = format!("{e:#}"),
                 "A replaced signed files reader did not stop cleanly"
@@ -338,6 +336,7 @@ impl SiteReader {
             pipeline: Arc::clone(pipeline),
             metrics: Arc::clone(&common.metrics),
             site: rules(&site.name, &site.entry),
+            topic_suffix: site.topic_suffix.clone(),
             wait_warned_at: AtomicU64::new(0),
         };
         Ok(Self {
@@ -504,6 +503,7 @@ struct Sending {
     pipeline: Arc<PipelineState>,
     metrics: Arc<Metrics>,
     site: Site,
+    topic_suffix: String,
     wait_warned_at: AtomicU64,
 }
 
@@ -577,14 +577,14 @@ impl Sending {
     /// Hold each of `rows` to the site's rules: those to send, and those to
     /// dead-letter.
     async fn check(&self, rows: Vec<Row>) -> (Vec<Outgoing<'_>>, Vec<Letter>) {
-        let (now_ms, suffix) = (unix_now_ms(), self.pipeline.topic_suffix());
+        let now_ms = unix_now_ms();
         let mut outgoing: Vec<Outgoing<'_>> = Vec::with_capacity(rows.len());
         let mut letters = Vec::new();
         for (at, Row { token, payload }) in rows.into_iter().enumerate() {
             if at % CHECKS_IN_A_TURN == 0 {
                 tokio::task::yield_now().await;
             }
-            match self.site.check(&payload, now_ms, &suffix) {
+            match self.site.check(&payload, now_ms, &self.topic_suffix) {
                 Ok(checked) => {
                     let topic = match outgoing.last() {
                         Some(last) if *last.topic == *checked.topic => Arc::clone(&last.topic),
@@ -664,7 +664,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::config::{SharedConfig, SignedFilesConfig, SignedSiteWrites};
+    use crate::config::{ClosedGap, SharedConfig, SignedFilesConfig, SignedSiteWrites};
     use crate::metrics::recorded::{Recorder, carries};
     use crate::output::OutputManager;
 
@@ -966,6 +966,129 @@ mod tests {
 
         assert!(OPEN_BACKOFF.delay(1) < Duration::from_secs(2));
         assert!((1..100).all(|n| OPEN_BACKOFF.delay(n) <= Duration::from_secs(60)));
+    }
+
+    #[tokio::test]
+    async fn a_reload_reopens_the_sites_it_changed_and_no_other() {
+        type Change = fn(&mut Config, &Path);
+        fn north(config: &mut Config) -> &mut SignedSite {
+            config.signed_files.sites.get_mut("north-1").unwrap()
+        }
+        fn new_key(dir: &Path) {
+            let key = &site(dir, "north-1").public_keys[0];
+            std::fs::write(dir.join("north-1.pub"), key).unwrap();
+        }
+        let north_alone: &[&str] = &["north-1"];
+        let all: &[&str] = &["north-1", "south-1"];
+        // Each on the config the one before it left.
+        let cases: [(&str, Change, &[&str]); 10] = [
+            ("nothing", |_, _| {}, &[]),
+            (
+                "writes",
+                |c, _| north(c).writes[0].sources.push("dns".into()),
+                north_alone,
+            ),
+            (
+                "a gap",
+                |c, _| north(c).closed_gaps.push(ClosedGap::default()),
+                north_alone,
+            ),
+            (
+                "a key file",
+                |c, dir| {
+                    new_key(dir);
+                    north(c).public_keys.clear();
+                    north(c).public_keys_file = dir.join("north-1.pub");
+                },
+                north_alone,
+            ),
+            (
+                "the text of the key file",
+                |_, dir| new_key(dir),
+                north_alone,
+            ),
+            (
+                "a site more",
+                |c, dir| {
+                    c.signed_files
+                        .sites
+                        .insert("west-1".into(), site(dir, "west-1"));
+                },
+                &[],
+            ),
+            (
+                "a site less",
+                |c, _| {
+                    c.signed_files.sites.remove("west-1");
+                },
+                &[],
+            ),
+            (
+                "the suffix",
+                |c, _| c.kafka.topic_suffix = "_raw".into(),
+                all,
+            ),
+            ("a limit", |c, _| c.signed_files.settle_ms += 1, all),
+            ("off", |c, _| c.signed_files.enabled = false, all),
+        ];
+        let (dir, section) = folder(&["north-1", "south-1"]);
+        let output = Arc::new(MemoryTransport::new(&MemoryConfig::default()).unwrap());
+        let pipeline = pipeline_to(&output, 1024 * 1024 * 1024);
+        let mut config = whole(&section);
+        let mut readers = reading(&config, &pipeline).await;
+        let tasks = |readers: &Readers| -> BTreeMap<String, tokio::task::Id> {
+            let id = |(name, slot): (&String, &Slot)| (name.clone(), slot.task.id());
+            readers.slots.iter().map(id).collect()
+        };
+        for (case, change, reopened) in cases {
+            let before = tasks(&readers);
+            change(&mut config, dir.path());
+            readers.apply(&config).await.unwrap();
+            let after = tasks(&readers);
+            for name in all {
+                let is_reopened = after.get(*name) != before.get(*name);
+                assert_eq!(is_reopened, reopened.contains(name), "{case}: {name}");
+            }
+            let count = after.len().max(1) as u64;
+            let share = readers.common.share.load(Ordering::Relaxed);
+            assert_eq!(share, 1024 * 1024 * 1024 / SHARE / count, "{case}");
+        }
+
+        config.signed_files.enabled = true;
+        readers.apply(&config).await.unwrap();
+        let before = tasks(&readers);
+        north(&mut config).public_keys_file = dir.path().join("none.pub");
+        config.signed_files.sites.remove("south-1");
+        assert!(readers.apply(&config).await.is_err());
+        assert_eq!(tasks(&readers), before, "a key file that can't be read");
+        readers.close().await.unwrap();
+    }
+
+    /// The live config moves before the readers do.
+    #[tokio::test]
+    async fn a_site_writes_to_its_old_topic_until_it_is_reopened() {
+        let (dir, section) = folder(&["north-1"]);
+        let output = Arc::new(MemoryTransport::new(&MemoryConfig::default()).unwrap());
+        let pipeline = pipeline_to(&output, 1024 * 1024 * 1024);
+        let mut config = whole(&section);
+        let mut readers = reading(&config, &pipeline).await;
+        config.kafka.topic_suffix = "_raw".into();
+        pipeline.shared_config().update(config.clone());
+        for (is_reopened, wanted) in [(false, "north-1_land"), (true, "north-1_raw")] {
+            if is_reopened {
+                readers.apply(&config).await.unwrap();
+            }
+            arrive(dir.path(), "north-1", 1).await;
+            let taken = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(first) = output.recv(1).await.unwrap().records.pop() {
+                        return first.key;
+                    }
+                }
+            });
+            assert_eq!(taken.await.unwrap().as_deref(), Some(wanted));
+        }
+        readers.close().await.unwrap();
     }
 
     /// A letter the queue doesn't hold isn't counted as dead-lettered.

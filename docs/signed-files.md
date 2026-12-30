@@ -18,6 +18,7 @@ signed_files:
 - A record outside its site's `writes`, or one no output can take, is dead-lettered whole with `_dead_letter` naming the reason.
 - An outbound `drop` filter of your own drops the records it matches. `transport_filtered_total` counts them.
 - A site whose output is down waits, with its files on disk. The other sites go on.
+- A site whose state can't be opened is logged with the reason and tried again, at most a minute apart. The other sites go on, and the pod stays ready.
 - The state volume needs room for a copy of each file being read, `max_open_files` for each site.
 - The fetcher never deletes from `path`. Clear old files with a job of your own, once `signed_files_missing` has been 0 since they came.
 
