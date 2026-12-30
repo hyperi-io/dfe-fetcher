@@ -1025,10 +1025,15 @@ mod tests {
         let opened = Some(HealthStatus::Healthy);
         assert_eq!(health(), (Some(HealthStatus::Degraded), opened));
 
-        // The site's key file is written, so another reader can hold its state.
-        std::fs::remove_file(&state).unwrap();
-        let listen = section.listen("", "north-1").unwrap();
+        // Another reader's lock on its state stays through the move to the site's.
+        let mut listen = section.listen("", "north-1").unwrap();
+        listen.state_path = dir.path().join("aside");
+        let key_file = dir.path().join("north-1.pub");
+        std::fs::write(&key_file, &section.sites["north-1"].public_keys[0]).unwrap();
+        listen.sites = [("north-1".into(), key_file)].into();
         let other = SignedFileReceiver::open(&listen).await.unwrap();
+        std::fs::remove_file(&state).unwrap();
+        std::fs::rename(&listen.state_path, &state).unwrap();
         tokio::time::timeout(Duration::from_secs(20), async {
             while errors.count() < 2 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1298,11 +1303,11 @@ mod tests {
     /// The gauge is read once, at the end, as a read sets it to 0.
     #[tokio::test]
     async fn a_site_is_held_until_its_letters_have_a_place_and_for_good_after_one_left_out() {
-        let (short, long) = ("not JSON".to_owned(), "x".repeat(4096));
-        for (first, held, lines) in [
-            (vec![short.clone()], 0.0, 1),
-            (vec![long, short.clone()], 1.0, 2),
-        ] {
+        let short = "not JSON".to_owned();
+        // More bytes than a group has, so letters of one file are left out twice.
+        let long = std::iter::repeat_n("x".repeat(4096), 300);
+        let two_groups: Vec<String> = [short.clone()].into_iter().chain(long).collect();
+        for (first, held, lines) in [(vec![short.clone()], 0.0, 1), (two_groups, 1.0, 2)] {
             let recorder = Recorder::new();
             let _recording = recorder.install();
             let errors = crate::logged::Events::at(tracing::Level::ERROR, READER);
