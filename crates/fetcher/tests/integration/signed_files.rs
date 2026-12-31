@@ -11,6 +11,8 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -18,6 +20,7 @@ use std::time::Duration;
 use scalo::deployment::test_support::shared_service::SharedContainer;
 #[cfg(target_os = "linux")]
 use scalo::dlq::DlqEntry;
+use scalo::transport::kafka::KafkaAdmin;
 use scalo::transport::{
     PayloadFormat, Record, RecordMeta, SendResult, SignedFileSender, SignedFilesConfig,
     TransportSender as _,
@@ -89,21 +92,35 @@ impl Site {
         format!("{}_land", self.sources[source])
     }
 
+    /// Record `n` of this site, for its source `source`.
+    fn row(&self, n: u64, source: usize) -> Record {
+        record(&json!({
+            "_org_id": self.org,
+            "_source": self.sources[source],
+            "_timestamp_received": RECEIVED + n,
+            "n": n,
+        }))
+    }
+
     /// Send the records `numbers` as one file, each to the next source in turn.
     async fn send(&self, numbers: std::ops::Range<u64>) {
-        let sources = self.sources.iter().cycle();
+        let sources = (0..self.sources.len()).cycle();
         let records: Vec<Record> = numbers
             .zip(sources)
-            .map(|(n, source)| {
-                record(&json!({
-                    "_org_id": self.org,
-                    "_source": source,
-                    "_timestamp_received": RECEIVED + n,
-                    "n": n,
-                }))
-            })
+            .map(|(n, source)| self.row(n, source))
             .collect();
         self.send_records(&records).await;
+    }
+
+    /// `rows` are the records `numbers` this site sent to `source`, and no others.
+    fn assert_own(&self, source: usize, rows: &BTreeMap<u64, Value>, numbers: &[u64]) {
+        let found: Vec<u64> = rows.keys().copied().collect();
+        assert_eq!(found, numbers, "{}: only its own records", self.name);
+        for (n, row) in rows {
+            assert_eq!(row["_org_id"], self.org, "{row}");
+            assert_eq!(row["_source"], self.sources[source], "{row}");
+            assert_eq!(row["_timestamp_received"], RECEIVED + n, "{row}");
+        }
     }
 
     /// Send `records` as one file.
@@ -122,6 +139,39 @@ impl Running {
         self.0.kill().expect("kill the fetcher");
         self.0.wait().expect("the killed fetcher ends");
     }
+
+    #[cfg(target_os = "linux")]
+    fn signal(&self, signal: &str) {
+        let pid = self.0.id().to_string();
+        let sent = Command::new("kill").args([signal, &pid]).status();
+        assert!(sent.expect("run kill").success(), "send {signal}");
+    }
+
+    /// Run `work` with every thread stopped, so no file it has open changes.
+    #[cfg(target_os = "linux")]
+    fn while_stopped<T>(&self, work: impl FnOnce() -> T) -> T {
+        self.signal("-STOP");
+        let tasks = format!("/proc/{}/task", self.0.id());
+        let is_stopped = || {
+            let tasks = std::fs::read_dir(&tasks).expect("the threads");
+            tasks.flatten().all(|task| {
+                // A thread that has ended has no file left to read.
+                let stat = std::fs::read_to_string(task.path().join("stat"));
+                stat.map_or(true, |stat| {
+                    let state = stat.rsplit_once(") ").map(|(_, rest)| rest);
+                    state.is_some_and(|state| state.starts_with('T'))
+                })
+            })
+        };
+        let began = std::time::Instant::now();
+        while !is_stopped() {
+            assert!(began.elapsed() < Duration::from_secs(30), "never stopped");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let done = work();
+        self.signal("-CONT");
+        done
+    }
 }
 
 impl Drop for Running {
@@ -136,6 +186,36 @@ struct Fetcher {
     dir: TempDir,
     kafka: KafkaTestConfig,
     _broker: Option<SharedContainer>,
+    /// Deleted when the test ends, since a live broker would keep them.
+    topics: Vec<String>,
+}
+
+impl Drop for Fetcher {
+    fn drop(&mut self) {
+        let topics = std::mem::take(&mut self.topics);
+        if topics.is_empty() {
+            return;
+        }
+        let kafka = self.kafka.to_scalo_config();
+        // The test's own runtime can't be blocked on from inside it.
+        let deleted = std::thread::spawn(move || {
+            let topics: Vec<&str> = topics.iter().map(String::as_str).collect();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            runtime.block_on(async {
+                let admin = KafkaAdmin::new(&kafka).map_err(|e| e.to_string())?;
+                admin
+                    .delete_topics(&topics)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        });
+        if let Ok(Err(e)) = deleted.join() {
+            eprintln!("the test's topics stay on the broker: {e}");
+        }
+    }
 }
 
 impl Fetcher {
@@ -155,7 +235,13 @@ impl Fetcher {
             dir,
             kafka,
             _broker: broker,
+            topics: Vec::new(),
         }
+    }
+
+    async fn create_topic(&mut self, topic: &str) {
+        self.kafka.create_topic(topic).await;
+        self.topics.push(topic.to_owned());
     }
 
     fn path(&self) -> &Path {
@@ -183,6 +269,7 @@ impl Fetcher {
                     "username": self.kafka.sasl_user.as_deref().unwrap_or_default(),
                     "password": self.kafka.sasl_password.as_deref().unwrap_or_default(),
                 },
+                "tls": {"enabled": self.kafka.security_protocol.to_uppercase().ends_with("SSL")},
                 "allow_insecure_transport": true,
             },
             "cursor": {"directory": self.path().join("cursors")},
@@ -197,37 +284,80 @@ impl Fetcher {
                 "sites": entries,
             },
         });
-        std::fs::write(self.path().join("fetcher.yaml"), config.to_string())
-            .expect("write the config");
+        self.write_config(&config);
+    }
+
+    /// Put `config` in place whole, so a running binary never reads part of it.
+    fn write_config(&self, config: &Value) {
+        let part = self.path().join("fetcher.yaml.new");
+        std::fs::write(&part, config.to_string()).expect("write the config");
+        std::fs::rename(&part, self.path().join("fetcher.yaml")).expect("put the config in place");
     }
 
     /// Change the config [`Self::configure`] wrote.
     #[cfg(target_os = "linux")]
     fn reconfigure(&self, change: impl FnOnce(&mut Value)) {
         let file = self.path().join("fetcher.yaml");
-        let text = std::fs::read_to_string(&file).expect("read the config");
+        let text = std::fs::read_to_string(file).expect("read the config");
         let mut config = serde_json::from_str(&text).expect("the config is JSON");
         change(&mut config);
-        std::fs::write(&file, config.to_string()).expect("write the config");
+        self.write_config(&config);
+    }
+
+    /// The names in the folder the files arrive in, without those still being
+    /// written.
+    #[cfg(target_os = "linux")]
+    fn arrivals(&self) -> Vec<String> {
+        std::fs::read_dir(self.path().join("incoming"))
+            .expect("the folder")
+            .map(|entry| entry.expect("a file").file_name())
+            .filter_map(|name| name.into_string().ok())
+            .filter(|name| !name.starts_with('.'))
+            .collect()
+    }
+
+    /// Wait until the files `numbers` are in the folder, which the sender copies
+    /// there after [`Site::send`] returns.
+    #[cfg(target_os = "linux")]
+    async fn copied(&self, numbers: RangeInclusive<u64>) {
+        let has_all = || {
+            let names = self.arrivals();
+            numbers.clone().all(|number| {
+                ["ndjson.zst", "manifest"].iter().all(|ending| {
+                    let tail = format!(".{number:020}.{ending}");
+                    names.iter().any(|name| name.ends_with(&tail))
+                })
+            })
+        };
+        let copying = tokio::time::timeout(Duration::from_secs(60), async {
+            while !has_all() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        let is_copied = copying.await.is_ok();
+        assert!(is_copied, "files {numbers:?}: {:?}", self.arrivals());
     }
 
     /// The runs of `site`'s files that are finished, read from a copy of the
-    /// state since the fetcher has it locked.
+    /// state since the fetcher has it locked. A fetcher that is `running` is
+    /// stopped for the copy.
     #[cfg(target_os = "linux")]
-    async fn finished(&self, site: &Site) -> Vec<(u64, u64)> {
+    async fn finished(&self, site: &Site, running: Option<&Running>) -> Vec<(u64, u64)> {
         let copy = tempfile::tempdir().expect("tempdir");
         let state = copy.path().join("state");
-        let copied = Command::new("cp")
-            .arg("-r")
+        let mut cp = Command::new("cp");
+        cp.arg("-r")
             .arg(
                 self.path()
                     .join("cursors/signed-files/sites")
                     .join(site.name),
             )
-            .arg(&state)
-            .status()
-            .expect("run cp");
-        assert!(copied.success(), "copy the state");
+            .arg(&state);
+        let copied = match running {
+            Some(running) => running.while_stopped(|| cp.status()),
+            None => cp.status(),
+        };
+        assert!(copied.expect("run cp").success(), "copy the state");
         let mut config = SignedFilesListenConfig::default();
         config.path = copy.path().join("incoming");
         std::fs::create_dir(&config.path).expect("an empty folder");
@@ -277,6 +407,12 @@ impl Fetcher {
                 command.env_remove(name);
             }
         }
+        // The tests wait for log lines, so the shell's own settings can't hide them.
+        command
+            .env("LOG_LEVEL", "info")
+            .env("NO_COLOR", "1")
+            .env_remove("LOG_COLOR")
+            .env_remove("RUST_LOG");
         let child = command
             .arg("--config")
             .arg(self.path().join("fetcher.yaml"))
@@ -311,6 +447,18 @@ impl Fetcher {
         assert!(is_found, "no line with {parts:?} in:\n{}", self.log());
     }
 
+    /// Read `topic` from its start until `done` holds of its frames.
+    async fn read_until(
+        &self,
+        topic: &str,
+        wanted: &str,
+        done: impl Fn(&[Vec<u8>]) -> bool,
+    ) -> Vec<Vec<u8>> {
+        let group = format!("{topic}-{}", uuid::Uuid::new_v4());
+        let ceilings = ConsumeCeilings::default();
+        common::consume_until(&self.kafka, topic, &group, ceilings, wanted, done).await
+    }
+
     /// Read `topic` until it holds each of `numbers`, and answer its records by
     /// their number.
     async fn arrived(&self, topic: &str, numbers: &[u64]) -> BTreeMap<u64, Value> {
@@ -323,7 +471,6 @@ impl Fetcher {
                 })
                 .collect()
         };
-        let group = format!("{topic}-{}", uuid::Uuid::new_v4());
         let wanted = format!("{} records", numbers.len());
         let has_all = |frames: &[Vec<u8>]| {
             frames.len() >= numbers.len() && {
@@ -331,80 +478,94 @@ impl Fetcher {
                 numbers.iter().all(|n| seen.contains_key(n))
             }
         };
-        let ceilings = ConsumeCeilings::default();
-        let frames =
-            common::consume_until(&self.kafka, topic, &group, ceilings, &wanted, has_all).await;
-        by_number(&frames)
+        by_number(&self.read_until(topic, &wanted, has_all).await)
     }
 }
 
 #[tokio::test]
 async fn every_record_of_two_sites_reaches_its_topic_as_the_site_received_it() {
-    let Some(fetcher) = Fetcher::new().await else {
+    let Some(mut fetcher) = Fetcher::new().await else {
         return;
     };
     let north = Site::new(fetcher.path(), "north-1", "acme", &["signed-north"]).await;
     let south = Site::new(fetcher.path(), "south-1", "globex", &["signed-south"]).await;
     fetcher.configure(&[&north, &south]);
     for site in [&north, &south] {
-        fetcher.kafka.create_topic(&site.topic(0)).await;
+        fetcher.create_topic(&site.topic(0)).await;
     }
     for numbers in [0..1500, 1500..2400, 2400..2500] {
         north.send(numbers).await;
     }
-    for numbers in [0..100, 100..2500] {
+    for numbers in [10_000..10_100, 10_100..12_500] {
         south.send(numbers).await;
     }
 
     let _running = fetcher.start();
-    let numbers: Vec<u64> = (0..2500).collect();
-    for site in [&north, &south] {
+    for (site, numbers) in [(&north, 0..2500), (&south, 10_000..12_500)] {
+        let numbers: Vec<u64> = numbers.collect();
         let rows = fetcher.arrived(&site.topic(0), &numbers).await;
-        assert!(rows.keys().eq(&numbers), "only the site's own records");
-        for (n, row) in rows {
-            assert_eq!(row["_org_id"], site.org, "{row}");
-            assert_eq!(row["_timestamp_received"], RECEIVED + n, "{row}");
-        }
+        site.assert_own(0, &rows, &numbers);
     }
 }
 
 #[tokio::test]
 async fn a_file_part_delivered_at_a_kill_is_read_again_whole() {
-    let Some(fetcher) = Fetcher::new().await else {
+    let Some(mut fetcher) = Fetcher::new().await else {
         return;
     };
     let sources = ["signed-early", "signed-late"];
     let north = Site::new(fetcher.path(), "north-1", "acme", &sources).await;
     fetcher.configure(&[&north]);
     let (early, late) = (north.topic(0), north.topic(1));
-    fetcher.kafka.create_topic(&early).await;
-    north.send(0..3000).await;
+    fetcher.create_topic(&early).await;
+    // More than one group for the first topic, so the file's last group is the
+    // one that waits for the second.
+    let records: Vec<Record> = (0..1500)
+        .map(|n| north.row(n, usize::from(n >= 1200)))
+        .collect();
+    north.send_records(&records).await;
 
     let mut running = fetcher.start();
-    fetcher.arrived(&early, &[0]).await;
+    let first: Vec<u64> = (0..1200).collect();
+    north.assert_own(0, &fetcher.arrived(&early, &first).await, &first);
+    fetcher.logged(&[north.name, "the site waits"]).await;
     running.kill();
-    fetcher.kafka.create_topic(&late).await;
+    #[cfg(target_os = "linux")]
+    {
+        let finished = fetcher.finished(&north, None).await;
+        assert!(finished.is_empty(), "records not yet sent: {finished:?}");
+    }
+    fetcher.create_topic(&late).await;
 
     let _running = fetcher.start();
-    let (even, odd): (Vec<u64>, Vec<u64>) = (0..3000).partition(|n| n % 2 == 0);
-    fetcher.arrived(&late, &odd).await;
-    fetcher.arrived(&early, &even).await;
+    let rest: Vec<u64> = (1200..1500).collect();
+    north.assert_own(1, &fetcher.arrived(&late, &rest).await, &rest);
+    let has_first_twice = |frames: &[Vec<u8>]| {
+        let is_first = |frame: &&Vec<u8>| {
+            serde_json::from_slice::<Value>(frame).is_ok_and(|row| row["n"] == 0)
+        };
+        frames.iter().filter(is_first).count() >= 2
+    };
+    fetcher
+        .read_until(&early, "record 0 a second time", has_first_twice)
+        .await;
 }
 
 #[tokio::test]
 async fn two_sites_whose_topics_are_missing_wait_and_a_third_goes_on() {
-    let Some(fetcher) = Fetcher::new().await else {
+    let Some(mut fetcher) = Fetcher::new().await else {
         return;
     };
     let north = Site::new(fetcher.path(), "north-1", "acme", &["signed-missing-n"]).await;
     let west = Site::new(fetcher.path(), "west-1", "acme", &["signed-missing-w"]).await;
     let south = Site::new(fetcher.path(), "south-1", "globex", &["signed-present"]).await;
     fetcher.configure(&[&north, &west, &south]);
-    fetcher.kafka.create_topic(&south.topic(0)).await;
-    for site in [&north, &west] {
+    fetcher.create_topic(&south.topic(0)).await;
+    for (site, start) in [(&north, 0), (&west, 1000)] {
         // More files than one site has open.
         for file in 0..5 {
-            site.send(file * 100..(file + 1) * 100).await;
+            let first = start + file * 100;
+            site.send(first..first + 100).await;
         }
     }
 
@@ -412,35 +573,40 @@ async fn two_sites_whose_topics_are_missing_wait_and_a_third_goes_on() {
     for site in [&north, &west] {
         fetcher.logged(&[site.name, "the site waits"]).await;
     }
-    south.send(0..500).await;
-    let numbers: Vec<u64> = (0..500).collect();
-    fetcher.arrived(&south.topic(0), &numbers).await;
+    south.send(2000..2500).await;
+    let numbers: Vec<u64> = (2000..2500).collect();
+    let rows = fetcher.arrived(&south.topic(0), &numbers).await;
+    south.assert_own(0, &rows, &numbers);
 
-    for site in [&north, &west] {
-        fetcher.kafka.create_topic(&site.topic(0)).await;
-        fetcher.arrived(&site.topic(0), &numbers).await;
+    for (site, numbers) in [(&north, 0..500), (&west, 1000..1500)] {
+        let numbers: Vec<u64> = numbers.collect();
+        fetcher.create_topic(&site.topic(0)).await;
+        let rows = fetcher.arrived(&site.topic(0), &numbers).await;
+        site.assert_own(0, &rows, &numbers);
     }
 }
 
-/// A missing file is closed from the config, and a second generation is read
-/// while the log asks for it to be accepted, which a reload does.
+/// A missing file is reported and then closed from the config, and a second
+/// generation is read while the log asks for it to be accepted, which a reload
+/// does.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_config_closes_a_gap_and_a_reload_accepts_a_second_generation() {
-    let Some(fetcher) = Fetcher::new().await else {
+    let Some(mut fetcher) = Fetcher::new().await else {
         return;
     };
     let mut north = Site::new(fetcher.path(), "north-1", "acme", &["signed-gap"]).await;
     fetcher.configure(&[&north]);
-    fetcher.kafka.create_topic(&north.topic(0)).await;
+    fetcher.create_topic(&north.topic(0)).await;
     for numbers in [0..100, 100..200, 200..300] {
         north.send(numbers).await;
     }
+    fetcher.copied(1..=3).await;
     let generations = |known: &[String]| -> Vec<String> {
-        let mut found: Vec<String> = std::fs::read_dir(fetcher.path().join("incoming"))
-            .expect("the folder")
-            .map(|entry| entry.expect("a file").file_name())
-            .filter_map(|name| Some(name.to_str()?.split('.').nth(1)?.to_owned()))
+        let mut found: Vec<String> = fetcher
+            .arrivals()
+            .iter()
+            .filter_map(|name| Some(name.split('.').nth(1)?.to_owned()))
             .filter(|generation| !known.contains(generation))
             .collect();
         found.sort();
@@ -449,27 +615,30 @@ async fn the_config_closes_a_gap_and_a_reload_accepts_a_second_generation() {
     };
     let first = generations(&[]);
     assert_eq!(first.len(), 1, "{first:?}");
-    let mut lost = 0;
-    for entry in std::fs::read_dir(fetcher.path().join("incoming")).expect("the folder") {
-        let path = entry.expect("a file").path();
-        if path.to_string_lossy().contains(".00000000000000000002.") {
-            std::fs::remove_file(path).expect("lose the second file");
-            lost += 1;
+    for name in fetcher.arrivals() {
+        if name.contains(".00000000000000000002.") {
+            std::fs::remove_file(fetcher.path().join("incoming").join(name))
+                .expect("lose the second file");
         }
     }
-    assert!(lost > 0, "the second file was there");
-    fetcher.reconfigure(|config| {
-        config["signed_files"]["settle_ms"] = json!(2000);
-        config["signed_files"]["sites"]["north-1"]["closed_gaps"] = json!([
-            {"generation": first[0], "first": 2, "last": 2, "why": "the disk was lost"},
-        ]);
-    });
+    fetcher.reconfigure(|config| config["signed_files"]["settle_ms"] = json!(2000));
 
     let running = fetcher.start();
     let read: Vec<u64> = (0..100).chain(200..300).collect();
     let rows = fetcher.arrived(&north.topic(0), &read).await;
-    assert!(rows.keys().eq(&read), "the file that is missing isn't read");
+    north.assert_own(0, &rows, &read);
+    let missing = "files the site signed for have not been read";
+    fetcher
+        .logged(&[missing, &first[0], "first=2", "last=2"])
+        .await;
     let closed = "is closed by the config";
+    assert!(!fetcher.log().contains(closed), "{}", fetcher.log());
+    fetcher.reconfigure(|config| {
+        config["signed_files"]["sites"]["north-1"]["closed_gaps"] = json!([
+            {"generation": first[0], "first": 2, "last": 2, "why": "the disk was lost"},
+        ]);
+    });
+    running.signal("-HUP");
     fetcher
         .logged(&[closed, &first[0], "the disk was lost"])
         .await;
@@ -488,11 +657,7 @@ async fn the_config_closes_a_gap_and_a_reload_accepts_a_second_generation() {
     fetcher.reconfigure(|config| {
         config["signed_files"]["sites"]["north-1"]["accept_generation"] = json!(second[0]);
     });
-    let reloaded = Command::new("kill")
-        .args(["-HUP", &running.0.id().to_string()])
-        .status()
-        .expect("run kill");
-    assert!(reloaded.success(), "reload the config");
+    running.signal("-HUP");
     fetcher.logged(&[accepted, &second[0]]).await;
     let log = fetcher.log();
     let count = |parts: &[&str]| {
@@ -627,13 +792,13 @@ async fn a_folder_that_goes_shows_in_health_and_the_pod_stays_ready() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_file_waits_while_the_disk_is_full_and_its_dead_letter_is_kept_whole() {
-    let Some(fetcher) = Fetcher::new().await else {
+    let Some(mut fetcher) = Fetcher::new().await else {
         return;
     };
     let north = Site::new(fetcher.path(), "north-1", "acme", &["signed-full"]).await;
     fetcher.configure(&[&north]);
     let letters = common::test_topic("signed-letters");
-    fetcher.kafka.create_topic(&letters).await;
+    fetcher.create_topic(&letters).await;
     fetcher.reconfigure(|config| {
         config["dlq"]["mode"] = json!("cascade");
         config["dlq"]["kafka"] = json!({"routing": "common", "common_topic": letters});
@@ -651,17 +816,25 @@ async fn a_file_waits_while_the_disk_is_full_and_its_dead_letter_is_kept_whole()
     let file_failed = ["DLQ backend failed in cascade", r#""file""#];
     fetcher.logged(&file_failed).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
-    let finished = fetcher.finished(&north).await;
+    let finished = fetcher.finished(&north, Some(&running)).await;
     assert!(finished.is_empty(), "{finished:?}\n{}", fetcher.log());
 
+    // As far up as this process may go, which the fetcher inherited.
+    let limits = std::fs::read_to_string("/proc/self/limits").expect("the limits");
+    let hard = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max file size"))
+        .and_then(|values| values.split_whitespace().nth(1))
+        .expect("the file size limit");
     let freed = Command::new("prlimit")
-        .args(["--fsize=unlimited:", "--pid"])
+        .arg(format!("--fsize={hard}:"))
+        .arg("--pid")
         .arg(running.0.id().to_string())
         .status()
         .expect("run prlimit");
     assert!(freed.success(), "raise the limit");
     let finishing = tokio::time::timeout(Duration::from_secs(60), async {
-        while fetcher.finished(&north).await.is_empty() {
+        while fetcher.finished(&north, Some(&running)).await.is_empty() {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     });
