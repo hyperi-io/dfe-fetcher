@@ -1220,6 +1220,7 @@ dependencies = [
  "memchr",
  "metrics",
  "parking_lot 0.13.0",
+ "rustls",
  "scalo",
  "schemars",
  "serde",
@@ -4556,9 +4557,9 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "scalo"
-version = "2.15.1"
+version = "2.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94a762e0d877991e5943311765ffe4308d0c0d9a30d11bafe1b6009bade969b7"
+checksum = "40a2d1dcdfd15f01dc41451980690bb14c6fd72a7f57e160e72808a7905c653c"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -4625,6 +4626,7 @@ dependencies = [
  "strsim",
  "sysinfo",
  "system-configuration",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
