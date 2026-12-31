@@ -1,0 +1,12 @@
+dfe-fetcher
+Copyright 2026 HYPERI PTY LIMITED
+
+Third-party components
+
+vector-file-source, MIT
+  Files: third-party/vector-file-source/
+  Licence: third-party/vector-file-source/LICENSE
+
+vector-file-source-common, MIT
+  Files: third-party/vector-file-source-common/
+  Licence: third-party/vector-file-source-common/LICENSE
