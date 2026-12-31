@@ -92,3 +92,25 @@ fn the_pgo_workload_config_loads_and_validates() {
         }
     }
 }
+
+#[test]
+fn the_signed_files_page_example_loads_as_pasted() {
+    let page = dfe_fetcher::deployment::repo_root().join("docs/signed-files.md");
+    let page = std::fs::read_to_string(page).expect("the page");
+    let (_, example) = page.split_once("```yaml\n").expect("a YAML example");
+    let (example, _) = example.split_once("```").expect("the example ends");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key = dir.path().join("north-1.pub");
+    let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).expect("a key pair");
+    std::fs::write(&key, pair.public_key_pem()).expect("write the key");
+    let on_the_host = "/etc/dfe-sites/north-1.pub";
+    assert!(example.contains(on_the_host), "the example's key file");
+    let example = example.replace(on_the_host, key.to_str().expect("a UTF-8 path"));
+    let file = dir.path().join("fetcher.yaml");
+    std::fs::write(&file, example).expect("write the example");
+
+    let file = file.to_str().expect("a UTF-8 path");
+    let config = Config::load_from_file(file).expect("the example parses");
+    config.validate().expect("the example is valid");
+    assert!(config.signed_files.enabled);
+}

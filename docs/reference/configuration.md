@@ -128,10 +128,10 @@ The fetcher is built without the AWS Secrets Manager resolver. An `aws:` spec fa
 |---|---|---|
 | `enabled` | `false` | reads the folder |
 | `path` | required | the folder, never written to |
-| `state_path` | `<cursor.directory>/signed-files` | what has been read, on a volume that outlives the pod. Neither this nor `path` can hold the other |
+| `state_path` | `<cursor.directory>/signed-files` | what has been read, on a volume that outlives the pod. Set this or `cursor.directory`. Neither this nor `path` can hold the other |
 | `settle_ms` | `3600000` | how long until a file counts as missing, above 0 |
 | `quiet_ms` | `7200000` | how old a site's newest list can be, above 0 |
-| `max_open_files` | `2` | files of one site read at once, 1 to 512. The volume of `state_path` needs room for a copy of that many files a site. Records read ahead take up to twice that many MiB of memory a site, 4 MiB at the default, or more where one record is over 1 MiB, and the memory guard doesn't count them |
+| `max_open_files` | `2` | files of one site read at once, 1 to 512. The volume of `state_path` needs room for a copy of that many files a site. Read-ahead takes `max_open_files` times 2 groups of about 1 MiB of memory a site, 4 MiB at the default. A group runs over by its last record, and the memory guard doesn't count these |
 | `max_record_bytes` | `16777216` | largest record as a line of its file, 1024 to 1073741824 and never below the site's own |
 
 Each entry of `sites` is a site's name (1 to 64 of `a-z`, `0-9` and `-`) with these keys:
@@ -147,6 +147,8 @@ Each entry of `sites` is a site's name (1 to 64 of `a-z`, `0-9` and `-`) with th
 Two sites can't hold the same public key. The generation is the UUID in the site's file names.
 
 While it's enabled, the dead-letter queue has to keep a site's largest record whole or the load fails. That takes `dlq.enabled`, `dlq.file.enabled`, `dlq.file.durable` and any `dlq.mode` but `kafka_only`. Unset, `dlq.max_payload_bytes` then cuts nothing. A value under `max_record_bytes` and 137 more for the stamps, `16777353` at the default, is refused. So is a Kafka output whose producer `acks` is `0`.
+
+The queue is built at start. A reload that turns `signed_files` on, or raises `max_record_bytes`, needs a restart where the queue can't keep the new largest record whole. That includes a start with `signed_files` off, `dlq.max_payload_bytes` unset and a Kafka copy in the queue.
 
 ## REST client TLS
 

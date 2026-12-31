@@ -12,16 +12,26 @@ signed_files:
       public_keys_file: /etc/dfe-sites/north-1.pub
       writes:
         - { org: acme, sources: [web, dns] }
+dlq:
+  enabled: true                     # required while signed_files is on
+  file:
+    durable: true
+    path: /var/lib/dfe-fetcher/dlq
+kafka:
+  brokers: ["kafka:9092"]
 ```
 
+Keep `state_path` and `dlq.file.path` on volumes that outlive the pod.
+
 - Every record is delivered at least once. A restart can bring a whole file again.
-- A record outside its site's `writes`, or one no output can take, is dead-lettered whole with `_dead_letter` naming the reason.
+- A record outside its site's `writes`, or one no output can take, is dead-lettered whole. The entry's `reason` names the site and why. For a record the site dead-lettered itself, which carries `_dead_letter`, the reason is that text.
+- A record the site rules refuse has its `_org_id` renamed to `_org_id_original`. One over 900 KiB, or with two `_org_id` keys, is kept in an array instead.
 - An outbound `drop` filter of your own drops the records it matches. `transport_filtered_total` counts them, and they count as delivered too.
 - A site whose output is down waits, with its files on disk. The other sites go on.
 - A site whose state can't be opened is logged with the reason and tried again, at most a minute apart. The other sites go on, and the pod stays ready.
 - A site whose folder or state volume fails later shows as `degraded` under `signed_files:<site>` at `/health/detailed` on the ingest port. With `ingest` off, look in the log for `A component's health changed`, which names the component and its state. The pod stays ready while `health.report_only` has `transport:signed-files`, its default.
 - The state volume needs room for a copy of each file being read, `max_open_files` for each site.
-- The fetcher never deletes from `path`. Clear old files with a job of your own, once `signed_files_missing` has been 0 since they came.
+- The fetcher never deletes from `path`, and nothing it reports says which files are finished. Don't delete files there, or let the copy job mirror deletions into it. Size the volume to keep every file the sites send.
 
 ## Replace a site's key
 
@@ -29,9 +39,11 @@ Each site has keys of its own. Add the new public key to the site's file or to `
 
 ## When files are missing
 
-Files are numbered, so one that never came shows. Copy it again from the site's `outbox/`, which keeps 72 hours.
+Files are numbered, so one that never came shows. When `signed_files_missing` rises, the log names the generation, the count and the first run of missing numbers. The rest are the numbers that lack a `.ndjson.zst` or a `.manifest` in `path`.
 
-If the site no longer has it, close the gap with the reason. The log line that reported it has the generation and the numbers:
+Copy them again from the site's `outbox/`. The site keeps a file there for its `keep_hours`, 72 by default, or less once the outbox passes its `max_kept_bytes`.
+
+If the site no longer has a file, close the gap with the reason:
 
 ```yaml
       closed_gaps:
