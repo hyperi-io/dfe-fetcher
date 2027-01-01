@@ -124,7 +124,7 @@ sources:
         config:
           include: "all"            # all | web | git
     topic: "github"
-    # filter: 'action != "git.clone"'   # CEL, hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'action != "git.clone"'   # CEL, hot-reloaded
 ```
 
 Pattern is `DFE_FETCHER_SOURCES__GITHUB__<FIELD>` (double underscores).

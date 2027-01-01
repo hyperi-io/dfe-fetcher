@@ -208,8 +208,7 @@ done
 # unchanged - same `localhost:19092` broker, same wire protocol.
 #
 # `--mode dev-container` bundles `--overprovisioned --reserve-memory 0M
-# --check=false --unsafe-bypass-fsync` and enables topic auto-create, which
-# replaces the Kafka env-var matrix above.
+# --check=false --unsafe-bypass-fsync` and enables topic auto-create.
 # ----------------------------------------------------------------------------
 
 echo "pgo-workload: starting Redpanda ($KAFKA_IMAGE)"
@@ -224,10 +223,8 @@ KAFKA_CID=$(docker run -d --rm \
         --advertise-kafka-addr PLAINTEXT://localhost:19092)
 echo "pgo-workload: Redpanda CID: $KAFKA_CID"
 
-# Real protocol readiness via the admin API (rpk), not a bare TCP-open probe.
-# TCP open != broker accepting Kafka protocol; the old loop slept 2s after
-# TCP open to paper over the RAFT bootstrap race. With rpk we wait for the
-# cluster to self-report Healthy.
+# Ready once the admin API reports the cluster Healthy: the TCP port opens before
+# the broker serves the Kafka protocol.
 for attempt in $(seq 1 60); do
     if docker exec "$KAFKA_CID" rpk cluster health 2>/dev/null | grep -q "Healthy:.*true"; then
         echo "pgo-workload: Redpanda ready (attempt $attempt)"

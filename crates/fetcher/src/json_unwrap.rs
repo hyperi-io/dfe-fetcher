@@ -63,18 +63,37 @@ pub fn unwrap_nested_json(payload: &Bytes) -> Bytes {
         .unwrap_or_else(|_| payload.clone())
 }
 
-/// Whether any string in `payload` could open on `{` or `[`: a `"` followed,
-/// after optional whitespace, by one of the two. In valid JSON nothing else
-/// puts a brace or bracket right after a quote, so a payload without the
-/// pattern has nothing to unwrap and is never parsed. A false positive (a
+/// Whether any string in `payload` could open on `{` or `[`. In valid JSON
+/// nothing but a string's own text puts either right after a quote, so a payload
+/// with none has nothing to unwrap and is never parsed. A false positive (a
 /// string that starts with `{` but is not JSON) only costs the parse.
 fn may_hold_nested_json(payload: &[u8]) -> bool {
-    memchr::memchr_iter(b'"', payload).any(|quote| {
-        payload[quote + 1..]
-            .iter()
-            .find(|b| !b.is_ascii_whitespace())
-            .is_some_and(|b| matches!(b, b'{' | b'['))
-    })
+    memchr::memchr_iter(b'"', payload).any(|quote| opens_nested(&payload[quote + 1..]))
+}
+
+/// Whether the string starting at `text` opens on `{` or `[` once the leading
+/// whitespace and brace are read as JSON escapes them.
+fn opens_nested(mut text: &[u8]) -> bool {
+    loop {
+        text = match text {
+            [b' ' | b'\t' | b'\n' | b'\r', rest @ ..]
+            | [b'\\', b'n' | b't' | b'r', rest @ ..]
+            | [b'\\', b'u', b'0', b'0', b'2', b'0', rest @ ..]
+            | [
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                b'0',
+                b'9' | b'a' | b'A' | b'd' | b'D',
+                rest @ ..,
+            ] => rest,
+            [b'{' | b'[', ..] | [b'\\', b'u', b'0', b'0', b'7' | b'5', b'b' | b'B', ..] => {
+                return true;
+            }
+            _ => return false,
+        };
+    }
 }
 
 /// Recursively walk the JSON value, unwrapping stringified JSON in place.
@@ -263,8 +282,20 @@ mod tests {
             r#"{"a":"  {\"x\":1}"}"#,
             r#"{"a": "{"}"#,
             r#"[{"k":"v"},{"k":"{x"}]"#,
+            r#"{"a":"\n{\"x\":1}"}"#,
+            r#"{"a":"\r\n\t [1]"}"#,
+            r#"{"a":"\u0020\u000A{\"x\":1}"}"#,
+            r#"{"a":"\u007B\"x\":1}"}"#,
+            r#"{"a":" \u005b1]"}"#,
         ] {
             assert!(may_hold_nested_json(admitted.as_bytes()), "{admitted}");
+            let out = unwrap_nested_json(&Bytes::from_static(admitted.as_bytes()));
+            let parsed: Value = serde_json::from_slice(&out).unwrap();
+            let text: Value = serde_json::from_str(admitted).unwrap();
+            let inner = text["a"].as_str().map(serde_json::from_str::<Value>);
+            if let Some(Ok(inner)) = inner {
+                assert_eq!(parsed["a"], inner, "{admitted}");
+            }
         }
         for skipped in [
             r#"{"a":1,"b":{"c":[1,2]},"d":"x{y"}"#,

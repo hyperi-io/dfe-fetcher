@@ -99,7 +99,7 @@ sources:
           action_type: "login"             # optional, filter by action category
           per_page: 100                     # default 100, max 1000
     topic: "cloudflare"
-    # filter: 'action.type != "view"'   # CEL, hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'action.type != "view"'   # CEL, hot-reloaded
 ```
 
 Pattern is `DFE_FETCHER_SOURCES__CLOUDFLARE__<FIELD>` (double underscores).

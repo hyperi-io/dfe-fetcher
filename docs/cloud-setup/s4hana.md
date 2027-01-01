@@ -16,7 +16,7 @@ What an SAP administrator configures so dfe-fetcher can read an OData V2 entity 
 
 One unit reads one OData V2 entity set as an event feed. Each tick asks for the rows whose timestamp property falls in the window, oldest first, and follows the server's own next link until there is none.
 
-SAP publishes no S/4HANA OData V2 entity set for the security audit log or for change documents. Its [Business Accelerator Hub](https://api.sap.com) lists a deprecated OData V4 "Security Audit Log services" entry. The other audit APIs there are for SAP BTP, IBP, SuccessFactors and Convergent Charging. So the entity set is yours to pick: a released A2X API with a change timestamp, or a service your SAP team builds over the audit or change-document tables. The profile reads any of them the same way.
+SAP's [Business Accelerator Hub catalogue](https://api.sap.com/odata/1.0/catalog.svc/APIContent.APIs) lists the S/4HANA security audit log as an OData V4 API, [Security Audit Log for SIEM integration](https://api.sap.com/api/CE_RSAU_LOG_API_0001/overview), which this profile doesn't read. It lists OData V2 services for the change documents of business users and business roles. Otherwise the entity set is yours to pick: a released A2X API with a change timestamp, or a service your SAP team builds over the audit or change-document tables.
 
 The source is the shipped `s4hana` profile (`crates/fetcher/profiles/s4hana.yaml`), configured as an instance under `sources.rest`. A second entity set is a second unit instantiated from the profile's `entity_set` endpoint.
 
@@ -118,6 +118,7 @@ dfe-fetcher only reads. Each tick is one call per page, so size `interval_secs` 
 
 ## References
 
+- SAP Business Accelerator Hub catalogue: <https://api.sap.com/odata/1.0/catalog.svc/APIContent.APIs>
 - OData V2 JSON format (`d.results`, `__next`, `/Date(...)/`): <https://www.odata.org/documentation/odata-version-2-0/json-format/>
 - OData V2 literals (`datetime'...'`, `datetimeoffset'...'`): <https://www.odata.org/documentation/odata-version-2-0/overview/>
 - SAP Gateway feature overview, server-driven paging: <https://help.sap.com/saphelp_snc700_ehp04/helpdata/en/97/422751c639276ee10000000a445394/content.htm>

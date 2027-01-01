@@ -114,7 +114,7 @@ sources:
           filter: 'eventType eq "user.session.start"'   # optional SCIM filter expression
           limit: 100                                    # per-page, max 1000
     topic: "okta"
-    # filter: 'eventType != "user.session.access_token"'   # CEL, hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'eventType != "user.session.access_token"'   # CEL, hot-reloaded
 ```
 
 For an access token someone else mints, set `use_ssws_header: false` and supply it as `token` (preferably via `credential_secret`). The fetcher reads that token once and holds it for the life of the source. An expired token isn't replaced until the block's settings change or the fetcher restarts. The service app below renews its token itself.

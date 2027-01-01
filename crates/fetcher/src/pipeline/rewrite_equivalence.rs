@@ -1,6 +1,6 @@
 // Project:   dfe-fetcher
 // File:      crates/fetcher/src/pipeline/rewrite_equivalence.rs
-// Purpose:   The reserved-key rewrite against the pre-swap rewrite on generated records
+// Purpose:   The reserved-key rewrite against a serde_json reference on generated records
 // Language:  Rust
 //
 // License:   BUSL-1.1
@@ -11,8 +11,8 @@ use scalo::grippo::json::KeyIndex;
 use serde::de::IgnoredAny;
 use serde_json::Value;
 
-/// The pre-swap rewrite, kept as the oracle for these tests.
-mod pre_swap {
+/// The rewrite over a whole `serde_json` map, which these tests compare against.
+mod reference {
     use super::super::{RESERVED_KEYS, Stamp};
     use serde_json::{Map, Value};
 
@@ -155,13 +155,12 @@ fn parked(row: &[u8], key: &str, brought: usize) -> usize {
         .count()
 }
 
-/// 8,192 generated records: what the pre-swap rewrite refused is refused,
+/// 8,192 generated records: what the reference refuses is refused,
 /// and the rest read as the same object when no key is sent twice. With a key
 /// sent twice, each reserved key appears once and every value the record
-/// brought under it is parked, where the pre-swap rewrite kept the last. A
-/// number keeps its digits.
+/// brought under it is parked. A number keeps its digits.
 #[test]
-fn rewrite_matches_the_pre_swap_rewrite_on_generated_records() {
+fn rewrite_matches_the_reference_on_generated_records() {
     let stamp = Stamp::new("ingest", "ingest.\"source\"", "org-1");
     let mut r = Rng(0x0f0f_0f0f_1234_5678);
     let mut parked_more = 0;
@@ -173,7 +172,7 @@ fn rewrite_matches_the_pre_swap_rewrite_on_generated_records() {
             text.into_bytes()
         };
         let shown = String::from_utf8_lossy(&row).into_owned();
-        let old = pre_swap::rewrite_reserved_keys(&row, 1_764_460_800_000, &stamp);
+        let old = reference::rewrite_reserved_keys(&row, 1_764_460_800_000, &stamp);
         let new = stamp_object(&row, 1_764_460_800_000, &stamp, true);
         let (Some(old), Some(new)) = (old.as_ref(), new.as_ref()) else {
             assert_eq!(old.is_none(), new.is_none(), "case {case}: {shown}");

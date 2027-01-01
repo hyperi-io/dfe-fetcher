@@ -1170,13 +1170,13 @@ mod tests {
 
     /// `OutputManager::new` with `output_type = "kafka"` and bogus brokers
     /// must either construct successfully (connection is lazy in librdkafka)
-    /// OR fail with `Error::Transport`. This exercises the legacy-kafka
-    /// fallback code path in `OutputManager::new`.
+    /// OR fail with `Error::Transport`. This exercises the fallback to the
+    /// top-level `kafka` section in `OutputManager::new`.
     #[tokio::test]
     async fn test_output_manager_kafka_legacy_fallback_bogus_brokers() {
         let output = OutputConfig {
             output_type: OutputType::Kafka,
-            kafka: None, // force legacy path
+            kafka: None, // the top-level section applies
             grpc: None,
             topic_suffix: None,
             ..Default::default()
@@ -1205,9 +1205,9 @@ mod tests {
         }
     }
 
-    /// Production refuses the plaintext legacy producer unless
-    /// `kafka.allow_insecure_transport` opts in, and SASL PLAIN over plaintext
-    /// stays refused in every environment, with or without it.
+    /// Production refuses a plaintext producer from the top-level `kafka` section
+    /// unless `kafka.allow_insecure_transport` opts in, and SASL PLAIN over
+    /// plaintext stays refused in every environment, with or without it.
     #[tokio::test]
     #[allow(
         unsafe_code,

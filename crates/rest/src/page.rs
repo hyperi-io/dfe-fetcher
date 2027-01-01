@@ -570,7 +570,8 @@ impl Pager {
     }
 }
 
-/// `url` as an error names it: its scheme, host and path alone.
+/// `url` as an error names it, without its userinfo, query and fragment, any of
+/// which can hold a credential.
 pub(crate) fn shown_url(url: &str) -> String {
     let bare = url.split(['?', '#']).next().unwrap_or_default();
     let shown = match bare.split_once("://") {

@@ -1,6 +1,6 @@
 // Project:   dfe-fetcher
 // File:      crates/core/tests/splice_equivalence.rs
-// Purpose:   Added fields spliced into a row, against the pre-swap splice on cases and generated rows
+// Purpose:   Added fields spliced into a row, against a reference splice on cases and generated rows
 // Language:  Rust
 //
 // License:   BUSL-1.1
@@ -13,8 +13,8 @@ use dfe_fetcher_core::rules::splice_fields;
 use scalo::grippo::json::KeyIndex;
 use serde_json::{Value, json};
 
-/// The pre-swap splice, kept as the oracle for these tests.
-mod pre_swap {
+/// A hand-written splice, which these tests compare against.
+mod reference {
     use bytes::Bytes;
     use serde_json::{Map, Value};
 
@@ -165,11 +165,11 @@ fn duplicates(row: &[u8]) -> bool {
 }
 
 /// 8,192 generated rows: with no key sent twice the row reads as the same
-/// object as before, and its numbers keep their digits. With one sent twice,
+/// object as the reference gives, and its numbers keep their digits. With one sent twice,
 /// the added key appears once and every value the row brought under it is
-/// parked, where the pre-swap splice kept the last.
+/// parked.
 #[test]
-fn splice_matches_the_pre_swap_splice_on_generated_rows() {
+fn splice_matches_the_reference_splice_on_generated_rows() {
     let mut r = Rng(0x1234_5678_8765_4321);
     let fields_sets: [&[(&str, Value)]; 3] = [
         &[("_source", json!("dfe"))],
@@ -184,7 +184,7 @@ fn splice_matches_the_pre_swap_splice_on_generated_rows() {
             .iter()
             .map(|(k, v)| ((*k).to_string(), v.clone()))
             .collect();
-        let old = pre_swap::splice_fields(Bytes::from(row.clone()), &fields);
+        let old = reference::splice_fields(Bytes::from(row.clone()), &fields);
         let new = splice_fields(Bytes::from(row.clone()), &fields);
         let shown = String::from_utf8_lossy(&row).into_owned();
         let read: Value = serde_json::from_slice(&new).unwrap();
@@ -196,8 +196,7 @@ fn splice_matches_the_pre_swap_splice_on_generated_rows() {
                 );
             }
         }
-        // The pre-swap splice appended a second copy of a key the row spelled
-        // with an escape, a record the loader refuses.
+        // The reference appends a second copy of a key the row spells with an escape.
         let old_doubled = fields.iter().any(|(key, _)| count(&old, key) > 1);
         if !duplicates(&row) && !old_doubled {
             assert_eq!(
@@ -250,9 +249,9 @@ fn splice_reads_an_escaped_name_as_the_added_key() {
 }
 
 /// A row that is not an object `serde_json` reads keeps its bytes and takes
-/// no field, as before.
+/// no field, as the reference does.
 #[test]
-fn splice_leaves_what_it_cannot_read_as_before() {
+fn splice_leaves_what_it_cannot_read_unchanged() {
     let fields = [("_source".to_string(), json!("dfe"))];
     for row in [
         &br#"{"_source":tru}"#[..],
@@ -262,7 +261,7 @@ fn splice_leaves_what_it_cannot_read_as_before() {
         b"not json",
         b"",
     ] {
-        let old = pre_swap::splice_fields(Bytes::copy_from_slice(row), &fields);
+        let old = reference::splice_fields(Bytes::copy_from_slice(row), &fields);
         let new = splice_fields(Bytes::copy_from_slice(row), &fields);
         assert_eq!(new, old, "{}", String::from_utf8_lossy(row));
     }

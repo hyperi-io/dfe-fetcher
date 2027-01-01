@@ -182,7 +182,7 @@ sources:
   object_store:
     enabled: true
     topic: "object_store"
-    # filter: '_dfe_fetcher_object.bucket == "aws-waf-logs-example"'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: '_dfe_fetcher_object.bucket == "aws-waf-logs-example"'  # hot-reloaded
     backends:
       - provider: s3
         region: "ap-southeast-2"

@@ -12,9 +12,9 @@
 //! [`Row`]s. This crate holds what every shape and the driver share: the row and
 //! checkpoint types, the [`RowSource`] trait, the [`batch::Batcher`], the
 //! compiled per-row [`rules::RowRules`], the snapshot [`envelope`] and the
-//! [`checkpoint`] contract. Its one I/O is a [`secret::Secret`] read from a file
-//! or a vault. HTTP, databases, files and transports live in the sibling crates;
-//! the app crate wires them together.
+//! [`checkpoint`] contract. Its I/O is reading the file, environment variable
+//! or Vault path a [`secret::Secret`] names, and the CA variables in [`tls`].
+//! HTTP, databases, file sources and transports live in the sibling crates.
 //!
 //! The crate depends on tokio for its clock types (the batcher window is
 //! testable under `tokio::time::pause`) and its once-cell, and never spawns

@@ -172,7 +172,7 @@ mod tests {
         }
     }
 
-    /// The runZero profile is the contract RECON s18 measured live: NDJSON
+    /// The runZero profile holds the export API's contract: NDJSON
     /// exports with no paging, a refusal terminal for the tick, the error text
     /// under `error`, the daily usage counter as a gauge, and a row key that
     /// is store-specific because `id` is the asset id on the joined stores.

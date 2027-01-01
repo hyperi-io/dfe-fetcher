@@ -19,7 +19,7 @@ authenticates with an **OAuth2 API client** (client ID + secret) using the
 bearer token to the data endpoints. Tokens are valid for 30 minutes and the
 fetcher refreshes them automatically.
 
-The `alerts` service is a **two-stage** call against the Alerts API:
+The `alerts` service is a **two-stage** call against the Alerts API, which [replaces the decommissioned Detects API](https://docs.cloud.google.com/chronicle/docs/detection/migrate-detects-api-to-alerts-api):
 
 1. `GET /alerts/queries/alerts/v2` - returns alert composite IDs for the time
    window (Falcon Query Language `created_timestamp` filter).
@@ -116,7 +116,7 @@ sources:
         #   limit: 100               # query page size, max 1000
         #   filter: "severity:>=70"  # extra Falcon Query Language clause
     topic: "crowdstrike"
-    # filter: 'severity >= 70'  # hot-reloaded CEL expression. A filtered record is gone, and so is one without the field
+    # filter: 'severity >= 70'  # hot-reloaded CEL expression
 ```
 
 As environment variables, over a config file that lists the services. A source with none listed fetches nothing.

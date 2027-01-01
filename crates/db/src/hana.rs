@@ -23,15 +23,15 @@
 //!
 //! # Streaming
 //!
-//! The driver fetches `batch.max_rows` rows a round trip and this engine reads
-//! them one row at a time, closing a block at `batch.max_rows` rows or
-//! `batch.max_bytes` bytes, so a stalled consumer leaves the rest of the
+//! This engine reads rows one at a time and closes a block at `batch.max_rows`
+//! rows or `batch.max_bytes` bytes, so a stalled consumer leaves the rest of the
 //! result set on the server. A LOB or a string or binary value over the
 //! `batch` caps fails the tick, as it does on the other engines. The driver holds
-//! the `batch.max_rows` rows of a round trip before this engine reads the first,
-//! outside the memory lease. The first round trip fetches one row. Each later one is
-//! sized from the width of the recent rows to about `batch.max_bytes`, at most doubling,
-//! and never past `batch.max_bytes` over the widest row the declared column types allow.
+//! the rows of a round trip before this engine reads the first, outside the
+//! memory lease. The first round trip fetches one row. Each later one is sized
+//! from the width of the recent rows to about `batch.max_bytes`, at most
+//! doubling, and never past `batch.max_rows` or `batch.max_bytes` over the widest
+//! row the declared column types allow.
 //!
 //! # Type mapping
 //!
@@ -450,9 +450,9 @@ impl HanaStore {
         }
     }
 
-    /// A fresh authenticated connection as the engine opens one, fetching
-    /// `batch.max_rows` rows a round trip. Public so a test can seed and
-    /// inspect a system through the same client, TLS and credential.
+    /// A fresh authenticated connection as the engine opens one, its first round
+    /// trip fetching one row. Public so a test can seed and inspect a system
+    /// through the same client, TLS and credential.
     ///
     /// # Errors
     ///

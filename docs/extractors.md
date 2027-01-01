@@ -200,7 +200,7 @@ Each line or body reaches the sink as it came, except that a Vector push's event
 
 The ingest server needs `ingest.auth_token`, and every `/ingest` call carries `Authorization: Bearer <token>`. With no token it won't start unless `ingest.allow_unauthenticated: true` is set. `/livez` and `/readyz` are exempt. `/ingest/{source}/{topic}` takes its topic from the URL, so an open listener lets anything that reaches the port write to any topic. A rejected token is counted in `auth_failures_total{reason}`. With a token set, accepted requests log at most one line in 10 s, and rejected ones at most one for each reason, with the sender's address. An open listener logs neither.
 
-The ingest server checks the token and that the fetcher is ready, then reads the whole body into memory. `ingest.max_body_size` (10 MiB) bounds one body, so set it to your largest record and give the listener a token.
+The ingest server checks the token and that the fetcher is ready, then reads the whole body into memory. `ingest.max_body_size` (10 MiB) bounds one body, so set it to your largest record.
 
 A body of several JSON objects goes out as one record per object, and the memory for that is reserved before the split. A body that needs more than 5/8 of the fetcher's memory limit is answered `413`, so send fewer objects in one request. One that fits but has no room now is answered `503` with `Retry-After`. From a Vector push or a container's stdout, a record past the 5/8 goes to the DLQ whole. One with no room waits up to `self_regulation.max_hold_secs` and is then split anyway. With `self_regulation.enabled: false` it doesn't wait.
 
@@ -230,7 +230,7 @@ Where the reload changed its token, `allow_unauthenticated`, `listen_tls` or `al
 
 `timeout_secs` bounds how long a scheduled container runs once its image is pulled. A line the outputs can't take can hold the run open longer. At the timeout the container is killed, again each second for up to 5 minutes while the runtime rejects the kill. Its client then has 10 s to pass on what the container wrote, longer while a line is held, before it's killed too and the run fails. A client still running at 5 minutes is killed with a warning that names the container it may leave.
 
-Stopping a container extractor has the same limit. A managed Vector container is killed after 12 s and given up on at 18 s. A hung client can't keep a reload from starting the replacement.
+Stopping a container extractor has the same limit. A managed Vector container is stopped with 10 s to exit. The fetcher kills it if it's still up after 12 s and gives up at 18 s. A hung client can't keep a reload from starting the replacement.
 
 ## Profile, container or Vector
 

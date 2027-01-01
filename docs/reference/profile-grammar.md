@@ -457,8 +457,6 @@ parameters where this grammar signs the query, which nothing in the grammar can
 say, so `duo_v2` paired with a unit that POSTs is rejected at load rather than
 signing every request over a string the provider will not recompute.
 
-`integration_key` is read as `key_id`.
-
 Written out in full, `duo_v5` is:
 
 ```yaml

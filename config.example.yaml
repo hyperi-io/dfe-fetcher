@@ -73,9 +73,9 @@ sources:
       #   config:
       #     max_results: 100   # per-page, max 100
     topic: "aws"
-    # filter: 'eventName != "ConsoleLogin"'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'eventName != "ConsoleLogin"'  # hot-reloaded, only rows where it is true are sent
     #
-    # Multi-endpoint (GA 2.2): ONE type per pod, MANY connections. The fields
+    # Multi-endpoint: ONE type per pod, MANY connections. The fields
     # above (region/credentials) define a single implicit connection. To poll
     # several accounts of the SAME type from this one pod, list them under
     # `connections` instead -- `services`, `topic`, and `filter` above are
@@ -120,7 +120,7 @@ sources:
       #       | where EventID == 4625
       #       | project TimeGenerated, Account, IpAddress, FailureReason
     topic: "azure"
-    # filter: 'level == "Critical" || level == "Error"'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'level == "Critical" || level == "Error"'  # hot-reloaded
 
   m365:
     enabled: false
@@ -143,7 +143,7 @@ sources:
       # Microsoft Graph security/alerts_v2 (requires SecurityAlert.Read.All).
       - name: alerts
     topic: "m365"
-    # filter: 'Workload != "Exchange"'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'Workload != "Exchange"'  # hot-reloaded
 
   github:
     enabled: false
@@ -161,7 +161,7 @@ sources:
         config:
           include: "all"        # all | web | git
     topic: "github"
-    # filter: 'action != "git.clone"'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'action != "git.clone"'  # hot-reloaded
 
   okta:
     enabled: false
@@ -177,7 +177,7 @@ sources:
         #   filter: 'eventType eq "user.session.start"'   # OData filter
         #   limit: 100                                    # per-page, max 1000
     topic: "okta"
-    # filter: 'eventType != "user.session.access_token"'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'eventType != "user.session.access_token"'  # hot-reloaded
 
   cloudflare:
     enabled: false
@@ -192,7 +192,7 @@ sources:
         #   action_type: "login"             # filter by action category
         #   per_page: 100                    # default 100, max 1000
     topic: "cloudflare"
-    # filter: 'action.type != "view"'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'action.type != "view"'  # hot-reloaded
 
   onepassword:
     enabled: false
@@ -228,7 +228,7 @@ sources:
         #   limit: 100                 # query page size, max 1000
         #   filter: "severity:>=70"    # extra Falcon Query Language clause
     topic: "crowdstrike"
-    # filter: 'severity >= 70'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'severity >= 70'  # hot-reloaded
 
   slack:
     enabled: false
@@ -245,7 +245,7 @@ sources:
         #   entity: "W123AB456"           # ID of the user, channel, file, app or workspace acted on
         #   limit: 200                    # per-page, max 1000
     topic: "slack"
-    # filter: 'action != "user_login"'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'action != "user_login"'  # hot-reloaded
 
   bitwarden:
     enabled: false
@@ -259,7 +259,7 @@ sources:
     services:
       - name: events
     topic: "bitwarden"
-    # filter: 'type < 1500'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'type < 1500'  # hot-reloaded
 
   duo:
     enabled: false
@@ -274,7 +274,7 @@ sources:
         # config:
         #   limit: 100                # per-page, max 1000
     topic: "duo"
-    # filter: 'result == "FRAUD"'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'result == "FRAUD"'  # hot-reloaded
 
   # ---------------------------------------------------------------------------
   # Public-registry supply-chain audit (no auth required, free public APIs).
@@ -289,7 +289,7 @@ sources:
     #   - "hyperi-ci"
     # api_url_override: "https://pypi.org"  # default
     topic: "pypi"
-    # filter: 'info.yanked != false'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'info.yanked != false'  # hot-reloaded
 
   crates_io:
     enabled: false
@@ -299,7 +299,7 @@ sources:
     #   - "dfe-fetcher"
     # api_url_override: "https://crates.io"  # default
     topic: "crates_io"
-    # filter: 'yanked == true'  # yanked versions, drops the crate rows too. A filtered record is gone, and so is one without the field
+    # filter: 'yanked == true'  # yanked versions, drops the crate rows too
 
   go_modules:
     enabled: false
@@ -307,7 +307,7 @@ sources:
     #   - "github.com/hyperi-io/some-go-tool"
     # api_url_override: "https://proxy.golang.org"  # default
     topic: "go_modules"
-    # filter: 'versions.size() > 0'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'versions.size() > 0'  # hot-reloaded
 
   # ---------------------------------------------------------------------------
   # Google Workspace Reports API
@@ -342,7 +342,7 @@ sources:
       #   config:
       #     event_name: "call_ended"
     topic: "google_workspace"
-    # filter: 'id.applicationName == "login"'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'id.applicationName == "login"'  # hot-reloaded
 
   # ---------------------------------------------------------------------------
   # GCP Pub/Sub pull
@@ -367,7 +367,7 @@ sources:
       #   max_messages: 1000           # default; REST cap is 1000
       #   return_immediately: true     # default; single-shot per tick
     topic: "gcp_pubsub"
-    # filter: '_dfe_fetcher_pubsub.subscription.contains("audit")'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: '_dfe_fetcher_pubsub.subscription.contains("audit")'  # hot-reloaded
 
   # ---------------------------------------------------------------------------
   # Object-store source (S3 and S3-compatible stores)
@@ -382,7 +382,7 @@ sources:
   object_store:
     enabled: false
     topic: "object_store"
-    # filter: '_dfe_fetcher_object.bucket == "aws-waf-logs-example"'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: '_dfe_fetcher_object.bucket == "aws-waf-logs-example"'  # hot-reloaded
     backends: []
       # --- S3 example ---
       # - provider: s3
@@ -481,7 +481,7 @@ sources:
       - name: scc
       - name: cloud_logging
     topic: "gcp"
-    # filter: 'severity != "INFO"'  # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'severity != "INFO"'  # hot-reloaded
 
   # ---------------------------------------------------------------------------
   # Declarative REST sources (the source framework)
@@ -527,7 +527,7 @@ sources:
       topic: "runzero"                  # stores land on runzero-assets, runzero-services, ...
       # topic_per_dump_unit: false      # stores land on runzero instead, sharing its table
       interval_secs: 3600
-      # filter: 'record.alive == true'  # CEL over the enveloped row; hot-reloaded. A filtered record is gone, and so is one without the field
+      # filter: 'record.alive == true'  # CEL over the enveloped row; hot-reloaded
       # autoparse: { enabled: true }    # parse a `lines` or `ndjson` unit's lines a format detects into their fields
       auth:
         mode: bearer

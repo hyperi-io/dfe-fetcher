@@ -161,7 +161,7 @@ sources:
         config:
           event_name: "call_ended"   # optional single-event filter
     topic: "google_workspace"
-    # filter: 'id.applicationName == "login"'   # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'id.applicationName == "login"'   # hot-reloaded
 ```
 
 `customer_id` defaults to `my_customer`, which resolves to the tenant the

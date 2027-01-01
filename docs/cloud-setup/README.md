@@ -72,4 +72,4 @@ extraEnvFrom:
       name: fetcher-credentials
 ```
 
-An empty value counts as unset.
+An empty value counts as unset, so a blank Secret key never stands in for a credential.

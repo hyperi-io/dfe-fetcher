@@ -13,14 +13,13 @@ the mechanism (a pager, a signer, a lookback), plus tests, fixtures and the
 shipped profiles that name provider fields as data. A hit anywhere else is a
 provider mechanism written twice. The dependency gates check that the core
 crate pulls no sibling crate and that no shape crate depends on the app, and
-the budget gate counts the Rust lines of every hook against its cap.
+the budget gate counts the Rust lines of each hook and shape in `BUDGETS`
+against its cap.
 
 Usage: `scripts/generics-gates.sh` from anywhere inside the repo; exit 0 when
 every gate holds, 1 when one does not, 2 when git or cargo is missing. The
 integration test `generics_gates` runs the same script, so the gates run in CI.
 """
-
-from __future__ import annotations
 
 import fnmatch
 import re
