@@ -19,7 +19,7 @@ use super::{Config, ENV_PREFIX, KafkaTlsConfig};
 use crate::error::{Error, Result};
 
 /// The top-level keys scalo reads from the file and `Config` has no field for.
-/// scalo publishes no such list, so a section it gains is added here.
+/// A section scalo gains is added here.
 const SCALO_KEYS: &[&str] = &[
     "app_env",
     "deployment",
@@ -33,6 +33,7 @@ const SCALO_KEYS: &[&str] = &[
     "log_level",
     "logger",
     "memory",
+    "open_files",
     "otel_tracing",
     "parse",
     "secrets",
