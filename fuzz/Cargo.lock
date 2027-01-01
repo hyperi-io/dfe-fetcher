@@ -50,6 +50,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -811,7 +812,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dec64a10a1f3012c9950a1759c99e09444a61087441a9b1ced0039c21365f859"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.2",
+ "cpufeatures 0.2.17",
  "proptest",
  "serde_core",
 ]
@@ -1477,7 +1478,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1838,9 +1839,9 @@ dependencies = [
 
 [[package]]
 name = "grippo"
-version = "0.5.12"
+version = "0.5.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdb94b8b431323591461207fb2a9267888a72e981b437feffbba8825713bf057"
+checksum = "498a1a80214bf53fd503b08efc3c19f0118fc9b386f5e43118abbc78d1fc3fc2"
 dependencies = [
  "ahash",
  "aho-corasick",
@@ -3794,7 +3795,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4463,7 +4464,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4521,7 +4522,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4556,9 +4557,9 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "scalo"
-version = "2.15.1"
+version = "2.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94a762e0d877991e5943311765ffe4308d0c0d9a30d11bafe1b6009bade969b7"
+checksum = "03e0f1b73e0e833136914f98adedb774aa41dc1001b3ac544d31eb8a14e8ec21"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -4581,6 +4582,7 @@ dependencies = [
  "grippo",
  "hkdf",
  "http",
+ "http-body-util",
  "httpdate",
  "hyper",
  "hyper-rustls",
@@ -4628,7 +4630,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
- "tokio-stream",
  "tokio-util",
  "tonic",
  "tonic-prost",
@@ -5249,10 +5250,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

@@ -7028,7 +7028,9 @@ kafka:
              update_interval_secs: 5\n\
              logger:\n  level: info\nmemory: {}\nversion_check:\n  enabled: false\n\
              kafka:\n  tls:\n    enabled: true\n    trust: platform\n\
-             dlq:\n  file:\n    max_files: 3\n    rotation: daily\n",
+             dlq:\n  file:\n    max_files: 3\n    rotation: daily\n\
+             health:\n  report_only: [\"transport:kafka\"]\n\
+             open_files:\n  raise_limit: false\n",
         )
         .unwrap();
         with_env(&[], || {

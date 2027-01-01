@@ -834,12 +834,9 @@ impl PipelineState {
         true
     }
 
-    /// What `/readyz` answers: memory pressure, NOT output health.
-    ///
-    /// Every replica shares the output, so failing the probe on it fails them
-    /// all at once -- and an unready pod blocks a Deployment rollout, so an
-    /// output outage during a rollout stalls it indefinitely. Stalling the
-    /// fetch loop is [`Self::is_ready`]'s job and stays where it is.
+    /// The fetcher's own part of `/readyz`: memory pressure. scalo adds the
+    /// components in its health registry, so `/readyz` is also 503 while
+    /// `transport:kafka` is unhealthy, as it is until a broker answers.
     pub fn probe_ready(&self) -> bool {
         !self.memory_guard.under_pressure()
     }
@@ -1065,7 +1062,8 @@ impl PipelineState {
                 }
             } else {
                 entries.push(entry);
-                held.push(letter);
+                // The entry has the payload, so none stays here while the write is confirmed.
+                held.push((letter.topic, letter.reason));
             }
         }
         if entries.is_empty() {
@@ -1085,13 +1083,13 @@ impl PipelineState {
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             static DLQ_SAMPLES: AtomicU64 = AtomicU64::new(0);
-            for letter in &letters {
+            for (topic, reason) in &letters {
                 self.metrics.inc_messages_dlq();
-                security::record_dlq("transport_failure", &letter.reason, Some(&letter.topic));
+                security::record_dlq("transport_failure", reason, Some(topic));
                 if scalo::logger::log_sampled(&DLQ_SAMPLES, 100) {
                     warn!(
-                        topic = %letter.topic,
-                        reason = %letter.reason,
+                        topic = %topic,
+                        reason = %reason,
                         total = DLQ_SAMPLES.load(Ordering::Relaxed),
                         "Message routed to DLQ after transport failure (sampled 1/100)"
                     );
@@ -2150,6 +2148,17 @@ mod tests {
         let lines = std::fs::read_to_string(dir.path().join("dfe-fetcher/dlq.ndjson"))
             .expect("the DLQ file");
         assert_eq!(lines.lines().count(), 2, "on disk before the call returned");
+
+        let payload = Bytes::from(r#"{"id":5}"#.to_owned());
+        let mut owned = letter(5);
+        owned.payload = payload.clone();
+        let mut write = std::pin::pin!(state.dead_letter(vec![owned]));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        assert!(payload.is_unique(), "the payload is held beside its entry");
+        assert_eq!(
+            write.await.expect("held"),
+            DeadLettered::Held { dropped: 0 }
+        );
 
         // The service directory replaced by a file: the next write is refused.
         std::fs::remove_dir_all(dir.path().join("dfe-fetcher")).unwrap();
