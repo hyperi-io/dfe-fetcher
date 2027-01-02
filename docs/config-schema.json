@@ -9623,7 +9623,7 @@
           "default": 16777216
         },
         "max_batch_records": {
-          "description": "Records and headers one `RouteBatch` may hold, a header counting as\none. The receiver refuses a message past it with `OutOfRange`\nbefore decoding it, and the sender splits a block to stay within it.\nA Vector push counts its events, log fields, map entries, list items\nand metric tags against it the same way.\nEvery gRPC receiver in a process decodes with the lowest set. `0` is\nno limit. Default 1,000,000, about 100 MiB decoded.",
+          "description": "Records and headers one `RouteBatch` may hold, a header counting as\none. The receiver refuses a message past it with `OutOfRange`\nbefore decoding it, and the sender splits a block to stay within it.\nA Vector push counts its events, log fields, map entries, list items\nand metric tags against it the same way.\nEach receiver has its own limit. `0` is no limit. Default 1,000,000, up\nto about 200 MiB decoded for a `RouteBatch` and more for a Vector push.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,

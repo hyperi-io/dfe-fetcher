@@ -312,8 +312,8 @@ impl OutputManager {
                 Error::Config("grpc config required when output.type includes grpc".into())
             })?;
 
-            let transport = GrpcTransport::new(grpc_config)
-                .await
+            let transport = GrpcTransport::builder(grpc_config)
+                .start_sender()
                 .map_err(|e| Error::Transport(format!("grpc init failed: {e}")))?;
 
             info!("gRPC output transport initialised");
