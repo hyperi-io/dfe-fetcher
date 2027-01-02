@@ -118,7 +118,7 @@ sources:
         #   entity: "W123AB456"    # optional: ID of the user, channel, file, app or workspace acted on
         #   limit: 200             # per-page, default 200, max 1000
     topic: "slack"
-    # filter: 'action != "user_login"'   # optional, hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'action != "user_login"'   # optional, hot-reloaded
 ```
 
 As environment variables, over a config file that lists the service. A source with none listed fetches nothing.

@@ -122,7 +122,7 @@ sources:
         # config:
         #   limit: 100   # per-page size, max 1000
     topic: "duo"
-    # filter: 'result == "FRAUD"'  # hot-reloaded CEL expression. A filtered record is gone, and so is one without the field
+    # filter: 'result == "FRAUD"'  # hot-reloaded CEL expression
 ```
 
 As environment variables, over a config file that lists the services. A source with none listed fetches nothing.

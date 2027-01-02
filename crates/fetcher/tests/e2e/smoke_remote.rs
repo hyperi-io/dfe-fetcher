@@ -19,8 +19,7 @@
 //!
 //! Credentials are read from the environment, or from `.env-cloud`
 //! (canonical) with a fallback to `.env`.
-//! Each test panics with a clear message if its required env vars are
-//! missing -- no more silent skips that pretend to pass.
+//! A test whose required env vars are missing panics, naming them.
 //!
 //! ## Credential reuse
 //!
@@ -31,10 +30,8 @@
 //!
 //! ## Per-service isolation
 //!
-//! Each test exercises ONE service (`Source::fetch` aggregates across all
-//! configured services and swallows errors, which previously masked broken
-//! services as "passing"). Coverage is per-service so a regression in one
-//! surface fails its own test.
+//! Each test reads one unit off a shape, as the driver does, so a failure
+//! fails the test of that service alone.
 
 use std::collections::HashMap;
 

@@ -204,7 +204,7 @@ sources:
             | where EventID == 4625
             | project TimeGenerated, Account, IpAddress, FailureReason
     topic: "azure"
-    # filter: 'level == "Critical" || level == "Error"'   # CEL, hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'level == "Critical" || level == "Error"'   # CEL, hot-reloaded
 ```
 
 Notes: `sentinel` falls back to `default` for `resource_group` /
@@ -285,7 +285,7 @@ agreement.
 
 - Microsoft Graph permissions reference (AuditLog.Read.All): <https://learn.microsoft.com/en-us/graph/permissions-reference>
 - Microsoft Entra audit logs API overview: <https://learn.microsoft.com/en-us/graph/api/resources/azure-ad-auditlog-overview?view=graph-rest-1.0>
-- List provisioningObjectSummary (v1.0): <https://learn.microsoft.com/en-us/graph/api/provisioningobjectsummary-list?view=graph-rest-1.0>
+- List provisioningObjectSummary: <https://learn.microsoft.com/en-us/graph/api/provisioningobjectsummary-list?view=graph-rest-1.0>
 - Defender for Cloud Alerts - List (the `api-version` the profile sends is in `azure.yaml`): <https://learn.microsoft.com/en-us/rest/api/defenderforcloud/alerts/list>
 - Azure built-in roles for Security (Reader / Security Reader): <https://learn.microsoft.com/en-us/azure/role-based-access-control/built-in-roles/security>
 - Azure built-in roles for Monitor (Log Analytics Reader): <https://learn.microsoft.com/en-us/azure/role-based-access-control/built-in-roles/monitor>

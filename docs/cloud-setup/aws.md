@@ -267,7 +267,7 @@ sources:
         config:
           max_results: 100                       # per page, max 100
     topic: "aws"
-    # filter: 'eventName != "ConsoleLogin"'      # CEL, hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'eventName != "ConsoleLogin"'      # CEL, hot-reloaded
     # connections:                               # several accounts from one block
     #   - id: aws-acct-123
     #     region: us-east-1

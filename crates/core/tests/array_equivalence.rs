@@ -1,6 +1,6 @@
 // Project:   dfe-fetcher
 // File:      crates/core/tests/array_equivalence.rs
-// Purpose:   The JSON array framer against the pre-swap framer on cases and generated bodies
+// Purpose:   The JSON array framer against a reference framer on cases and generated bodies
 // Language:  Rust
 //
 // License:   BUSL-1.1
@@ -12,9 +12,9 @@ use bytes::Bytes;
 use dfe_fetcher_core::frame::{ArrayFramer, Framer, split_array};
 use serde_json::Value;
 
-/// The pre-swap array framer, kept as the oracle for these tests.
-#[allow(dead_code, reason = "kept as it shipped, accessors and all")]
-mod pre_swap {
+/// A hand-written array framer, which these tests compare against.
+#[allow(dead_code, reason = "the tests call a part of the reference")]
+mod reference {
     use bytes::{Bytes, BytesMut};
     use dfe_fetcher_core::error::{Error, Result};
     use dfe_fetcher_core::frame::Framer;
@@ -516,20 +516,20 @@ fn valid(bytes: &[u8]) -> bool {
 }
 
 /// 8,192 generated arrays cut into random blocks: on JSON `serde_json` reads,
-/// every element and every failure as before, streamed and as a page. On
-/// anything else, every array the pre-swap framer refused is refused too,
+/// every element and every failure the reference gives, streamed and as a page. On
+/// anything else, every array the reference framer refuses is refused too,
 /// and the rest differ only where it handed on an element that is not JSON.
 #[test]
-fn arrays_match_the_pre_swap_framer_on_generated_bodies() {
+fn arrays_match_the_reference_framer_on_generated_bodies() {
     let mut r = Rng(0xdead_beef_cafe_f00d);
     let mut refused_garbage = 0;
     for case in 0..8_192 {
         let body = array_body(&mut r);
         let parts = chunks(&mut r, &body);
-        let old = run(&mut pre_swap::ArrayFramer::default(), &parts);
+        let old = run(&mut reference::ArrayFramer::default(), &parts);
         let new = run(&mut ArrayFramer::default(), &parts);
         let page = Bytes::from(body.clone());
-        let old_page = pre_swap::split_array(&page, 0, page.len()).ok();
+        let old_page = reference::split_array(&page, 0, page.len()).ok();
         let new_page = split_array(&page, 0, page.len()).ok();
         let shown = String::from_utf8_lossy(&body).into_owned();
         if valid(&body) {
@@ -558,9 +558,9 @@ fn arrays_match_the_pre_swap_framer_on_generated_bodies() {
     );
 }
 
-/// The cases the framer tests pin, against the pre-swap framer.
+/// The cases the framer tests pin, against the reference framer.
 #[test]
-fn named_cases_match_the_pre_swap_framers() {
+fn named_cases_match_the_reference_framers() {
     let arrays: [&[&[u8]]; 7] = [
         &[b"[{\"a\":1},", b" {\"a\":", b"2}]"],
         &[b"[", b"]"],
@@ -574,7 +574,7 @@ fn named_cases_match_the_pre_swap_framers() {
         let parts: Vec<Bytes> = parts.iter().map(|p| Bytes::copy_from_slice(p)).collect();
         assert_eq!(
             run(&mut ArrayFramer::default(), &parts),
-            run(&mut pre_swap::ArrayFramer::default(), &parts)
+            run(&mut reference::ArrayFramer::default(), &parts)
         );
     }
 }

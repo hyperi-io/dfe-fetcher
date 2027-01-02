@@ -126,7 +126,7 @@ The fetcher is built without the AWS Secrets Manager resolver. An `aws:` spec fa
 
 The default `profile` is `cnsa2`. While the client trusts only the stock OS roots and names no exception, it takes the `public-rest` exception (`signatures: public_pki`, `groups: x25519`), because public APIs serve RSA or P-256 chains and some offer only X25519 key exchange. A server that offers only P-256 key exchange needs your own exception with `signatures: public_pki` and `groups: [x25519, secp256r1]`. scalo logs the exception at startup. Neither `public-web` nor `cnsa2-strict` takes a default exception.
 
-A private CA drops that default, because the client then reaches a private endpoint too. That is `ca_paths`, or `SSL_CERT_FILE` or `SSL_CERT_DIR` replacing the OS roots. A config whose sources still reach public APIs names the exception itself, as below. `trust: bundle` trusts the files alone, which breaks every public API the sources reach.
+A private CA drops that default, because the client then reaches a private endpoint too. That is `ca_paths`, or `SSL_CERT_FILE` or `SSL_CERT_DIR` replacing the OS roots. Where only a variable drops it, the fetcher logs `TLS default exception not applied` at info, naming the variable. A config whose sources still reach public APIs names the exception itself, as below. `trust: bundle` trusts the files alone, which breaks every public API the sources reach.
 
 ```yaml
 rest_client:
@@ -201,6 +201,10 @@ extraVolumeMounts:
 ## Kafka in production
 
 In production (`APP_ENV=production`) a `plaintext` or `sasl_plaintext` producer stops startup unless `kafka.allow_insecure_transport` is `true` (default `false`, flat env `DFE_FETCHER_KAFKA_ALLOW_INSECURE_TRANSPORT`), for in-cluster traffic a mesh already encrypts. `output.kafka` is scalo's own Kafka section and takes the same key when it replaces `kafka`. SASL PLAIN needs TLS in every environment.
+
+## Source filters
+
+A source's `filter` is a CEL expression, and only rows where it is true are sent. A filtered record is gone, and so is one without the field.
 
 ## What reloads
 

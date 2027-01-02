@@ -95,7 +95,7 @@ sources:
       - "hyperi-ci"
     # api_url_override: "https://pypi.org"   # default
     topic: "pypi"
-    # filter: 'info.yanked != false'         # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'info.yanked != false'         # hot-reloaded
 
   crates_io:
     enabled: true
@@ -103,7 +103,7 @@ sources:
       - "scalo"
     # api_url_override: "https://crates.io"   # default
     topic: "crates_io"
-    # filter: 'yanked == true'                # yanked versions, drops the crate rows too. A filtered record is gone, and so is one without the field
+    # filter: 'yanked == true'                # yanked versions, drops the crate rows too
 
   go_modules:
     enabled: true
@@ -111,7 +111,7 @@ sources:
       - "github.com/hyperi-io/some-go-tool"
     # api_url_override: "https://proxy.golang.org"  # default
     topic: "go_modules"
-    # filter: 'versions.size() > 0'           # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'versions.size() > 0'           # hot-reloaded
 ```
 
 Field reference (identical fields across all three):

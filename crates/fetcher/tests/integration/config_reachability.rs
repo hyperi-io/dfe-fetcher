@@ -8,9 +8,9 @@
 
 //! Config reachability: a setting a deployment can write must reach something.
 //!
-//! Every test here guards a knob that once parsed cleanly and then did nothing --
-//! no error, no warning. The class is worth its own file because the failures
-//! look identical from outside: the process starts, logs a healthy line, and
+//! Every test here guards against a knob that parses cleanly and then does
+//! nothing. The class is worth its own file because such failures look identical
+//! from outside: the process starts, logs a healthy line, and
 //! runs on a value the operator did not set.
 //!
 //! [`every_declared_secret_env_var_reaches_the_config`] walks the deployment
@@ -451,9 +451,8 @@ fn the_kafka_secret_alone_is_a_complete_sasl_block() {
 
 /// An explicit `enabled: false` is never inferred away.
 ///
-/// `enabled` defaults to true when the block exists, so the off switch has to be
-/// the one thing that survives every layer -- otherwise the fix for the chart
-/// would have created the same defect pointing the other way.
+/// `enabled` defaults to true when the block exists, so the off switch has to
+/// survive every layer.
 #[test]
 fn sasl_enabled_false_stays_false() {
     let _guard = ENV_LOCK
@@ -482,8 +481,7 @@ fn sasl_enabled_false_stays_false() {
 
 /// A hand-written block with no `enabled` key means SASL on.
 ///
-/// Writing a `kafka.sasl` block IS the request; before this, that config was a
-/// parse error, so no deployment depends on the other reading.
+/// Writing a `kafka.sasl` block IS the request.
 #[test]
 fn a_sasl_block_without_an_enabled_key_is_on() {
     let _guard = ENV_LOCK

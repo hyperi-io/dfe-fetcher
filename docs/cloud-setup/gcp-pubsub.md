@@ -160,7 +160,7 @@ sources:
         max_messages: 1000          # default; REST cap is 1000
         return_immediately: true    # default; single-shot per tick
     topic: "gcp_pubsub"
-    # filter: '_dfe_fetcher_pubsub.subscription.contains("audit")'   # hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: '_dfe_fetcher_pubsub.subscription.contains("audit")'   # hot-reloaded
 ```
 
 ### Environment Variables

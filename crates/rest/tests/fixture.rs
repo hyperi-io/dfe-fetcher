@@ -2719,19 +2719,27 @@ async fn a_refused_manifest_item_or_key_list_is_quoted_short() {
     let manifest = format!(
         "{PLAIN}vars: {{ long: \"\" }}\nendpoints:\n  - unit: files\n    path: /manifest/list\n    rows: {{ decoder: json_array }}\n    construct:\n      manifest:\n        item_request: {{ path: \"/manifest/blob/{{{{ item.id }}}}\" }}\n        rows: {{ decoder: json_array }}\n        key: \"{{{{ item.id }}}}\"\n        position: \"{{{{ vars.long }}}}\"\n"
     );
+    let keyset = format!(
+        "{PLAIN}vars: {{ long: \"\" }}\nendpoints:\n  - unit: metadata\n    path: \"/keyed/{{{{ key }}}}\"\n    rows: {{ decoder: document }}\n    construct:\n      keyset:\n        request: {{ method: GET, path: \"/keyed/{{{{ vars.long }}}}\" }}\n        keys_at: /info/name\n"
+    );
     let instance = format!(
         "profile: x\ntopic: t\nauth: {{ mode: none }}\nvars: {{ long: {} }}\n",
-        "y".repeat(100_000)
+        "y".repeat(4_000)
     );
-    let error = fetch(&shape(&fx, &manifest, &instance), "files", None)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("yyyy") && error.len() < 400,
-        "{}",
-        error.len()
-    );
+    for (unit, profile, refusal) in [
+        ("files", manifest, "manifest position"),
+        ("metadata", keyset, "keys_at"),
+    ] {
+        let error = fetch(&shape(&fx, &profile, &instance), unit, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(refusal) && error.contains("yyyy") && error.len() < 400,
+            "{refusal}: {} bytes",
+            error.len()
+        );
+    }
 }
 
 /// A lister unit (the S3 backend): the signed listing walked on its

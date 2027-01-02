@@ -99,7 +99,7 @@ sources:
     services:
       - name: events
     topic: "bitwarden"
-    # filter: 'type < 1500'   # optional, hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'type < 1500'   # optional, hot-reloaded
 ```
 
 As environment variables, over a config file that lists the services. A source with none listed fetches nothing.

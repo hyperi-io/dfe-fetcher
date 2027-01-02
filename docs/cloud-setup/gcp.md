@@ -208,7 +208,7 @@ sources:
         config:
           organization_id: "123456789"
     topic: "gcp"
-    # filter: 'severity != "INFO"'   # CEL, hot-reloaded. A filtered record is gone, and so is one without the field
+    # filter: 'severity != "INFO"'   # CEL, hot-reloaded
 ```
 
 Recognised top-level fields: `enabled`, `project_id`, `service_account_key`,

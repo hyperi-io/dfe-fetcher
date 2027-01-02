@@ -138,7 +138,7 @@ sources:
       enabled: true
       topic: "runzero"                  # stores land on runzero-assets, runzero-services, ...
       interval_secs: 3600
-      # filter: 'record.alive == true'  # CEL over the enveloped row; hot-reloaded. A filtered record is gone, and so is one without the field
+      # filter: 'record.alive == true'  # CEL over the enveloped row; hot-reloaded
       auth:
         mode: bearer
         token: "vault:kv/data/runzero/self_hosted:export_token"   # the organisation's export token

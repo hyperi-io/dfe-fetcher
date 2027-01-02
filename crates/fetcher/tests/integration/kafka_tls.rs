@@ -25,17 +25,31 @@ use crate::common;
 /// How long one record may take to come back.
 const ROUND_TRIP_WITHIN: Duration = Duration::from_secs(60);
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_kafka_output_trusts_a_named_ca_and_one_from_ssl_cert_file() {
+#[test]
+fn the_kafka_output_trusts_a_named_ca_and_one_from_ssl_cert_file() {
     if !require_docker() {
         return;
     }
     // scalo refuses a Kafka TLS client without the OpenSSL floor file the image names.
-    let floor = tempfile::TempDir::new().expect("tempdir");
-    // nextest runs one process per test, so the variable leaks nowhere.
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let roots = dir.path().join("roots.crt");
+    // SAFETY: no other thread reads the environment until the runtime below starts.
     unsafe {
-        std::env::set_var("OPENSSL_CONF", floor.path().join("openssl.cnf"));
+        std::env::set_var("OPENSSL_CONF", dir.path().join("openssl.cnf"));
+        std::env::set_var("SSL_CERT_FILE", &roots);
+        std::env::remove_var("SSL_CERT_DIR");
     }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(round_trips(&roots));
+}
+
+/// One record over each client, with the broker's CA written to `roots` for the
+/// client that names none.
+async fn round_trips(roots: &std::path::Path) {
     let broker = match TlsBroker::start(&common::SUITE, scalo::test_name!()).await {
         Ok(broker) => broker,
         Err(e) => {
@@ -68,11 +82,7 @@ async fn the_kafka_output_trusts_a_named_ca_and_one_from_ssl_cert_file() {
         ("ssl-cert-file", scalo::tls::ClientTlsConfig::default()),
     ] {
         if client.ca_paths.is_empty() {
-            // nextest runs one process per test, so the variable leaks nowhere.
-            unsafe {
-                std::env::set_var("SSL_CERT_FILE", &ca);
-                std::env::remove_var("SSL_CERT_DIR");
-            }
+            std::fs::copy(&ca, roots).expect("the CA as the OS roots");
         }
         let topic = format!("tls-{case}");
         admin

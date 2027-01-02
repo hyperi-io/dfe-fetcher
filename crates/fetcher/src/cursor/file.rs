@@ -18,16 +18,13 @@
 //! `-- prod-aws.aws-acct-456.cursor.json
 //! ```
 //!
-//! In-memory cache serves reads of a loaded key without file I/O. A key not in
-//! it is read from its file, so a file that cannot be read is an error and never
-//! a missing cursor, and nothing is written over it. Writes update the
-//! cache then persist the individual file with scalo's `write_durable`,
-//! so a crash leaves the old cursor or the new one, on the blocking pool, one
-//! write per key at a time, each writing the key's newest cached value so
-//! the file never ends on an older one. If the directory is not
-//! writable, the store operates in
-//! degraded mode -- cache works for the current process but state is
-//! lost on restart.
+//! A key in the in-memory cache is read without file I/O. Any other key is read
+//! from its file, so a file that cannot be read is an error and never a missing
+//! cursor, and nothing is written over it. A write persists the file with
+//! scalo's `write_durable` on the blocking pool, one write per key at a time in
+//! call order, and caches the value only once the file holds it. If the
+//! directory is not writable, the store operates in degraded mode -- the cache
+//! works for the current process but state is lost on restart.
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read as _};
@@ -58,7 +55,7 @@ type Writer = Arc<tokio::sync::Mutex<bool>>;
 /// File-based cursor store -- one `.cursor.json` file per key in a directory.
 pub struct FileCursorStore {
     directory: PathBuf,
-    cache: RwLock<HashMap<String, CursorValue>>,
+    cache: Arc<RwLock<HashMap<String, CursorValue>>>,
     /// One disk write per key at a time, held until the blocking write ends.
     writers: parking_lot::Mutex<HashMap<String, Writer>>,
     /// Reads and writes started and not yet done.
@@ -87,7 +84,7 @@ impl FileCursorStore {
             );
             return Self {
                 directory: dir_path,
-                cache: RwLock::new(HashMap::new()),
+                cache: Arc::default(),
                 writers: parking_lot::Mutex::new(HashMap::new()),
                 pending: Arc::default(),
                 read_only: true,
@@ -146,7 +143,7 @@ impl FileCursorStore {
             .collect();
         Self {
             directory: dir_path,
-            cache: RwLock::new(cache),
+            cache: Arc::new(RwLock::new(cache)),
             writers: parking_lot::Mutex::new(writers),
             pending: Arc::default(),
             read_only,
@@ -186,37 +183,31 @@ impl FileCursorStore {
     }
 
     /// The key's turn to write, once its file is known to hold nothing that
-    /// cannot be read. Otherwise the key leaves the cache, so it goes on reading
-    /// as the error its file is.
+    /// cannot be read.
     async fn turn(&self, normalised_key: &str) -> Result<tokio::sync::OwnedMutexGuard<bool>> {
         let mut turn = self.writer(normalised_key).lock_owned().await;
         if !*turn {
-            if let Err(e) = self.read_one(normalised_key).await {
-                self.cache.write().remove(normalised_key);
-                return Err(e);
-            }
+            self.read_one(normalised_key).await?;
             *turn = true;
         }
         Ok(turn)
     }
 
-    /// Persist the key's newest cached value atomically and durably on the
-    /// blocking pool, so a crash leaves either the old cursor or the new one
-    /// and never an empty file that reads as a cold start.
+    /// Write `value` to the key's file atomically and durably on the blocking
+    /// pool, so a crash leaves either the old cursor or the new one and never an
+    /// empty file that reads as a cold start, then cache it.
     ///
-    /// `turn` moves into the blocking task, so a caller that is cancelled
-    /// mid-write still leaves the next writer waiting for this one.
+    /// `turn` and a pending count move into the blocking task, so a caller that
+    /// is cancelled mid-write still leaves the write counted and the next waiting.
     async fn persist_one(
         &self,
-        normalised_key: &str,
+        normalised_key: String,
+        value: CursorValue,
         turn: tokio::sync::OwnedMutexGuard<bool>,
     ) -> Result<()> {
-        let Some(value) = self.cache.read().get(normalised_key).cloned() else {
-            return Ok(());
-        };
         let json = serde_json::to_string_pretty(&value)
             .map_err(|e| Error::Cursor(format!("failed to serialise cursor: {e}")))?;
-        let path = self.cursor_path(normalised_key);
+        let path = self.cursor_path(&normalised_key);
         if json.len() as u64 > MAX_CURSOR_FILE_BYTES {
             return Err(Error::Cursor(format!(
                 "cursor '{}' not written: {} bytes is larger than the {MAX_CURSOR_FILE_BYTES} \
@@ -225,24 +216,31 @@ impl FileCursorStore {
                 json.len()
             )));
         }
+        let cache = Arc::clone(&self.cache);
+        let pending = Pending::start(&self.pending);
         tokio::task::spawn_blocking(move || {
-            let _turn = turn;
+            let _held = (turn, pending);
             scalo::io::write_durable(&path, json.as_bytes()).map_err(|e| {
                 Error::Cursor(format!("failed to write cursor '{}': {e}", path.display()))
-            })
+            })?;
+            cache.write().insert(normalised_key, value);
+            Ok(())
         })
         .await
         .map_err(|e| Error::Cursor(format!("cursor write task failed: {e}")))?
     }
 
-    /// Remove a cursor file from disk on the blocking pool, under the key's
-    /// write lock so a write in flight cannot put it back after.
+    /// Remove a key's cursor file on the blocking pool and then its cached value,
+    /// under the key's write lock so a write in flight cannot put either back.
     async fn remove_file(&self, normalised_key: &str) {
         let turn = self.writer(normalised_key).lock_owned().await;
         let path = self.cursor_path(normalised_key);
+        let (cache, key) = (Arc::clone(&self.cache), normalised_key.to_owned());
         let removed = tokio::task::spawn_blocking(move || {
             let _turn = turn;
-            std::fs::remove_file(&path).map_err(|e| (path, e))
+            let removed = std::fs::remove_file(&path);
+            cache.write().remove(&key);
+            removed.map_err(|e| (path, e))
         })
         .await;
         match removed {
@@ -330,12 +328,8 @@ impl CursorStore for FileCursorStore {
     fn set<'a>(&'a self, key: &'a str, value: &'a CursorValue) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let normalised = normalize_cursor_key(key);
+            // Held until the caller resumes, not only until the disk write ends.
             let _pending = Pending::start(&self.pending);
-
-            {
-                let mut cache = self.cache.write();
-                cache.insert(normalised.clone(), value.clone());
-            }
             let turn = self.turn(&normalised).await?;
 
             if self.read_only {
@@ -347,10 +341,12 @@ impl CursorStore for FileCursorStore {
                          (logged at most once a minute)"
                     );
                 }
+                self.cache.write().insert(normalised, value.clone());
                 return Ok(());
             }
 
-            self.persist_one(&normalised, turn).await?;
+            self.persist_one(normalised.clone(), value.clone(), turn)
+                .await?;
             debug!(
                 key = normalised,
                 path = %self.cursor_path(&normalised).display(),
@@ -364,12 +360,9 @@ impl CursorStore for FileCursorStore {
         Box::pin(async move {
             let normalised = normalize_cursor_key(key);
 
-            {
-                let mut cache = self.cache.write();
-                cache.remove(&normalised);
-            }
-
-            if !self.read_only {
+            if self.read_only {
+                self.cache.write().remove(&normalised);
+            } else {
                 self.remove_file(&normalised).await;
             }
 
@@ -565,6 +558,56 @@ mod tests {
         cursor.api_cursor = Some("x".repeat(usize::try_from(MAX_CURSOR_FILE_BYTES).unwrap()));
         store.set("inst.big", &cursor).await.unwrap_err();
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// A write that fails or is cancelled leaves the key reading as its file,
+    /// and the next write lands.
+    #[tokio::test]
+    async fn a_write_that_does_not_land_leaves_the_stored_cursor() {
+        use futures::FutureExt as _;
+
+        enum Stop {
+            TooLarge,
+            RenameFails,
+            Cancelled,
+        }
+        let key = "inst.stays";
+        for stop in [Stop::TooLarge, Stop::RenameFails, Stop::Cancelled] {
+            let tmp = TempDir::new().unwrap();
+            let store = FileCursorStore::new(tmp.path().to_str().unwrap());
+            let path = tmp.path().join("inst.stays.cursor.json");
+            let stored = make_cursor(key);
+            store.set(key, &stored).await.unwrap();
+
+            let mut next = stored.clone();
+            next.last_fetch_records += 1;
+            match stop {
+                Stop::TooLarge => {
+                    let mut large = next.clone();
+                    large.api_cursor =
+                        Some("x".repeat(usize::try_from(MAX_CURSOR_FILE_BYTES).unwrap()));
+                    store.set(key, &large).await.unwrap_err();
+                }
+                Stop::RenameFails => {
+                    // A rename onto a directory that holds a file fails.
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::create_dir(&path).unwrap();
+                    std::fs::write(path.join("held"), b"x").unwrap();
+                    store.set(key, &next).await.unwrap_err();
+                    std::fs::remove_dir_all(&path).unwrap();
+                }
+                Stop::Cancelled => {
+                    let turn = store.writer(key).lock_owned().await;
+                    assert!(store.set(key, &next).now_or_never().is_none());
+                    drop(turn);
+                }
+            }
+            assert_eq!(store.get(key).await.unwrap(), Some(stored));
+
+            store.set(key, &next).await.unwrap();
+            assert_eq!(store.get(key).await.unwrap(), Some(next.clone()));
+            assert_eq!(read_cursor_file(&path).unwrap(), Some(next));
+        }
     }
 
     #[tokio::test]
