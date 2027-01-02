@@ -13,8 +13,7 @@
 # of its format with the bucket and prefix as vars (`units.<source_tag>:
 # { endpoint: json_gz, vars: { bucket, prefix } }`), so its records are
 # tagged `<connection>.<source_tag>`. The typed `sources.object_store`
-# block maps onto an instance of this profile at load, so its config
-# surface is unchanged.
+# block maps onto an instance of this profile at load.
 #
 # Every unit is the same flow under a different framing: the bucket is
 # listed with `ListObjectsV2` (path-style, the prefix and up to a thousand

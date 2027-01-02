@@ -231,6 +231,8 @@ pub struct BoundEndpoint {
     /// is the provider's current state and runs once per tick however the
     /// profile chunks the window.
     pub windowed: bool,
+    /// Whether the pages' own request reads `window`.
+    pub pages_windowed: bool,
 }
 
 /// A queue's acknowledgement with its templates compiled.
@@ -802,7 +804,8 @@ fn bind_endpoint(
             )));
         }
     }
-    let windowed = request.references("window")
+    let pages_windowed = request.references("window");
+    let windowed = pages_windowed
         || lookup
             .as_ref()
             .is_some_and(|l| l.request.references("window"));
@@ -850,6 +853,7 @@ fn bind_endpoint(
         queue,
         prelude,
         windowed,
+        pages_windowed,
     })
 }
 

@@ -9,8 +9,7 @@
 # a public registry whose usage policy asks every consumer to identify
 # itself with a contact `User-Agent`. An instance supplies the crates to
 # watch and may point `api_url` at a mirror. The typed `sources.crates_io`
-# block maps onto an instance of this profile at load, so its config surface
-# is unchanged.
+# block maps onto an instance of this profile at load.
 #
 # Two units per crate, every row stamped with the crate it was asked for as
 # `_dfe_fetcher_crate`: `metadata` is the crate's document without its

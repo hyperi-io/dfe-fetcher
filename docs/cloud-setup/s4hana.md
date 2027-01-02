@@ -31,7 +31,7 @@ Read access to the entity set is all it needs. dfe-fetcher sends GET and nothing
 | Path | Credential | Where it is created |
 | --- | --- | --- |
 | Basic | A communication user's name and password | Public cloud: Maintain Communication Users, then a communication system and arrangement ([SAP's guide](https://help.sap.com/doc/6ce62b6bdda340ffbeae3f138c3cb71b/SHIP/en-US/Set_Up_Authentication_for_SAP_S4HANA_Cloud_Extensions.pdf), section 3) |
-| OAuth2 client credentials | A client id and secret | Unconfirmed: `/sap/bc/sec/oauth2/token` (the default) on private cloud and on-premise with the client registered in `SOAUTH2`, `/sap/public/bc/sec/oauth2/token` on a public cloud `-api` host |
+| OAuth2 client credentials | A client id and secret | Unconfirmed, from community posts: `/sap/bc/sec/oauth2/token` (the default) on private cloud and on-premise with the client registered in `SOAUTH2`, `/sap/public/bc/sec/oauth2/token` on a public cloud `-api` host |
 
 Set `vars.token_path` to whatever your system's OAuth details page shows. The exchange posts `grant_type`, `client_id`, `client_secret` and an optional `scope` as a form. Whether your system also wants the client credentials in a Basic header is not confirmed.
 
@@ -76,7 +76,7 @@ Rows land on `<topic>` tagged `<connection>.<unit>`.
 ## Reading a Window
 
 - The filter is `time_field ge <start> and time_field lt <end>`, both bounds cut to the second. `time_type: datetimeoffset` sends `datetimeoffset'2026-11-20T01:00:00Z'` and `datetime` sends `datetime'2026-11-20T01:00:00'`. Both literal forms are from the [OData V2 overview](https://www.odata.org/documentation/odata-version-2-0/overview/).
-- A window ends 5 minutes before now, and each tick reads 5 minutes back from its start. A row that becomes visible within `delay` plus `overlap` of its timestamp (10 minutes by default) is read, and the rows read twice arrive twice. A row that appears later may not be read. Neither 5-minute default is confirmed against a live SAP system. Set your system's own with `window: { delay: 20m, overlap: 20m }` on the instance.
+- A window ends 5 minutes before now, and each tick reads 5 minutes back from its start. A row that becomes visible within `delay` plus `overlap` of its timestamp (10 minutes by default) is read, and the rows read twice arrive twice. A row that appears later may not be read. The 10-minute bound is derived from the scheduler, not tested with a late row. Neither 5-minute default is confirmed against a live SAP system. Set your system's own with `window: { delay: 20m, overlap: 20m }` on the instance.
 - Rows come back ordered by `time_field` then `key_field`. `key_field` has no default and must be unique per row, so rows with equal timestamps page in a fixed order. Without one every tick fails before its first request.
 - A date-only property (an `Edm.DateTime` shown as a date) holds no time of day. Its rows fall in the window that contains midnight, so rows created after that window closed are never read. Use a time-of-day property.
 - A window that runs past 100 pages is read again in halves inside the same tick (down to one second). A one-second window that still runs past 100 pages fails the tick. Delivery is at least once: a window read again after a failed page or the page limit can deliver a row twice. Deduplicate downstream on `key_field` with `time_field`.

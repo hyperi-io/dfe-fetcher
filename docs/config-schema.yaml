@@ -1025,9 +1025,7 @@ $defs:
       publisher_identifier:
         description: |-
           The `PublisherIdentifier` every Management Activity call carries,
-          keying this deployment's OMAP rate budget; the shared default unless
-          set, and an operator who set `M365_PUBLISHER_IDENTIFIER` in the
-          environment must move it here, as the environment is no longer read.
+          keying this deployment's OMAP rate budget (a shared default when unset).
         type:
         - string
         - "null"
@@ -1263,9 +1261,7 @@ $defs:
       Pulls audit-log events from either a GitHub organisation
       (`/orgs/{org}/audit-log`) or a GitHub Enterprise Cloud account
       (`/enterprises/{enterprise}/audit-log`). Set exactly one of `org` or
-      `enterprise` per fetcher instance - scale to multiple by deploying multiple
-      fetcher instances with different configs (per the no-horizontal-scaling rule
-      in CLAUDE.md).
+      `enterprise` per connection, and use `connections` for more than one.
     type: object
     properties:
       enabled:
@@ -7331,7 +7327,7 @@ $defs:
       SASL authentication configuration.
 
       Every field defaults, so the Kafka Secret's env vars are a complete SASL
-      block on their own. Without that, a partial block was a startup parse error.
+      block on their own.
     type: object
     properties:
       enabled:
@@ -9132,8 +9128,9 @@ $defs:
     properties:
       max_record_bytes:
         description: |-
-          A row longer than this becomes an oversize stub. Default sits under
-          librdkafka's 1,000,000-byte `message.max.bytes`.
+          A row longer than this is offered to the dead-letter queue, and a dump
+          row also becomes an oversize stub. Default sits under librdkafka's
+          1,000,000-byte `message.max.bytes`.
         type: integer
         format: uint
         minimum: 0

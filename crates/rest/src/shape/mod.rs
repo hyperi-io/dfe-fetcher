@@ -1358,6 +1358,7 @@ impl<'a> Tick<'a> {
             .filter(|max| self.items_taken >= *max as usize)
         {
             if lookup.item_mark.is_some() && self.endpoint.lister.is_some() {
+                metrics::counter!(metric_names::PAGES_TRUNCATED_TOTAL, "source" => self.shape.bound.connection_id.clone(), "unit" => self.endpoint.unit.name.to_string()).increment(1);
                 self.current = None;
                 self.pending = None;
                 // A later window step would commit a position past the items left.
@@ -1577,7 +1578,12 @@ impl<'a> Tick<'a> {
                 let source = &self.shape.bound.connection_id;
                 let unit = &self.endpoint.unit.name;
                 metrics::counter!(metric_names::PAGES_TRUNCATED_TOTAL, "source" => source.clone(), "unit" => unit.to_string()).increment(1);
-                if self.must_read_every_page() {
+                // A listing that reads no window answers the same pages for any half of it.
+                let unhalved = batch.is_none()
+                    && !self.endpoint.pages_windowed
+                    && !self.endpoint.unit.is_dump()
+                    && self.endpoint.lookup.as_ref().is_some_and(|l| !l.resume);
+                if self.must_read_every_page() && !unhalved {
                     tracing::warn!(
                         source,
                         unit = %unit,
@@ -1727,6 +1733,7 @@ impl<'a> Tick<'a> {
                             continue;
                         }
                         if page.capped {
+                            metrics::counter!(metric_names::PAGES_TRUNCATED_TOTAL, "source" => self.shape.bound.connection_id.clone(), "unit" => self.endpoint.unit.name.to_string()).increment(1);
                             // A later window step would commit a position past
                             // the objects left.
                             self.steps = Vec::new().into_iter();

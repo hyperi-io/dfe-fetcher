@@ -144,11 +144,11 @@ Every record leaves with five reserved fields:
 
 The per-source [CEL](https://cel.dev/) ([spec](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md)) filter runs before these are added, so it can't reference them. A payload that has one keeps its value under `<key>_original`, and the fetcher's value takes the name. The loader routes on `_source` and a record's org is its `_org_id`, so the fetcher's values must be the ones that survive. `<key>_original` is never overwritten: a second collision goes to `<key>_original_<n>`, counting from 2.
 
-A JSON array of objects goes out as one record per element, each stamped. So does a body of several objects, on one line or several, when every one parses. `[]` goes out as nothing.
+A JSON array of objects goes out as one record per element, each with its own stamp. So does a body of several objects, on one line or several, when every one parses. `[]` goes out as nothing.
 
 A stamped object goes out as one line: line breaks between its parts become spaces.
 
-Some payloads can't be stamped and are rejected whole. They're the ones that open as an object or an array of objects and the ones with a line that opens with JSON: a whole object, an array holding one or an array alone on its line. So an object cut short, an object followed by text and a line holding only `[1,2]` are all rejected. The dead letter holds the payload as fetched, cut as in step 4. A single object on one line has only its quotes and braces checked, so the loader rejects one that doesn't parse. One with a reserved field is parsed in full and goes to the DLQ when it's broken.
+Some payloads can't be stamped and are rejected whole, so none of them goes out with a sender's `_org_id`. They're the ones that open as an object or an array of objects and the ones with a line that opens with JSON: a whole object, an array holding one or an array alone on its line. So an object cut short, an object followed by text and a line holding only `[1,2]` are all rejected. The dead letter holds the payload as fetched, cut as in step 4. A single object on one line has only its quotes and braces checked, so the loader rejects one that doesn't parse. One with a reserved field is parsed in full and goes to the DLQ when it's broken.
 
 A scalar, plain text or a binary row that isn't JSON goes out verbatim with no `_org_id`, and the loader rejects it. A log line that opens with a bracketed level, time or pid is plain text.
 

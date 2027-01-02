@@ -19,8 +19,9 @@ which config fields are set:
 
 - **JWT bearer** (recommended): an RS256-signed JWT with claims
   `{iss: client_id, sub: username, aud: login_url, exp: now+5m}`, signed with
-  the app's RSA private key. No secret stored in dfe-fetcher, just the private
-  key. Chosen when `private_key` or `private_key_secret` is set.
+  the app's RSA private key. No client secret is needed, and the fetcher holds
+  the private key once resolved. Chosen when `private_key` or
+  `private_key_secret` is set.
 - **Client credentials**: `client_id` + `client_secret` form post. Chosen when
   a secret is set and no private key is.
 

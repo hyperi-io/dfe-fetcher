@@ -259,7 +259,7 @@ sources:
           # metric_names: ["CPUUtilization"]     # optional; narrows ListMetrics on the API
           # period_secs: 300
           # stat: "Average"
-          # output_format: "json"                # "json" (default) or "otlp"
+          # output_format: "json"                # "json" (default) or "otlp" (binary protobuf, sent unstamped)
       - name: inspector
         config:
           max_results: 100                       # per page, max 100

@@ -300,8 +300,9 @@ impl Snapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct OversizePolicy {
-    /// A row longer than this becomes an oversize stub. Default sits under
-    /// librdkafka's 1,000,000-byte `message.max.bytes`.
+    /// A row longer than this is offered to the dead-letter queue, and a dump
+    /// row also becomes an oversize stub. Default sits under librdkafka's
+    /// 1,000,000-byte `message.max.bytes`.
     pub max_record_bytes: usize,
 }
 

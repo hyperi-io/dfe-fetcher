@@ -278,7 +278,7 @@ impl<'a> UnitStamps<'a> {
 /// What one tick did, a unit at a time.
 #[derive(Debug, Default)]
 pub struct TickOutcome {
-    /// Everything the tick emitted.
+    /// What the units that succeeded emitted.
     pub report: TickReport,
     /// The units whose window was read whole and whose rows are all
     /// acknowledged, so their positions may pass it.

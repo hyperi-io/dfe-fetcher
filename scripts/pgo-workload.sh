@@ -16,9 +16,8 @@
 #
 # Environment variables (all optional):
 #   PGO_WORKLOAD_DURATION_SECS   Duration of load (default 300, floor 60)
-#   PGO_WORKLOAD_KAFKA_IMAGE     Override the Redpanda image (var keeps the
-#                                KAFKA_ prefix because the wire protocol is
-#                                still Kafka; downstream config is unchanged)
+#   PGO_WORKLOAD_KAFKA_IMAGE     Override the Redpanda image, which speaks
+#                                the Kafka wire protocol
 #   PGO_WORKLOAD_KEEP            Set to 1 to skip cleanup (debug)
 #   PGO_DRIVER_PATH              Override pgo-driver binary path
 #   PGO_DRIVER_PAGE_SIZE         Records per mock response (default 500)
@@ -204,8 +203,8 @@ done
 # Why Redpanda, not Apache Kafka: the Kafka JVM needs 1.5-2 GB heap+metaspace
 # and won't co-exist with a PGO-instrumented binary on the 4 GB CI runners
 # (see hyperi-io/dfe-fetcher#28). Redpanda is a single C++/Seastar binary,
-# boots in ~1s, and fits comfortably under a 512 MiB cap. App config is
-# unchanged - same `localhost:19092` broker, same wire protocol.
+# boots in ~1s, and fits comfortably under a 512 MiB cap. The app connects to
+# it on `localhost:19092`.
 #
 # `--mode dev-container` bundles `--overprovisioned --reserve-memory 0M
 # --check=false --unsafe-bypass-fsync` and enables topic auto-create.
@@ -297,7 +296,7 @@ sleep 2
 echo "pgo-workload: driving load for ${DURATION}s (fetcher polls @ 1s on 4 sources)"
 
 # Fetcher is its own load driver -- it polls the mock at the configured
-# intervals. We just sit here for the duration and keep an eye on liveness.
+# intervals. This loop runs for the duration and checks liveness.
 START="$(date +%s)"
 END=$(( START + DURATION ))
 

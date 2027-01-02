@@ -474,21 +474,26 @@ mod tests {
     /// A unit that reads no window starts from the window only when it has no
     /// checkpoint, so its window reaches back over the lookback however recent
     /// its position is, and never starts after that position or after a record
-    /// the last read left behind.
+    /// the last read left behind. A held unit that reads the window stops its
+    /// position there too.
     #[tokio::test(start_paused = true)]
     async fn a_unit_with_no_window_is_always_offered_its_lookback() {
-        for (behind, held, want) in [
-            (0, false, &[(-1, 0)][..]),
-            (10, false, &[(0, 1)]),
-            (10, true, &[(0, 1), (0, 1)]),
+        for (behind, held, windowless, want) in [
+            (0, false, true, &[(-1, 0)][..]),
+            (10, false, true, &[(0, 1)]),
+            (10, true, true, &[(0, 1), (0, 1)]),
+            (10, true, false, &[(0, 1), (0, 1)]),
         ] {
             let from = Utc::now() - Duration::hours(behind);
             let mut source = Source::at(from).await;
-            source.windowless = &["state"];
+            source.windowless = if windowless { &["state"] } else { &[] };
             source.held = held.then_some(from);
             source.run(&["state"], want.len()).await;
             let asked = source.asked("state", from);
-            assert_eq!(asked, want, "{behind} hours behind, held: {held}");
+            assert_eq!(
+                asked, want,
+                "{behind} hours behind, held: {held}, windowless: {windowless}"
+            );
         }
     }
 
@@ -613,7 +618,7 @@ mod tests {
     }
 
     /// Only the units past the oldest one are named, so a source whose units
-    /// move together, or that has one unit, stores the cursor it always did.
+    /// move together, or that has one unit, stores no per-unit positions.
     #[test]
     fn a_cursor_names_only_the_units_past_the_oldest() {
         let now = Utc::now();

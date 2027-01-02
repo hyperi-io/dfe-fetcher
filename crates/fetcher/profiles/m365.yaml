@@ -9,8 +9,7 @@
 # An instance supplies the application for the OAuth2 client-credentials
 # exchange at the tenant's v2.0 token endpoint, its tenant id, and may
 # point the two API hosts and the token endpoint elsewhere. The typed
-# `sources.m365` block maps onto an instance of this profile at load, so
-# its config surface is unchanged.
+# `sources.m365` block maps onto an instance of this profile at load.
 #
 # Two API audiences, one token each: the Office 365 Management Activity
 # API (every OMAP unit) and Microsoft Graph (`alerts`). An OMAP unit is

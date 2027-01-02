@@ -216,7 +216,7 @@ and the unit tests there pin each of these:
   SQL Server and Oracle do not, and take the expanded
   `a > ? OR (a = ? AND b > ?)` with the leading values bound once per
   disjunct. HANA takes the expanded form as well, because ordered comparison of
-  row values is not in the SAP reference pages we read. Values are always bound as parameters (ODBC `?`, ClickHouse
+  row values was not found in the SAP reference pages. Values are always bound as parameters (ODBC `?`, ClickHouse
   `{k<i>:Type}`), never written into the SQL text.
 - The cap. `LIMIT n` everywhere except SQL Server, where
   `OFFSET 0 ROWS FETCH NEXT n ROWS ONLY` is a sub-clause of `ORDER BY` (so
@@ -280,4 +280,4 @@ The integration tests under `crates/fetcher/tests/integration/` run the dump and
 
 SQL Server and Oracle have the same proof, gated on their operator-supplied driver being registered with the host's driver manager: absent the driver the test skips saying so, in CI as well, because the driver is a click-through licence no shared runner has. The dialect each needs is pinned by unit test regardless. CI and the release gate run the PostgreSQL and MariaDB ODBC proofs, where a missing driver fails the test instead of skipping it.
 
-SAP HANA runs by hand against HANA Cloud over TLS, or a HANA Express container over `hdbsql://` or `hdbsqls://`, as the module comment of `crates/fetcher/tests/e2e/hana.rs` sets out. It covers a probe and a rejected wrong password, a tail resumed past rows that tie on the first key, a LOB over its batch cap, a nullable key rejected and a coalesced one accepted, wide rows under a small byte budget, narrow rows followed by wide ones and `SYS.AUDIT_LOG` paged one row at a time on a hashed key, which needs an entry in the log. Neither CI nor the release gate runs the suite. The tail statement, the type mapping and the URL decoding are unit tests.
+SAP HANA runs by hand against HANA Cloud over TLS, or a HANA Express container over `hdbsql://` or `hdbsqls://`, as the module comment of `crates/fetcher/tests/e2e/hana.rs` sets out. It covers a probe and a rejected wrong password, a tail resumed past rows that tie on the first key, a LOB over its batch cap, a nullable key rejected and a coalesced one accepted, wide rows under a small byte budget, narrow rows followed by wide ones and `SYS.AUDIT_LOG` paged one row at a time on a hashed key, which needs an entry in the log. Seven tests have run on HANA Cloud. HANA Express ran only earlier forms of the probe, tail, LOB and audit-log tests, and multi-row resume is proven on the test table alone because the audit log held one row. Neither CI nor the release gate runs the suite. The tail statement, the type mapping and the URL decoding are unit tests.

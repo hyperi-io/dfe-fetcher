@@ -9,9 +9,8 @@
 //! Built-in profile sources.
 //!
 //! The typed SaaS blocks (`sources.github`, `sources.okta`, `sources.slack`,
-//! ...) keep their structs and their `resolved()` connections -- the
-//! operator's config surface is unchanged -- and each resolved connection
-//! becomes one instance of the shipped profile of the same name: the
+//! ...) keep their structs and their `resolved()` connections, and each resolved
+//! connection becomes one instance of the shipped profile of the same name: the
 //! connection id, topic, filter and interval carry over, the credential
 //! becomes the instance's auth mode, and the block's remaining fields become
 //! the `vars` the profile's templates read. Nothing here fetches; the driver
@@ -81,6 +80,15 @@ impl<'a> Knobs<'a> {
     }
 }
 
+/// The `config` settings that take a list of strings.
+const LIST_SETTINGS: [&str; 5] = [
+    "content_types",
+    "event_types",
+    "metric_names",
+    "namespaces",
+    "workflow_status",
+];
+
 /// The settings `service` of `block` reads from its `config` map.
 fn service_settings(block: &str, service: &str) -> &'static [&'static str] {
     match (block, service) {
@@ -110,7 +118,7 @@ fn service_settings(block: &str, service: &str) -> &'static [&'static str] {
     }
 }
 
-/// Refuse a setting in a service's `config` that the service doesn't read,
+/// Refuse a service `config` setting that is unread, or a list setting that is no list of strings,
 /// since the default would run in its place. `settings` is the whole `block`.
 pub(super) fn refuse_unread_service_settings(block: &str, settings: &Value) -> Result<()> {
     let services = settings.get("services").and_then(Value::as_array);
@@ -131,6 +139,17 @@ pub(super) fn refuse_unread_service_settings(block: &str, settings: &Value) -> R
             return Err(Error::Config(format!(
                 "sources.{block}.services.{name}.config.{key}: not a setting of `{name}`, {takes}"
             )));
+        }
+        for (key, value) in config.into_iter().flatten() {
+            if LIST_SETTINGS.contains(&key.as_str())
+                && !value
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(Value::is_string))
+            {
+                return Err(Error::Config(format!(
+                    "sources.{block}.services.{name}.config.{key}: takes a list of strings"
+                )));
+            }
         }
     }
     Ok(())

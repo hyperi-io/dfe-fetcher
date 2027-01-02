@@ -474,14 +474,14 @@ impl Scheduler {
                         continue;
                     };
                     moved = true;
-                    let windowless =
-                        units().find(|spec| spec.name == *unit && !driver.reads_window(spec));
-                    let read_to = match windowless {
-                        Some(spec) => driver
-                            .held_from(spec)
-                            .map_or(bounds.now, |held| held.min(bounds.now)),
-                        None => planned.window.end,
+                    let spec = units().find(|spec| spec.name == *unit);
+                    let end = match spec {
+                        Some(spec) if !driver.reads_window(spec) => bounds.now,
+                        _ => planned.window.end,
                     };
+                    let read_to = spec
+                        .and_then(|spec| driver.held_from(spec))
+                        .map_or(end, |held| held.min(end));
                     positions.insert(unit.to_string(), read_to);
                     // Said once the unit has read past it, so a unit refused for
                     // weeks says so once.

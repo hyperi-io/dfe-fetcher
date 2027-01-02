@@ -306,7 +306,7 @@ async fn a_transport_failure_never_carries_the_query_key() {
 async fn the_page_ceiling_fails_a_windowed_unit_and_a_dump() {
     let fx = common::start().await;
     let p = format!(
-        "{PLAIN}window: {{ format: epoch_secs }}\nendpoints:\n  - unit: events\n    path: /link/page\n    query: {{ page: 1, since: \"{{{{ window.start }}}}\" }}\n    rows: {{ decoder: json_array }}\n    paginate: {{ strategy: link_header }}\n    max_pages: 2\n  - unit: store\n    shape: dump\n    path: /link/page\n    query: {{ page: 1 }}\n    rows: {{ decoder: json_array }}\n    paginate: {{ strategy: link_header }}\n    max_pages: 2\n"
+        "{PLAIN}window: {{ format: epoch_secs }}\nendpoints:\n  - unit: events\n    path: /link/page\n    query: {{ page: 1, since: \"{{{{ window.start }}}}\" }}\n    rows: {{ decoder: json_array }}\n    paginate: {{ strategy: link_header }}\n    max_pages: 2\n  - unit: store\n    shape: dump\n    path: /link/page\n    query: {{ page: 1 }}\n    rows: {{ decoder: json_array }}\n    paginate: {{ strategy: link_header }}\n    max_pages: 2\n  - unit: listed\n    path: /link/page\n    query: {{ page: 1 }}\n    rows: {{ decoder: json_array }}\n    paginate: {{ strategy: link_header }}\n    max_pages: 2\n    construct:\n      lookup:\n        request: {{ method: GET, path: /link/page, query: {{ page: 3, since: \"{{{{ window.start }}}}\" }} }}\n        rows: {{ decoder: json_array }}\n"
     );
     let s = shape(&fx, &p, BEARER_INSTANCE);
     let window = FetchWindow {
@@ -333,6 +333,13 @@ async fn the_page_ceiling_fails_a_windowed_unit_and_a_dump() {
     assert!(
         matches!(err, Error::PageCeiling { ref unit, ceiling: "max_pages", limit: 2, windowed: false } if unit == "store"),
         "{err}"
+    );
+
+    let (rows, err) = read_rows(&s, "listed", Some(&window)).await;
+    assert_eq!(rows.len(), 2, "the listed batch is read: {err:?}");
+    assert!(
+        matches!(err, Some(Error::PageCeiling { ref unit, windowed: false, .. }) if unit == "listed"),
+        "no narrower window lists fewer ids: {err:?}"
     );
 }
 
@@ -2626,7 +2633,7 @@ async fn a_fold_unit_yields_one_row_per_key_from_its_items() {
 /// has three versions and the cap takes two, so one is skipped.
 #[tokio::test]
 async fn a_fold_unit_cut_at_max_items_counts_the_items_it_skipped() {
-    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    use metrics_util::debugging::DebuggingRecorder;
 
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
@@ -2642,17 +2649,24 @@ async fn a_fold_unit_cut_at_max_items_counts_the_items_it_skipped() {
     let rows = fetch(&s, "metadata", None).await.unwrap();
     assert_eq!(rows[0]["versions"], serde_json::json!(["v0.3.0"]));
 
-    let skipped: Vec<u64> = snapshotter
+    let skipped = counted(&snapshotter, "dfe_fetcher_manifest_items_skipped_total");
+    assert_eq!(skipped, 1, "one of the three versions was cut");
+}
+
+/// The counter `name` added since the last call.
+fn counted(snapshotter: &metrics_util::debugging::Snapshotter, name: &str) -> u64 {
+    use metrics_util::debugging::DebugValue;
+
+    snapshotter
         .snapshot()
         .into_vec()
         .into_iter()
-        .filter(|(key, ..)| key.key().name() == "dfe_fetcher_manifest_items_skipped_total")
+        .filter(|(key, ..)| key.key().name() == name)
         .filter_map(|(_, _, _, value)| match value {
             DebugValue::Counter(n) => Some(n),
             _ => None,
         })
-        .collect();
-    assert_eq!(skipped, [1], "one of the three versions was cut");
+        .sum()
 }
 
 /// A token-minting mode exposes the token-response fields the profile
@@ -2864,13 +2878,35 @@ async fn a_lister_unit_lists_after_its_checkpoint_and_reads_each_object_in_time_
         "an object at or before the checkpoint is not read again"
     );
 
-    // A cap that leaves objects behind says so, and the unit's window stays.
+    // A cap that leaves objects behind says so and is counted, and the unit's
+    // window stays.
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    // A process takes one recorder, and nextest runs each test in its own.
+    let _ = recorder.install();
     let capped = shape(&fx, &p.replace("max_items: 1000", "max_items: 1"), i);
     for (shape, cut) in [(&capped, 1), (&s, 0)] {
         let rows = fetch_rows(shape, "objects", None).await.unwrap();
         let caps = rows.iter().filter(|r| r.mark == Some(Mark::Capped));
         assert_eq!(caps.count(), cut);
+        assert_eq!(
+            counted(&snapshotter, "dfe_fetcher_pages_truncated_total"),
+            cut as u64
+        );
     }
+
+    // Objects under one time are listed past the cap and cut as they are taken.
+    let tied = shape(
+        &fx,
+        &format!("{MULTIPART_PROFILE}        max_items: 1\n"),
+        "profile: x\ntopic: t\nauth: { mode: sigv4, access_key_id: AKIATEST, secret_access_key: sekrit }\nvars: { bucket: tied }\n",
+    );
+    let rows = fetch_rows(&tied, "objects", None).await.unwrap();
+    assert!(rows.iter().any(|r| r.mark == Some(Mark::Capped)));
+    assert_eq!(
+        counted(&snapshotter, "dfe_fetcher_pages_truncated_total"),
+        1
+    );
 }
 
 /// A queue unit (the Pub/Sub pull): each pulled message's last row carries

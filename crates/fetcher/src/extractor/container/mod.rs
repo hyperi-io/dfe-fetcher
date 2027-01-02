@@ -696,7 +696,7 @@ impl ContainerExtractor {
             let backoff;
             (attempt, backoff) = restarts.next(start.elapsed());
 
-            // Check restart limit (0 = unlimited)
+            // 0 = unlimited
             if self.config.max_restart_attempts > 0 && attempt > self.config.max_restart_attempts {
                 error!(
                     name = %name,

@@ -9,7 +9,7 @@
 # instance supplies the bearer token and `scope_path` -- `orgs/<org>/audit-log`
 # or `enterprises/<enterprise>/audit-log` -- and may override `api_url` for a
 # GitHub Enterprise Server. The typed `sources.github` block maps onto an
-# instance of this profile at load, so its config surface is unchanged.
+# instance of this profile at load.
 #
 # One incremental unit: the scheduler's window becomes the `created:` phrase
 # filter, written to the second with a `+00:00` zone because the phrase

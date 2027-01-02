@@ -877,6 +877,16 @@ async fn a_failing_log_file_is_retried_and_then_fails_the_tick() {
         8,
         "the first attempt and three retries, on both ticks"
     );
+    let asked: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| query_value(r, "q"))
+        .filter(|q| q.contains("FROM EventLogFile "))
+        .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[0], asked[1], "the unit's position has not moved");
     assert!(
         requests_to(
             &server,

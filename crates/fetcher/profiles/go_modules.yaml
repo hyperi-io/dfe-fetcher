@@ -9,7 +9,7 @@
 # monitoring: no credential, a public registry. An instance supplies the
 # module paths to watch and may point `api_url` at an internal mirror. The
 # typed `sources.go_modules` block maps onto an instance of this profile at
-# load, so its config surface is unchanged.
+# load.
 #
 # One unit, one row per module: the proxy's version list (`@v/list`, one
 # version per text line) names the items, each version's `.info` document

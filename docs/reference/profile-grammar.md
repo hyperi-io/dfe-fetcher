@@ -727,7 +727,7 @@ when it renders one, with its host held to the rule under
 
 ### Lookup units
 
-- A batch with pages past `max_pages` fails a dump unit at once, and a unit that reads no window once the other batches are read. A unit that reads a window is first read again in halves, and fails if it can't be halved further.
+- A batch with pages past `max_pages` fails a dump unit at once, and a unit that reads no window once the other batches are read. A unit that reads a window is first read again in halves, and fails if it can't be halved further. Without `resume`, a unit other than a dump whose first-stage request reads no window isn't halved for that request's ceiling: it fails once the listed batches are read.
 - `skip_refused` is the one answer passed over, as for an item deleted since the listing: `status`, `body_contains` (the provider's error code) and `name` (what the log calls the item, such as `"{{ ids[0].name }}"`). Each is counted in `dfe_fetcher_lookups_refused_total`. It needs a `batch` of 1 and a unit that reads no window and is no dump. The unit still fails when every batch is passed over.
 - The `config_evaluation` builder needs a `batch` of 1 too.
 - A lookup with a request that reads `key` flushes its ids before the next key.

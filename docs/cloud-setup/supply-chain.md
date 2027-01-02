@@ -22,7 +22,7 @@ These three sources poll public, unauthenticated registry APIs. On each tick the
 | `crates_io` | `https://crates.io/api/v1/crates/<name>` and `.../<name>/versions` | one record per crate (without its versions) and one per version | no credentials |
 | `go_modules` | `https://proxy.golang.org/<module>/@v/list` then `.../@v/<version>.info` | one record per module (the first 100 versions of the list, and their info) | no credentials |
 
-No source needs authentication. The one "setup" step is
+The one setup step is
 deciding which packages you own and listing them. Each source accepts an `api_url_override` so you can point at an internal mirror or a
 test server.
 
@@ -35,14 +35,12 @@ The Go source fetches at most 100 versions' `.info` per module per tick in list 
 - Network egress from the fetcher host to the public registry endpoints
   above (or to your internal mirror, if you set `api_url_override`).
 - An inventory of the packages your organisation publishes (or
-  namespaces you want to monitor for typosquats). This is the one
-  prerequisite that matters - the monitoring is as good as the list and no better.
-- Nothing else. No accounts, no credentials, no tenant-side enablement.
+  namespaces you want to monitor for typosquats).
 
 ## Required Permissions
 
 None. All three registries serve public read-only metadata over HTTPS
-with no authentication. There is no IAM, no token, and no role to grant.
+with no authentication.
 
 The registries do, however, ask consumers to be polite:
 
@@ -56,9 +54,7 @@ dfe-fetcher sends `dfe-fetcher (https://github.com/hyperi-io/dfe-fetcher)` to cr
 
 ## Source-Side Setup
 
-There is nothing to provision on the registry side. You can't (and needn't)
-create an account or grant any access. "Source-side setup" here is
-purely the inventory step:
+Setup on the registry side is the inventory alone:
 
 1. List every package, crate, and module your organisation publishes to
    each public registry. Include packages that are deprecated but not
@@ -148,8 +144,7 @@ The name lists (`packages`, `crates`, `modules`) are sequences and are cleanest 
 
 ### Secrets Manager
 
-Not applicable. These sources have no credentials, so there is no secret
-to store. There is no `credential_secret` field on any of the three
+Not applicable: there is no `credential_secret` field on any of the three
 registry sources.
 
 ## Verification
@@ -181,15 +176,11 @@ registry sources.
 
 ## Cost
 
-dfe-fetcher never writes. All three registries are public, serve metadata
-without credentials, and are not expected to have an additional charge.
+dfe-fetcher never writes to a registry, and the three are not expected to
+charge for these reads.
 
-Be a good citizen to avoid being throttled or blocked: send a descriptive
-User-Agent (dfe-fetcher does this automatically), respect each
-registry's published usage policy, and choose a fetch interval that matches
-how quickly you need to detect a takeover rather than polling aggressively.
-For very large watch lists, consider an internal mirror via
-`api_url_override`.
+Choose a fetch interval that matches how quickly you need to detect a takeover.
+For very large watch lists, consider an internal mirror via `api_url_override`.
 
 ## References
 

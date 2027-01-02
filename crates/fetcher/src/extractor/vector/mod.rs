@@ -294,18 +294,6 @@ fn vector_line_level(line: &str) -> Option<Level> {
     }
 }
 
-/// The DFE source name behind an output topic: the topic minus the suffix.
-///
-/// `_source` carries this value and dfe-loader picks the record's table from
-/// it, so the suffix must come off with the same string the topic was built
-/// from -- `Config::topic_suffix`, not `kafka.topic_suffix` alone.
-fn source_from_topic<'a>(topic: &'a str, suffix: &str) -> &'a str {
-    if suffix.is_empty() {
-        return topic;
-    }
-    topic.strip_suffix(suffix).unwrap_or(topic)
-}
-
 /// Close `transport` once `shutdown` is cancelled, which frees its port
 /// whatever its receiver is still delivering.
 async fn close_on(transport: Arc<GrpcTransport>, shutdown: CancellationToken) {
@@ -321,6 +309,9 @@ async fn close_on(transport: Arc<GrpcTransport>, shutdown: CancellationToken) {
 struct VectorReceiver {
     sink: ExtractorSink,
     metrics: Arc<Metrics>,
+    /// `_source`, which dfe-loader picks the table from, so a suffix reload
+    /// must not change it.
+    source: String,
     topic: String,
 }
 
@@ -355,11 +346,9 @@ impl VectorReceiver {
         let ack = SourceAck::new(transport, batch.commit_tokens);
         let piece = ack.piece();
 
-        let suffix = self.sink.state().topic_suffix();
-        let source = source_from_topic(&self.topic, &suffix);
         // The listener alone decides the topic: a native push's key is not read.
         let arrivals = batch.records.into_iter().map(|record| Arrival {
-            source,
+            source: &self.source,
             fetcher_source: "vector",
             topic: &self.topic,
             payload: record.payload,
@@ -578,6 +567,7 @@ impl VectorManager {
             let receiver = VectorReceiver {
                 sink: self.sink.clone(),
                 metrics: Arc::clone(&self.metrics),
+                source: listener.topic.clone(),
                 topic,
             };
             let transport = Arc::new(transport);
@@ -812,10 +802,9 @@ mod tests {
         Arc::new(MemoryTransport::new(&MemoryConfig::default()).expect("memory transport"))
     }
 
-    /// The Vector receiver config on a free loopback port.
-    /// The shared image the test receiver config names.
     const TEST_IMAGE: &str = "timberio/vector:9.9.9-alpine@sha256:abc";
 
+    /// The Vector receiver config on a free loopback port.
     fn receiver_config(acknowledgements: bool) -> VectorExtractorConfig {
         VectorExtractorConfig {
             enabled: true,
@@ -958,7 +947,8 @@ mod tests {
     }
 
     /// The one instance on the shared listener owns its pushes, so they land
-    /// on that instance's topic, not on `vector`.
+    /// on that instance's topic, not on `vector`, and keep its `_source` once
+    /// the suffix is reloaded.
     #[tokio::test]
     async fn the_instance_on_the_shared_listener_lands_on_its_topic() {
         let output = memory_output();
@@ -966,14 +956,24 @@ mod tests {
         let shutdown = CancellationToken::new();
         let mut config = receiver_config(true);
         config.instances = vec![instance("syslog-collector", "syslog", None)];
+        let shared = state.shared_config();
         let manager = VectorManager::new(config, state, metrics, shutdown.clone());
         let addr = only_listener(&manager).await;
 
-        push(addr, serde_json::json!({"id": 1}))
-            .await
-            .expect("delivered");
+        for suffix in ["_land", "_load"] {
+            let mut live = Config::default();
+            live.kafka.topic_suffix = suffix.into();
+            shared.update(live);
+            push(addr, serde_json::json!({"id": 1}))
+                .await
+                .expect("delivered");
 
-        assert_eq!(topics(&output).await, ["syslog_land"]);
+            let batch = output.recv(100).await.expect("recv");
+            let row: serde_json::Value =
+                serde_json::from_slice(&batch.records[0].payload).expect("json");
+            assert_eq!(batch.records[0].key.as_deref(), Some("syslog_land"));
+            assert_eq!(row["_source"], "syslog", "suffix {suffix}");
+        }
         shutdown.cancel();
     }
 
@@ -1588,6 +1588,7 @@ esac
         let receiver = VectorReceiver {
             sink: ExtractorSink::new(state, Arc::clone(&metrics)),
             metrics: Arc::clone(&metrics),
+            source: "vector".into(),
             topic: "vector_land".into(),
         };
         let transport = Arc::new(transport);
@@ -1643,6 +1644,7 @@ esac
         let receiver = VectorReceiver {
             sink: ExtractorSink::new(state, Arc::clone(&metrics)),
             metrics: Arc::clone(&metrics),
+            source: "vector".into(),
             topic: "vector_land".into(),
         };
         let transport = Arc::new(transport);
@@ -1662,31 +1664,5 @@ esac
                 .expect("a drained push is answered OK");
         }
         assert_eq!(delivered(&output).await.len(), 2);
-    }
-
-    #[test]
-    fn test_source_from_topic_strips_the_suffix() {
-        assert_eq!(
-            source_from_topic("crates_audit_land", "_land"),
-            "crates_audit"
-        );
-    }
-
-    #[test]
-    fn test_source_from_topic_keeps_a_topic_without_the_suffix() {
-        assert_eq!(source_from_topic("crates_audit", "_land"), "crates_audit");
-    }
-
-    #[test]
-    fn test_source_from_topic_with_an_empty_suffix() {
-        assert_eq!(source_from_topic("crates_audit", ""), "crates_audit");
-    }
-
-    #[test]
-    fn test_source_from_topic_strips_only_the_trailing_occurrence() {
-        assert_eq!(
-            source_from_topic("_land_audit_land", "_land"),
-            "_land_audit"
-        );
     }
 }

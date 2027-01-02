@@ -11,7 +11,7 @@
 //! The contract -- [`CursorValue`], the [`CursorStore`] trait and the key
 //! normalisation -- lives in the framework core so every shape crate can
 //! name it; this module keeps the file-backed store and re-exports the
-//! contract under its old path.
+//! contract.
 //!
 //! Each connection keeps a cursor recording how far each of its units has read
 //! (version 1); a framework unit keeps its checkpoint in the same store as a

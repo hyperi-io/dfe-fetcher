@@ -10,8 +10,7 @@
 # service-account key (an RS256 assertion exchanged for a token at the
 # key's `token_uri`, cached for the tick), the workload's token from the
 # GCE metadata server, or a resolved bearer token. The typed `sources.gcp`
-# block maps onto an instance of this profile at load, so its config
-# surface is unchanged.
+# block maps onto an instance of this profile at load.
 #
 # Eight Cloud Logging units share one `entries:list` POST: the project as
 # the resource, the unit's filter clause ANDed with the window in RFC 3339

@@ -8,8 +8,7 @@
 
 //! Output transport layer using scalo Transport trait.
 //!
-//! Replaces the custom Sink trait with scalo's unified Transport.
-//! Supports Kafka, gRPC, or both simultaneously via [`OutputManager`].
+//! Kafka, gRPC or both at once, through [`OutputManager`].
 //!
 //! All Kafka access via scalo's `KafkaTransport` -- no direct rdkafka dependency.
 //!
@@ -681,10 +680,8 @@ pub fn build_scalo_kafka_config(legacy: &LegacyKafkaConfig) -> ScaloKafkaConfig 
         ..ScaloKafkaConfig::default()
     };
 
-    // Map SASL settings. The security protocol is decided by the PAIR
-    // (SASL active, TLS on) -- keying it off `sasl.is_some()` left a
-    // `sasl: {enabled: false}` block plus `tls.enabled: true` on plaintext,
-    // with the tls section below set and ignored by librdkafka.
+    // The security protocol follows the pair (SASL active, TLS on), not the
+    // presence of a `sasl` block.
     let sasl_active = legacy.sasl.as_ref().is_some_and(|s| s.enabled);
     if let Some(ref sasl) = legacy.sasl
         && sasl.enabled
