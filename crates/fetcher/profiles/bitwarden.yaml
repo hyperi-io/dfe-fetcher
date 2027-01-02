@@ -10,7 +10,7 @@
 # (Settings > Organization info > View API Key) for the OAuth2
 # client-credentials exchange, and a self-hosted vault overrides `api_url`
 # and `identity_url`. The typed `sources.bitwarden` block maps onto an
-# instance of this profile at load, so its config surface is unchanged.
+# instance of this profile at load.
 #
 # One incremental unit: the scheduler's window becomes `start`/`end` in
 # RFC 3339 to the second. Pages are `{data, continuationToken}`; the token

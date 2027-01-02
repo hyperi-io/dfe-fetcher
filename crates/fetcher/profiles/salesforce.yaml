@@ -14,8 +14,7 @@
 # Either exchange answers the org's own host as `instance_url`, which the
 # authenticator exposes as `auth.instance_url` and every unit addresses
 # (an instance may pin it with `instance_url`). The typed
-# `sources.salesforce` block maps onto an instance of this profile at load,
-# so its config surface is unchanged.
+# `sources.salesforce` block maps onto an instance of this profile at load.
 #
 # The two SOQL units query their sObject for the window (SOQL datetime
 # literals are bare RFC 3339 to the second) ascending by time, and follow

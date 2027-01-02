@@ -9,7 +9,7 @@
 # instance supplies a SigV4 key pair (or one credentials document carrying
 # both halves), its region, and may point every service host at one URL
 # (LocalStack, a test server). The typed `sources.aws` block maps onto an
-# instance of this profile at load, so its config surface is unchanged.
+# instance of this profile at load.
 #
 # Every unit is its own AWS service: the host is
 # `https://<service>.<region>.amazonaws.com` and each request is signed for

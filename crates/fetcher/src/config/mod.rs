@@ -744,7 +744,7 @@ impl Config {
         self.validate_secret_references()?;
 
         // Validate multi-endpoint connection ids: each connection needs a
-        // non-empty id, unique within its type. The id is the cursor key (C4)
+        // non-empty id, unique within its type. The id is the cursor key
         // and the metric/log label; a collision would cross-checkpoint two
         // accounts. Only enabled types are checked (a disabled type never
         // spawns). Empty `connections` resolves to the block's own name.
@@ -887,8 +887,8 @@ impl Config {
         )))
     }
 
-    /// Map every enabled built-in block (`sources.github`, `sources.okta`)
-    /// onto its shipped profile and bind each connection, so a missing
+    /// Map every enabled built-in block onto its shipped profile and bind
+    /// each connection, so a missing
     /// credential, a scope set both ways or a service the profile lacks fails
     /// here with the block's name, not at the first tick.
     fn validate_builtin_instances(&self) -> Result<()> {
@@ -1844,7 +1844,7 @@ impl SourcesConfig {
 ///
 /// Produced by each type config's `resolved()`: the shared type-level fields
 /// merged with one connection's identity/credentials, tagged with a stable
-/// `id`. The `id` is the connection's cursor key (C4) and its metric/log/DLQ
+/// `id`. The `id` is the connection's cursor key and its metric/log/DLQ
 /// label -- keep it identical to the engine's source-def connection `id`.
 #[derive(Debug, Clone)]
 pub struct Resolved<C> {
@@ -1908,7 +1908,7 @@ pub trait ConnectionOverlay: Clone {
         self.connections().iter().map(Self::connection_id).collect()
     }
 
-    /// Expand into one resolved config per connection (C1/C4). With no
+    /// Expand into one resolved config per connection. With no
     /// `connections`, returns the single implicit connection keyed on
     /// `default_id`.
     #[must_use]
@@ -2353,9 +2353,7 @@ pub struct M365SourceConfig {
     pub token_url_override: Option<String>,
 
     /// The `PublisherIdentifier` every Management Activity call carries,
-    /// keying this deployment's OMAP rate budget; the shared default unless
-    /// set, and an operator who set `M365_PUBLISHER_IDENTIFIER` in the
-    /// environment must move it here, as the environment is no longer read.
+    /// keying this deployment's OMAP rate budget (a shared default when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher_identifier: Option<String>,
 
@@ -2592,9 +2590,7 @@ pub struct GcpService {
 /// Pulls audit-log events from either a GitHub organisation
 /// (`/orgs/{org}/audit-log`) or a GitHub Enterprise Cloud account
 /// (`/enterprises/{enterprise}/audit-log`). Set exactly one of `org` or
-/// `enterprise` per fetcher instance - scale to multiple by deploying multiple
-/// fetcher instances with different configs (per the no-horizontal-scaling rule
-/// in CLAUDE.md).
+/// `enterprise` per connection, and use `connections` for more than one.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct GithubSourceConfig {
@@ -5168,7 +5164,7 @@ impl Default for KafkaConfig {
 /// SASL authentication configuration.
 ///
 /// Every field defaults, so the Kafka Secret's env vars are a complete SASL
-/// block on their own. Without that, a partial block was a startup parse error.
+/// block on their own.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct SaslConfig {
@@ -6293,10 +6289,11 @@ mod tests {
         cfg.validate().expect("a declared unit name loads");
     }
 
-    /// A service setting nothing reads is refused by its path, in a disabled
-    /// block too, and a setting the service reads loads.
+    /// A service setting nothing reads, or a list setting that is no list of
+    /// strings, is refused by its path, in a disabled block too, and a setting
+    /// the service reads loads.
     #[test]
-    fn a_misspelt_service_setting_is_refused_by_its_path() {
+    fn a_bad_service_setting_is_refused_by_its_path() {
         for (block, service, typo, setting) in [
             ("m365", "audit_log", "content_type", "content_types"),
             ("gcp", "cloud_logging", "filters", "filter"),
@@ -6314,6 +6311,24 @@ mod tests {
             assert!(err.contains(&path) && err.contains(setting), "{err}");
             if !setting.is_empty() {
                 load(setting).expect(setting);
+            }
+        }
+        for (block, service, setting) in [
+            ("aws", "cloudwatch_metrics", "namespaces"),
+            ("aws", "cloudwatch_metrics", "metric_names"),
+            ("aws", "securityhub", "workflow_status"),
+            ("salesforce", "event_log_file", "event_types"),
+            ("m365", "audit_log", "content_types"),
+        ] {
+            for value in ["x", "[x, 1]"] {
+                let err = from_yaml(&format!(
+                    "sources: {{ {block}: {{ services: [{{ name: {service}, config: {{ {setting}: {value} }} }}] }} }}"
+                ))
+                .validate()
+                .expect_err(setting)
+                .to_string();
+                let path = format!("sources.{block}.services.{service}.config.{setting}");
+                assert!(err.contains(&path) && err.contains("takes a list"), "{err}");
             }
         }
     }

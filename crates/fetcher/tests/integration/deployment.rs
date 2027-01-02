@@ -24,6 +24,7 @@ fn test_memory_guard_release_underflow() {
 
     guard.add_bytes(100);
     guard.release(200); // Release more than added -- should not panic
+    assert_eq!(guard.reserved_bytes(), 0);
 }
 
 // =============================================================================
@@ -86,7 +87,6 @@ fn test_startup_instance_id_derivation() {
 // Output transport (unit-testable parts)
 // =============================================================================
 
-/// Verify build_scalo_kafka_config maps the `kafka` section's fields correctly.
 #[test]
 fn test_output_legacy_kafka_config_mapping() {
     use dfe_fetcher::config::{KafkaConfig, KafkaTlsConfig, ProducerConfig, SaslConfig};
@@ -245,12 +245,12 @@ fn test_deployment_contract_structure() {
 // Pipeline topic suffix resolution
 // =============================================================================
 
-/// Verify topic suffix is read from OutputConfig, else KafkaConfig.
+/// `output.topic_suffix` wins over `kafka.topic_suffix`, which applies when it
+/// is unset.
 #[test]
 fn test_topic_suffix_resolution() {
-    use dfe_fetcher::config::{Config, OutputConfig, SharedConfig};
+    use dfe_fetcher::config::{Config, OutputConfig};
 
-    // New-style: output.topic_suffix takes precedence
     let config = Config {
         output: OutputConfig {
             topic_suffix: Some("_raw".to_string()),
@@ -258,25 +258,8 @@ fn test_topic_suffix_resolution() {
         },
         ..Default::default()
     };
-    let shared = SharedConfig::new(config);
-    let cfg = shared.get();
-    let suffix = cfg
-        .output
-        .topic_suffix
-        .as_deref()
-        .unwrap_or(&cfg.kafka.topic_suffix);
-    assert_eq!(suffix, "_raw");
-
-    // Falls back to kafka.topic_suffix
-    let config = Config::default();
-    let shared = SharedConfig::new(config);
-    let cfg = shared.get();
-    let suffix = cfg
-        .output
-        .topic_suffix
-        .as_deref()
-        .unwrap_or(&cfg.kafka.topic_suffix);
-    assert_eq!(suffix, "_land");
+    assert_eq!(config.topic_suffix(), "_raw");
+    assert_eq!(Config::default().topic_suffix(), "_land");
 }
 
 // =============================================================================

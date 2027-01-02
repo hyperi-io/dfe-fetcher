@@ -674,9 +674,9 @@ accumulate:
   in_flight: 1000                  # concurrent record sends per flush. Raise it
                                    # with max_rows
 
-# A framework row longer than `max_record_bytes` is replaced by an oversize
-# stub (so a dump's row count still reconciles) and the row goes whole to the
-# dead-letter queue.
+# A dump row longer than `max_record_bytes` becomes an oversize stub, so the
+# dump's row count still reconciles. Every oversize row is offered to the
+# dead-letter queue, whose `dlq` settings say what is kept.
 oversize:
   max_record_bytes: 921600
 

@@ -25,15 +25,10 @@
 //!
 //! - If the API is REST-shaped -> a profile under `profiles/` on the framework
 //! - If a great OSS tool exists in another language -> wrap in container
-//! - One container per source + config (no horizontal scaling needed)
+//! - One container per source + config
 //! - Multiple instances of same type with different configs (e.g., 10 M365 orgs)
 //!
-//! ## Container Communication
-//!
-//! Containers communicate with the fetcher via:
-//! - **stdout** -- JSON lines protocol (container writes, fetcher reads)
-//! - **HTTP POST** -- Container posts to fetcher's `/ingest` endpoint
-//! - **gRPC** -- Vector protocol for Vector-based extractors
+//! ## Delivery
 //!
 //! Whichever way a record arrives, it leaves through [`ExtractorSink`]: the
 //! pipeline's enrichment, then the same batcher and [`Emitter`] a framework
@@ -73,9 +68,9 @@ pub struct Arrival<'a> {
     pub source: &'a str,
     /// The extractor that produced it.
     pub fetcher_source: &'a str,
-    /// The topic it goes to.
+    /// The topic it goes to, suffix included.
     pub topic: &'a str,
-    /// The record's bytes.
+    /// The record's bytes, not yet stamped.
     pub payload: Bytes,
 }
 

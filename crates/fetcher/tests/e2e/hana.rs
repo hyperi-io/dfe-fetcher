@@ -107,7 +107,7 @@ fn keys_of(row: &Row) -> Vec<Value> {
     }
 }
 
-/// One table of the test's own, dropped when it goes out of scope's owner calls `drop_table`.
+/// One table of the test's own, which the test removes with `drop_table`.
 struct Table {
     name: String,
 }

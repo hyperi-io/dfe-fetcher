@@ -470,7 +470,7 @@ impl Metrics {
     // Delivery counters
     // ==========================================================================
 
-    /// Increment DLQ messages counter.
+    /// Counts one record on `records_dlq_total`.
     #[inline]
     pub fn inc_messages_dlq(&self) {
         if let Some(ref dfe) = self.dfe {
@@ -482,7 +482,7 @@ impl Metrics {
     // Extractor counters
     // ==========================================================================
 
-    /// Add records from extractors.
+    /// Adds to `dfe_fetcher_extractor_records_total`.
     #[inline]
     pub fn add_extractor_records(&self, count: u64) {
         metrics::counter!("dfe_fetcher_extractor_records_total").increment(count);
@@ -512,7 +512,7 @@ impl Metrics {
     // Ingest metrics
     // ==========================================================================
 
-    /// Increment ingest request counter with a status label.
+    /// Counts one request on `dfe_fetcher_ingest_requests_total{status=".."}`.
     #[inline]
     pub fn inc_ingest_request(&self, status: &str) {
         metrics::counter!(
@@ -522,7 +522,7 @@ impl Metrics {
         .increment(1);
     }
 
-    /// Record ingest request processing latency.
+    /// Records on the `dfe_fetcher_ingest_duration_seconds` histogram.
     #[inline]
     pub fn record_ingest_duration(&self, duration: std::time::Duration) {
         metrics::histogram!("dfe_fetcher_ingest_duration_seconds").record(duration.as_secs_f64());
@@ -532,7 +532,7 @@ impl Metrics {
     // Backpressure / transport health
     // ==========================================================================
 
-    /// Increment transport backpressure events.
+    /// Counts one on `transport_backpressured_total{transport="output"}`.
     #[inline]
     pub fn inc_transport_backpressured(&self) {
         if let Some(ref dfe) = self.dfe {

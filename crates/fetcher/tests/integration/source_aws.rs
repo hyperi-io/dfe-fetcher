@@ -520,9 +520,7 @@ async fn mount_paced(server: &MockServer, pages: usize, per_page: usize) -> Arc<
 
 /// LookupEvents allows 2 requests a second, and the unit's declared rate
 /// holds its page sequence to that, so a window several pages wide drains
-/// with the API never refusing a call. (Without the rate the third request
-/// of the window came back 400 `ThrottlingException`, which the retry
-/// policy did not recognise, and the tick failed with the window unfetched.)
+/// with the API never refusing a call.
 #[tokio::test]
 async fn test_aws_cloudtrail_paces_pages_to_the_documented_limit() {
     let server = MockServer::start().await;
@@ -558,8 +556,7 @@ async fn test_aws_cloudtrail_paces_pages_to_the_documented_limit() {
 
 /// A declared throttle is retried rather than failing the tick: the profile
 /// names AWS's 400 `ThrottlingException` as one, so the next attempt lands
-/// the page. (It read as a plain 400 before, so it was never retried and
-/// never counted a throttle.)
+/// the page.
 #[tokio::test]
 async fn test_aws_cloudtrail_throttle_is_retried_then_lands() {
     let server = MockServer::start().await;
@@ -589,8 +586,7 @@ async fn test_aws_cloudtrail_throttle_is_retried_then_lands() {
 
 /// A window wider than the default page ceiling drains in one tick: the unit
 /// raises its own ceiling, so the window is not abandoned with rows
-/// unfetched. (At the profile default of 50 pages a busier account failed
-/// every tick with `PageCeiling` and never advanced its cursor.)
+/// unfetched.
 #[tokio::test]
 async fn test_aws_cloudtrail_window_wider_than_the_default_ceiling_drains() {
     let server = MockServer::start().await;
@@ -926,7 +922,7 @@ impl Respond for FindingsByStatus {
 /// The documented REST-JSON `POST /findings`, 100 a page, signed for
 /// `securityhub`, asking for every finding whose record changed in the window
 /// and naming no workflow status. A resolved, suppressed or notified finding
-/// lands beside a new one, where a NEW-only filter lost all three.
+/// lands beside a new one.
 #[tokio::test]
 async fn test_aws_fetch_securityhub_success() {
     let server = MockServer::start().await;

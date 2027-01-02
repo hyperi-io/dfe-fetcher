@@ -13,8 +13,7 @@
 # whose client-credentials exchange authenticates with a private-key JWT and is
 # granted `okta.logs.read` alone, rather than a static token carrying the
 # permissions of the admin who minted it. The typed `sources.okta` block maps
-# onto an api_key or bearer instance of this profile at load, so its config
-# surface is unchanged; the service-app path is configured as a
+# onto an api_key or bearer instance of this profile at load; the service-app path is configured as a
 # `sources.rest` instance naming this profile.
 #
 # One incremental unit: the scheduler's window becomes `since`/`until` in ISO

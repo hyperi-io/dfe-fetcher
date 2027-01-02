@@ -6,7 +6,7 @@
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Running a typed block (`sources.github`, `sources.okta`) the way the
+//! Running a typed block the way the
 //! service does: the block maps onto instances of its shipped profile, each
 //! gets a `Driver`, and one tick lands its rows in scalo's memory transport,
 //! enriched by the same pipeline state production uses.

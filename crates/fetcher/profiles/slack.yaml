@@ -8,8 +8,7 @@
 # The SHAPE of the Slack Audit Logs API: no token, no organisation. An
 # instance supplies the org-admin token (`auditlogs:read`, Enterprise Grid
 # only) as a bearer and may override `api_url`. The typed `sources.slack`
-# block maps onto an instance of this profile at load, so its config
-# surface is unchanged.
+# block maps onto an instance of this profile at load.
 #
 # One incremental unit: the scheduler's window becomes `oldest` (inclusive)
 # and `latest` (exclusive) as epoch seconds, `limit` entries per page (Slack

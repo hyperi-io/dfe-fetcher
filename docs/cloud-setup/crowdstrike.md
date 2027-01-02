@@ -19,7 +19,7 @@ authenticates with an **OAuth2 API client** (client ID + secret) using the
 bearer token to the data endpoints. Tokens are valid for 30 minutes and the
 fetcher refreshes them automatically.
 
-The `alerts` service is a **two-stage** call against the Alerts API, which [replaces the decommissioned Detects API](https://docs.cloud.google.com/chronicle/docs/detection/migrate-detects-api-to-alerts-api):
+The `alerts` service is a **two-stage** call against the Alerts API, which [replaces the decommissioned Detects API](https://docs.cloud.google.com/chronicle/docs/detection/migrate-detects-api-to-alerts-api) (`/detects/*`):
 
 1. `GET /alerts/queries/alerts/v2` - returns alert composite IDs for the time
    window (Falcon Query Language `created_timestamp` filter).

@@ -8,7 +8,7 @@
 # The SHAPE of PyPI's JSON API for supply-chain monitoring: no credential,
 # a public registry. An instance supplies the packages to watch and may
 # point `api_url` at a mirror. The typed `sources.pypi` block maps onto an
-# instance of this profile at load, so its config surface is unchanged.
+# instance of this profile at load.
 #
 # One unit, one request per package: the whole JSON document is the row,
 # stamped with the package it was asked for as `_dfe_fetcher_package` so a

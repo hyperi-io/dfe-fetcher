@@ -8,8 +8,7 @@
 # The SHAPE of the Cloudflare v4 account audit-log API: no token, no
 # account. An instance supplies a scoped API token (Account Settings: Read)
 # as a bearer and its `account_id`, and may override `api_url`. The typed
-# `sources.cloudflare` block maps onto an instance of this profile at load,
-# so its config surface is unchanged.
+# `sources.cloudflare` block maps onto an instance of this profile at load.
 #
 # One incremental unit: the scheduler's window becomes `since`/`before` in
 # RFC 3339 to the second, `per_page` entries per page (Cloudflare caps it at

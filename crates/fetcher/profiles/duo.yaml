@@ -12,8 +12,7 @@
 # host, path, sorted query, the body's hash and the signed headers' hash,
 # carried as a Basic credential. A tenant whose endpoints still verify Duo's
 # legacy v2 scheme selects `duo_v2` on its own connection. The typed
-# `sources.duo` block maps onto an instance of this profile at load, so its
-# config surface is unchanged.
+# `sources.duo` block maps onto an instance of this profile at load.
 #
 # One incremental unit: the scheduler's window becomes `mintime`/`maxtime`
 # in epoch milliseconds, `limit` events per page (Duo caps it at 1000).

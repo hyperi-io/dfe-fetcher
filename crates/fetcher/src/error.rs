@@ -7,9 +7,6 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! Centralised error types for dfe-fetcher.
-//!
-//! Uses `thiserror` for ergonomic error derivation with automatic
-//! `From` implementations for common conversions.
 
 use thiserror::Error;
 
@@ -58,7 +55,7 @@ pub enum Error {
         "the record splits into more objects than fit in the memory limit ({limit} bytes); send fewer in one request"
     )]
     OverBudget {
-        /// The memory limit.
+        /// In bytes.
         limit: u64,
     },
 

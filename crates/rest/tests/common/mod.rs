@@ -661,7 +661,8 @@ async fn s3_object(
 /// Bucket `held` answers `ListMultipartUploads`; bucket `refused` refuses it
 /// `AccessDenied`, its times sit just behind the clock, and from the third
 /// listing the clock has moved two minutes on. Bucket `blank` is `held` with
-/// nothing inside `old.jsonl`.
+/// nothing inside `old.jsonl`. Bucket `tied` has no upload and two objects
+/// under one `LastModified`.
 async fn s3mp_list(
     State(state): State<Shared>,
     Path(bucket): Path<String>,
@@ -700,7 +701,7 @@ async fn s3mp_list(
             )
                 .into_response();
         }
-        let upload = if listed == 0 {
+        let upload = if listed == 0 && bucket != "tied" {
             "<Upload><Key>old.jsonl</Key><UploadId>u-1</UploadId><Initiated>2026-05-21T10:00:00.000Z</Initiated></Upload>"
         } else {
             ""
@@ -727,6 +728,9 @@ async fn s3mp_list(
             0 => vec![newer],
             _ => vec![("old.jsonl", ago(10 + moved_on)), newer],
         }
+    } else if bucket == "tied" {
+        let at = "2026-05-21T10:00:00.000Z".to_owned();
+        vec![("a.jsonl", at.clone()), ("b.jsonl", at)]
     } else {
         let newer = ("newer.jsonl", "2026-05-21T10:05:00.000Z".to_owned());
         match listed {

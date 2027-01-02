@@ -21,8 +21,8 @@
 //! record the transport always refuses cannot hold its source back for good),
 //! or backpressured -- the backpressured subset is held and re-sent to the
 //! outputs that have not taken it, the wait doubling up to a few seconds,
-//! until they take it, so a slow output never makes the tick fetch its window
-//! again. A timed-out delivery, a lost broker or a missing topic is
+//! until they take it, so a slow output alone never makes a single-unit source
+//! fetch its window again. A timed-out delivery, a lost broker or a missing topic is
 //! backpressure too. Once shutdown is signalled, or the batch's source is
 //! stopped, it is re-sent for 6 s more, since an intake record has no upstream
 //! copy, and then given up. A source of several units gives it up after one

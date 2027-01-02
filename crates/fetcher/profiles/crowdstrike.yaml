@@ -9,8 +9,7 @@
 # supplies the Falcon API client id and secret for the OAuth2
 # client-credentials exchange at `/oauth2/token` (no scope) and names its
 # region's `api_url` (US-1 by default). The typed `sources.crowdstrike`
-# block maps onto an instance of this profile at load, so its config
-# surface is unchanged.
+# block maps onto an instance of this profile at load.
 #
 # One incremental unit in two stages. The id query narrows by a Falcon
 # Query Language clause -- the scheduler's window as

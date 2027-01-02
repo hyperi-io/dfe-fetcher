@@ -10,8 +10,7 @@
 # client-credentials exchange at the tenant's v2.0 token endpoint, its
 # subscription for the Resource Manager units, and may point the three
 # API hosts and the token endpoint elsewhere. The typed `sources.azure`
-# block maps onto an instance of this profile at load, so its config
-# surface is unchanged.
+# block maps onto an instance of this profile at load.
 #
 # Three API audiences, one token each, shared by the units that need it:
 # Azure Resource Manager (activity_log, defender, sentinel: `nextLink`

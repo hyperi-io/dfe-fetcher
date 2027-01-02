@@ -1144,7 +1144,7 @@
           ]
         },
         "publisher_identifier": {
-          "description": "The `PublisherIdentifier` every Management Activity call carries,\nkeying this deployment's OMAP rate budget; the shared default unless\nset, and an operator who set `M365_PUBLISHER_IDENTIFIER` in the\nenvironment must move it here, as the environment is no longer read.",
+          "description": "The `PublisherIdentifier` every Management Activity call carries,\nkeying this deployment's OMAP rate budget (a shared default when unset).",
           "type": [
             "string",
             "null"
@@ -1433,7 +1433,7 @@
       ]
     },
     "GithubSourceConfig": {
-      "description": "GitHub source configuration.\n\nPulls audit-log events from either a GitHub organisation\n(`/orgs/{org}/audit-log`) or a GitHub Enterprise Cloud account\n(`/enterprises/{enterprise}/audit-log`). Set exactly one of `org` or\n`enterprise` per fetcher instance - scale to multiple by deploying multiple\nfetcher instances with different configs (per the no-horizontal-scaling rule\nin CLAUDE.md).",
+      "description": "GitHub source configuration.\n\nPulls audit-log events from either a GitHub organisation\n(`/orgs/{org}/audit-log`) or a GitHub Enterprise Cloud account\n(`/enterprises/{enterprise}/audit-log`). Set exactly one of `org` or\n`enterprise` per connection, and use `connections` for more than one.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -8365,7 +8365,7 @@
       }
     },
     "SaslConfig": {
-      "description": "SASL authentication configuration.\n\nEvery field defaults, so the Kafka Secret's env vars are a complete SASL\nblock on their own. Without that, a partial block was a startup parse error.",
+      "description": "SASL authentication configuration.\n\nEvery field defaults, so the Kafka Secret's env vars are a complete SASL\nblock on their own.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -9946,7 +9946,7 @@
       "type": "object",
       "properties": {
         "max_record_bytes": {
-          "description": "A row longer than this becomes an oversize stub. Default sits under\nlibrdkafka's 1,000,000-byte `message.max.bytes`.",
+          "description": "A row longer than this is offered to the dead-letter queue, and a dump\nrow also becomes an oversize stub. Default sits under librdkafka's\n1,000,000-byte `message.max.bytes`.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,

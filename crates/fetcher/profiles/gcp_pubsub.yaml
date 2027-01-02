@@ -14,8 +14,7 @@
 # (`units.<subscription_id>: { endpoint: pull, vars: { project_id,
 # subscription_id, max_messages, return_immediately } }`), so its records
 # are tagged `<connection>.<subscription_id>`. The typed `sources.gcp_pubsub`
-# block maps onto an instance of this profile at load, so its config
-# surface is unchanged.
+# block maps onto an instance of this profile at load.
 #
 # A unit is a queue: one `:pull` per tick takes up to `max_messages`
 # received messages, each becoming the record its base64 `data` holds (JSON

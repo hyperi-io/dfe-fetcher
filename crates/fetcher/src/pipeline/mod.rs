@@ -799,21 +799,20 @@ impl PipelineState {
         &self.shutdown
     }
 
-    /// Get the current configuration.
+    /// A clone of the whole configuration.
     pub fn config(&self) -> Config {
         self.shared_config.get()
     }
 
     /// The configured topic suffix.
     ///
-    /// Reads the one field under the lock: `config()` clones the whole `Config`,
-    /// including every source block and destination, and the extractors call
-    /// this per batch and per line.
+    /// Reads the one field under the lock, since extractors call this per batch
+    /// and per line.
     pub fn topic_suffix(&self) -> String {
         self.shared_config.with(|c| c.topic_suffix().to_owned())
     }
 
-    /// Get the shared config handle.
+    /// The reloadable configuration handle.
     pub fn shared_config(&self) -> SharedConfig {
         self.shared_config.clone()
     }

@@ -342,7 +342,7 @@ fn tail_pages<S: Store + ?Sized>(
             let stream = s.current.as_mut()?;
             match stream.next().await {
                 Some(Ok(row)) => {
-                    s.rows += 1;
+                    s.rows += u32::from(!row.is_mark_only());
                     if let Some(Mark::Keyset(values)) = &row.mark {
                         s.after = Some(values.to_vec());
                     }
@@ -538,9 +538,14 @@ stores:
                 pages.remove(0)
             };
             futures::stream::iter(page.into_iter().map(|id| {
+                let mark = Mark::Keyset(smallvec::smallvec![Value::from(id)]);
+                // Id 0 scripts a row that only moves the checkpoint.
+                if id == 0 {
+                    return Ok(dfe_fetcher_core::Row::mark_only(mark));
+                }
                 Ok(dfe_fetcher_core::Row {
                     payload: bytes::Bytes::from(format!("{{\"id\":{id}}}")),
-                    mark: Some(Mark::Keyset(smallvec::smallvec![Value::from(id)])),
+                    mark: Some(mark),
                 })
             }))
             .boxed()
@@ -553,8 +558,9 @@ stores:
 
     async fn tailed(store: &Paged, limit: u32, max_pages: u32) -> Vec<i64> {
         tail_pages(store, None, limit, max_pages, "inv".into(), "events".into())
+            .map(|row| row.expect("row"))
+            .filter(|row| std::future::ready(!row.is_mark_only()))
             .map(|row| {
-                let row = row.expect("row");
                 let value: Value = serde_json::from_slice(&row.payload).unwrap();
                 value["id"].as_i64().unwrap()
             })
@@ -593,12 +599,15 @@ stores:
         );
     }
 
-    /// An empty first page is a caught-up store, not a page to follow.
+    /// A first page with no record is a caught-up store, not a page to follow,
+    /// and a mark-only row fills no part of the limit.
     #[tokio::test]
     async fn a_tail_with_nothing_new_asks_once() {
-        let store = Paged::new(vec![vec![]]);
-        assert_eq!(tailed(&store, 2, 10).await, [] as [i64; 0]);
-        assert_eq!(store.asked.lock().unwrap().len(), 1);
+        for (first, limit) in [(vec![], 2), (vec![0], 1)] {
+            let store = Paged::new(vec![first, vec![1]]);
+            assert_eq!(tailed(&store, limit, 10).await, [] as [i64; 0]);
+            assert_eq!(store.asked.lock().unwrap().len(), 1, "limit {limit}");
+        }
     }
 
     #[tokio::test]

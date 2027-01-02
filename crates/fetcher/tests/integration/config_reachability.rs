@@ -9,9 +9,7 @@
 //! Config reachability: a setting a deployment can write must reach something.
 //!
 //! Every test here guards against a knob that parses cleanly and then does
-//! nothing. The class is worth its own file because such failures look identical
-//! from outside: the process starts, logs a healthy line, and
-//! runs on a value the operator did not set.
+//! nothing.
 //!
 //! [`every_declared_secret_env_var_reaches_the_config`] walks the deployment
 //! contract, so a secret added to the contract later fails until its field is
@@ -397,9 +395,6 @@ fn a_numeric_env_value_reaches_a_string_field_and_an_error_names_no_value() {
 // ============================================================================
 
 /// The Kafka Secret's env vars are a complete SASL block on their own.
-///
-/// `SaslConfig` had no field defaults, so env vars alone were a partial block
-/// and a partial block was a startup parse error.
 #[test]
 fn the_kafka_secret_alone_is_a_complete_sasl_block() {
     let _guard = ENV_LOCK
@@ -759,13 +754,8 @@ fn without_an_override_the_producer_keeps_its_defaults() {
 // ============================================================================
 
 /// `metrics.address` and its flat override must reach the listener, whether
-/// `--config` or `DFE_FETCHER_CONFIG` names the file.
-///
-/// The runtime resolves it from scalo's cascade, so a named file that does
-/// not reach the cascade leaves the value in the contract's default config and
-/// in config.example.yaml read by nothing, and the listener binds the
-/// hard-coded default. `config-check` reports the address the runtime would
-/// use, so it is the honest place to assert.
+/// `--config` or `DFE_FETCHER_CONFIG` names the file. `config-check` reports
+/// the address the runtime would use.
 #[test]
 fn metrics_address_from_a_named_config_file_reaches_the_listener() {
     // The child process inherits this process's env at spawn.
@@ -1090,9 +1080,6 @@ fn metrics_enabled_false_is_rejected_not_ignored() {
 // ============================================================================
 
 /// Every committed `config*.yaml` must load AND validate.
-///
-/// Parsing was checked; validating was not, so a committed example could name a
-/// value the running binary refuses and nothing would say so until a deploy.
 #[test]
 fn every_committed_config_file_loads_and_validates() {
     let _guard = ENV_LOCK

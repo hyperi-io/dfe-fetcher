@@ -258,11 +258,10 @@ mod tests {
         }
     }
 
-    /// The GitHub profile is the audit-log contract the characterisation
-    /// tests pinned: one incremental unit, a static bearer, the two API
-    /// headers, the phrase window to the second with a `+00:00` zone, Link
-    /// paging capped at 50 pages, `/user` as the probe, and the public API as
-    /// the default base an instance may override.
+    /// The GitHub profile is the audit-log contract: one incremental unit, a
+    /// static bearer, the two API headers, the phrase window to the second with
+    /// a `+00:00` zone, Link paging capped at 50 pages, `/user` as the probe,
+    /// and the public API as the default base an instance may override.
     #[test]
     fn github_ships_as_the_audit_log_event_window() {
         use dfe_fetcher_core::UnitShape;
@@ -328,11 +327,11 @@ mod tests {
         assert_eq!(profile.max_pages_of(endpoint), 50);
     }
 
-    /// The Okta profile is the System Log contract the characterisation
-    /// tests pinned: `SSWS` as an API key or a plain bearer, ISO millisecond
-    /// window bounds, the ascending page of `limit` rows, an optional
-    /// server-side filter, Link paging, `/api/v1/users/me` as the probe, and
-    /// no default base URL because every tenant has its own.
+    /// The Okta profile is the System Log contract: `SSWS` as an API key or a
+    /// plain bearer, ISO millisecond window bounds, the ascending page of
+    /// `limit` rows, an optional server-side filter, Link paging,
+    /// `/api/v1/users/me` as the probe, and no default base URL because every
+    /// tenant has its own.
     #[test]
     fn okta_ships_as_the_system_log_event_window() {
         use dfe_fetcher_core::UnitShape;
@@ -421,11 +420,11 @@ mod tests {
             .collect()
     }
 
-    /// The Slack profile is the audit-log contract the characterisation
-    /// tests pinned: a bearer, an epoch-second window as `oldest`/`latest`,
-    /// `limit` defaulting to 200, optional `action`/`entity`, entries under
-    /// `/entries` with the `next_cursor` fed back as `cursor`, `ok: false`
-    /// as the failure inside a 200 on the page and on the `auth.test` probe.
+    /// The Slack profile is the audit-log contract: a bearer, an epoch-second
+    /// window as `oldest`/`latest`, `limit` defaulting to 200, optional
+    /// `action`/`entity`, entries under `/entries` with the `next_cursor` fed
+    /// back as `cursor`, `ok: false` as the failure inside a 200 on the page
+    /// and on the `auth.test` probe.
     #[test]
     fn slack_ships_as_the_audit_logs_event_window() {
         use dfe_fetcher_core::UnitShape;
@@ -560,13 +559,12 @@ mod tests {
         }
     }
 
-    /// The Cloudflare profile is the account audit-log contract the
-    /// characterisation tests pinned: a bearer, RFC 3339 seconds as
-    /// `since`/`before`, `per_page` defaulting to 100, optional
-    /// `actor.email`/`action.type`, entries under `/result`, page numbers
-    /// from 1 bounded by `result_info.total_pages`, `success: false` as the
-    /// failure inside a 200 with the reasons under `errors`, and the token
-    /// verify endpoint as the probe.
+    /// The Cloudflare profile is the account audit-log contract: a bearer, RFC
+    /// 3339 seconds as `since`/`before`, `per_page` defaulting to 100, optional
+    /// `actor.email`/`action.type`, entries under `/result`, page numbers from
+    /// 1 bounded by `result_info.total_pages`, `success: false` as the failure
+    /// inside a 200 with the reasons under `errors`, and the token verify
+    /// endpoint as the probe.
     #[test]
     fn cloudflare_ships_as_the_audit_logs_event_window() {
         use dfe_fetcher_core::UnitShape;
@@ -621,12 +619,12 @@ mod tests {
         assert_eq!(profile.max_pages_of(endpoint), 50);
     }
 
-    /// The Bitwarden profile is the events contract the characterisation
-    /// tests pinned: an OAuth2 client-credentials exchange at the identity
-    /// URL with the `api.organization` scope, RFC 3339 seconds as
-    /// `start`/`end`, events under `/data`, the `continuationToken` fed back
-    /// under the same name, cloud defaults a self-hosted vault overrides, and
-    /// no probe because the exchange is the health check.
+    /// The Bitwarden profile is the events contract: an OAuth2
+    /// client-credentials exchange at the identity URL with the
+    /// `api.organization` scope, RFC 3339 seconds as `start`/`end`, events
+    /// under `/data`, the `continuationToken` fed back under the same name,
+    /// cloud defaults a self-hosted vault overrides, and no probe because the
+    /// exchange is the health check.
     #[test]
     fn bitwarden_ships_as_the_events_event_window() {
         use dfe_fetcher_core::UnitShape;
@@ -671,12 +669,11 @@ mod tests {
         assert_eq!(profile.max_pages_of(endpoint), 50);
     }
 
-    /// The 1Password profile is the Events Reporting contract the
-    /// characterisation tests pinned: a bearer, three POST units on one
-    /// shared body (the RFC 3339 millisecond window and a numeric `limit`
-    /// defaulting to 100), items under `/items`, the cursor fed back as the
-    /// whole next body, `has_more: false` ending the sequence, the POST
-    /// retried as the read it is, and token introspection as the probe.
+    /// The 1Password profile is the Events Reporting contract: a bearer, three
+    /// POST units on one shared body (the RFC 3339 millisecond window and a
+    /// numeric `limit` defaulting to 100), items under `/items`, the cursor fed
+    /// back as the whole next body, `has_more: false` ending the sequence, the
+    /// POST retried as the read it is, and token introspection as the probe.
     #[test]
     fn onepassword_ships_as_three_event_classes_on_one_post_shape() {
         use dfe_fetcher_core::UnitShape;
@@ -748,10 +745,10 @@ mod tests {
         }
     }
 
-    /// A per-key registry profile (PyPI, crates.io) is the contract the
-    /// characterisation tests pinned: no credential, one document per key
-    /// of the instance's list with a 404 skipped, the key stamped on the
-    /// document under the given field, and a reachability probe.
+    /// A per-key registry profile (PyPI, crates.io) has this contract: no
+    /// credential, one document per key of the instance's list with a 404
+    /// skipped, the key stamped on the document under the given field, and a
+    /// reachability probe.
     fn assert_registry_profile(name: &str, path: &str, stamp: &str, probe: &str, api_url: &str) {
         use dfe_fetcher_core::UnitShape;
         use dfe_fetcher_rest::profile::{AuthKind, DecoderKind, PagerStrategy};
@@ -838,12 +835,11 @@ mod tests {
         );
     }
 
-    /// The Go module-proxy profile is the fold contract the characterisation
-    /// tests pinned: no credential, the version list of each module as text
-    /// lines (a 404 skipped), each version's `.info` document as a manifest
-    /// item in list order (a 404 yielding nothing, a hundred a module), the
-    /// module's documents folded into one row stamped with the module, and
-    /// the proxy's root as the probe.
+    /// The Go module-proxy profile is the fold contract: no credential, the
+    /// version list of each module as text lines (a 404 skipped), each
+    /// version's `.info` document as a manifest item in list order (a 404
+    /// yielding nothing, a hundred a module), the module's documents folded
+    /// into one row stamped with the module, and the proxy's root as the probe.
     #[test]
     fn go_modules_ships_as_one_folded_row_per_module() {
         use dfe_fetcher_core::UnitShape;
@@ -894,13 +890,12 @@ mod tests {
         assert!(manifest.key.is_none(), "a module's state has no checkpoint");
     }
 
-    /// The Pub/Sub profile is the queue contract the characterisation tests
-    /// pinned: a service-account JWT on the Pub/Sub scope (or the metadata
-    /// server), one `:pull` per subscription unit with `maxMessages` and
-    /// `returnImmediately` from the unit's vars, each received message
-    /// built into its record, the `ackId` as the row's mark, and the
-    /// `:acknowledge` with the delivered ids five hundred at a time; the
-    /// token exchange is the health check.
+    /// The Pub/Sub profile is the queue contract: a service-account JWT on the
+    /// Pub/Sub scope (or the metadata server), one `:pull` per subscription
+    /// unit with `maxMessages` and `returnImmediately` from the unit's vars,
+    /// each received message built into its record, the `ackId` as the row's
+    /// mark, and the `:acknowledge` with the delivered ids five hundred at a
+    /// time; the token exchange is the health check.
     #[test]
     fn gcp_pubsub_ships_as_a_pull_per_subscription_acknowledged_after_delivery() {
         use dfe_fetcher_core::UnitShape;
@@ -968,14 +963,13 @@ mod tests {
         assert_eq!(queue.ack_batch, 500);
     }
 
-    /// The Salesforce profile is the audit contract the characterisation
-    /// tests pinned: the JWT-bearer grant (consumer key, username, login
-    /// host, five minutes) or client credentials at the login host's token
-    /// endpoint, the org's `instance_url` exposed by the exchange and read
-    /// by every unit, the two SOQL units with their documented fields and
-    /// the window as bare RFC 3339 literals, `nextRecordsUrl` followed for
-    /// fifty pages, and EventLogFile as a manifest of CSV downloads capped
-    /// at two hundred a window.
+    /// The Salesforce profile is the audit contract: the JWT-bearer grant
+    /// (consumer key, username, login host, five minutes) or client credentials
+    /// at the login host's token endpoint, the org's `instance_url` exposed by
+    /// the exchange and read by every unit, the two SOQL units with their
+    /// documented fields and the window as bare RFC 3339 literals,
+    /// `nextRecordsUrl` followed for fifty pages, and EventLogFile as a
+    /// manifest of CSV downloads capped at two hundred a window.
     #[test]
     fn salesforce_ships_as_soql_audit_windows_and_an_event_log_file_manifest() {
         use dfe_fetcher_core::UnitShape;
@@ -1179,14 +1173,13 @@ mod tests {
         );
     }
 
-    /// The object-store profile is the S3 contract the characterisation
-    /// tests pinned: SigV4 for `s3` in the instance's region on a
-    /// path-style host, the `ListObjectsV2` listing under the bucket with
-    /// the prefix and a thousand keys a page for up to a thousand pages, one endpoint
-    /// per object format each a lister feeding a manifest that reads a
-    /// thousand objects a tick by key with the object envelope stamped on
-    /// every row and the object's key and time as its checkpoint, and a
-    /// day's lookback for a first tick.
+    /// The object-store profile is the S3 contract: SigV4 for `s3` in the
+    /// instance's region on a path-style host, the `ListObjectsV2` listing
+    /// under the bucket with the prefix and a thousand keys a page for up to a
+    /// thousand pages, one endpoint per object format each a lister feeding a
+    /// manifest that reads a thousand objects a tick by key with the object
+    /// envelope stamped on every row and the object's key and time as its
+    /// checkpoint, and a day's lookback for a first tick.
     #[test]
     fn object_store_ships_as_a_listed_prefix_per_format_on_a_read_once_checkpoint() {
         use dfe_fetcher_core::UnitShape;
@@ -1274,12 +1267,12 @@ mod tests {
         }
     }
 
-    /// The CrowdStrike profile is the two-stage alerts contract the
-    /// characterisation tests pinned: an OAuth2 exchange at `/oauth2/token`
-    /// with no scope, the FQL window clause with the instance filter ANDed
-    /// on, `limit` 100 default, ascending sort, ids under `/resources`
-    /// walked by `offset` against the total, then the entities POST per
-    /// batch of 1000 composite ids, retried as the read it is.
+    /// The CrowdStrike profile is the two-stage alerts contract: an OAuth2
+    /// exchange at `/oauth2/token` with no scope, the FQL window clause with
+    /// the instance filter ANDed on, `limit` 100 default, ascending sort, ids
+    /// under `/resources` walked by `offset` against the total, then the
+    /// entities POST per batch of 1000 composite ids, retried as the read it
+    /// is.
     #[test]
     fn crowdstrike_ships_as_an_offset_id_query_with_an_entity_lookup() {
         use dfe_fetcher_core::UnitShape;
@@ -1347,16 +1340,15 @@ mod tests {
         assert_eq!(profile.max_pages_of(endpoint), 50);
     }
 
-    /// The Azure profile is the tenant audit contract the characterisation
-    /// tests pinned: one client-credentials identity minting a token per
-    /// API audience (Management by default, Graph and Log Analytics per
-    /// unit), the three Resource Manager units under the subscription with
-    /// their `api-version` and `nextLink` paging, the three Entra units on
-    /// the Graph host with `$top` 100, the window as an OData clause on
-    /// each one's time field and `@odata.nextLink` paging, and Log
-    /// Analytics as one KQL POST per configured query with the result
-    /// tables built into rows; RFC 3339 seconds, a day of lookback, ten
-    /// pages a tick, the public clouds as the default hosts.
+    /// The Azure profile is the tenant audit contract: one client-credentials
+    /// identity minting a token per API audience (Management by default, Graph
+    /// and Log Analytics per unit), the three Resource Manager units under the
+    /// subscription with their `api-version` and `nextLink` paging, the three
+    /// Entra units on the Graph host with `$top` 100, the window as an OData
+    /// clause on each one's time field and `@odata.nextLink` paging, and Log
+    /// Analytics as one KQL POST per configured query with the result tables
+    /// built into rows; RFC 3339 seconds, a day of lookback, ten pages a tick,
+    /// the public clouds as the default hosts.
     #[test]
     fn azure_ships_as_three_audiences_of_one_service_principal() {
         use dfe_fetcher_core::UnitShape;
@@ -1473,16 +1465,15 @@ mod tests {
         );
     }
 
-    /// The M365 profile is the tenant audit contract the characterisation
-    /// tests pinned: one Management Activity token for the OMAP units and
-    /// a Graph token for `alerts`; every OMAP unit starts its subscription
-    /// blind each tick ignoring the 400 an enabled feed answers, lists its
-    /// content type with the window to the second and no zone suffix in
-    /// day-sized steps under the publisher identifier, follows the
-    /// `NextPageUri` header, and fetches each item's `contentUri` as a JSON
+    /// The M365 profile is the tenant audit contract: one Management Activity
+    /// token for the OMAP units and a Graph token for `alerts`; every OMAP unit
+    /// starts its subscription blind each tick ignoring the 400 an enabled feed
+    /// answers, lists its content type with the window to the second and no
+    /// zone suffix in day-sized steps under the publisher identifier, follows
+    /// the `NextPageUri` header, and fetches each item's `contentUri` as a JSON
     /// array of records marked with the item; the five `audit_log.*` feeds,
-    /// `dlp` and `exchange_audit` share one query; `alerts` reads no window
-    /// and pages Graph by `@odata.nextLink`, ten pages of 100.
+    /// `dlp` and `exchange_audit` share one query; `alerts` reads no window and
+    /// pages Graph by `@odata.nextLink`, ten pages of 100.
     #[test]
     fn m365_ships_as_omap_content_manifests_and_graph_alerts() {
         use dfe_fetcher_core::UnitShape;
@@ -1633,14 +1624,13 @@ mod tests {
         );
     }
 
-    /// The GCP profile is the project audit contract the characterisation
-    /// tests pinned: a service-account assertion (or the metadata server, or
-    /// a resolved bearer) for the cloud-platform scope, eight Cloud Logging
-    /// units on one `entries:list` POST with their documented filter clauses
-    /// and the window in RFC 3339 `+00:00`, `nextPageToken` fed back in the
-    /// body, SCC findings as a GET under the organisation paged by query,
-    /// an hour of lookback, ten pages a tick, the public endpoints as the
-    /// default hosts.
+    /// The GCP profile is the project audit contract: a service-account
+    /// assertion (or the metadata server, or a resolved bearer) for the
+    /// cloud-platform scope, eight Cloud Logging units on one `entries:list`
+    /// POST with their documented filter clauses and the window in RFC 3339
+    /// `+00:00`, `nextPageToken` fed back in the body, SCC findings as a GET
+    /// under the organisation paged by query, an hour of lookback, ten pages a
+    /// tick, the public endpoints as the default hosts.
     #[test]
     fn gcp_ships_as_cloud_logging_units_and_scc_on_a_service_account() {
         use dfe_fetcher_core::UnitShape;
@@ -1786,14 +1776,13 @@ mod tests {
         );
     }
 
-    /// The AWS profile is the contract the characterisation tests pinned:
-    /// one SigV4 key pair signing each unit for its own service (Health for
-    /// `us-east-1`), the JSON-1.x units as targeted POSTs to the service
-    /// root and the REST-JSON ones on their documented paths, every list
-    /// paged to the end on its body token, the window as typed epoch
-    /// seconds (milliseconds for CloudWatch Logs), Config's rules and
-    /// their evaluations joined by its two builders, the CloudWatch list-then-get lookup with its builder, and STS as the
-    /// probe.
+    /// The AWS profile has this contract: one SigV4 key pair signing each unit
+    /// for its own service (Health for `us-east-1`), the JSON-1.x units as
+    /// targeted POSTs to the service root and the REST-JSON ones on their
+    /// documented paths, every list paged to the end on its body token, the
+    /// window as typed epoch seconds (milliseconds for CloudWatch Logs),
+    /// Config's rules and their evaluations joined by its two builders, the
+    /// CloudWatch list-then-get lookup with its builder, and STS as the probe.
     #[test]
     fn aws_ships_as_one_key_signing_each_unit_for_its_own_service() {
         use dfe_fetcher_core::UnitShape;
@@ -2070,13 +2059,13 @@ mod tests {
         );
     }
 
-    /// The Google Workspace profile is the Reports activity contract the
-    /// characterisation tests pinned: a delegated JWT-bearer exchange with
-    /// the admin as `sub` and the audit-readonly scope, one unit per
-    /// documented `applicationName` on one GET shape (customer, RFC 3339
-    /// `+00:00` window, 1000 a page, an optional `eventName`), `nextPageToken`
-    /// fed back in the query, items as rows, an hour of lookback, fifty
-    /// pages a tick, the public endpoint as the default host.
+    /// The Google Workspace profile is the Reports activity contract: a
+    /// delegated JWT-bearer exchange with the admin as `sub` and the
+    /// audit-readonly scope, one unit per documented `applicationName` on one
+    /// GET shape (customer, RFC 3339 `+00:00` window, 1000 a page, an optional
+    /// `eventName`), `nextPageToken` fed back in the query, items as rows, an
+    /// hour of lookback, fifty pages a tick, the public endpoint as the default
+    /// host.
     #[test]
     fn google_workspace_ships_as_one_unit_per_documented_application() {
         use dfe_fetcher_core::UnitShape;
@@ -2173,14 +2162,13 @@ mod tests {
         );
     }
 
-    /// The Duo profile is the v2 authentication-log contract the
-    /// characterisation tests pinned: Duo's request signing as the one
-    /// accepted mode, an epoch-millisecond window as `mintime`/`maxtime`,
-    /// `limit` 100 default, rows under `/response/authlogs`, the
-    /// `next_offset` list fed back under the same name, `stat != OK` as the
-    /// failure inside a 200 with `message` as the text, the free credential
-    /// check as the probe, and no default base URL because every tenant has
-    /// its own hostname.
+    /// The Duo profile is the v2 authentication-log contract: Duo's request
+    /// signing as the one accepted mode, an epoch-millisecond window as
+    /// `mintime`/`maxtime`, `limit` 100 default, rows under
+    /// `/response/authlogs`, the `next_offset` list fed back under the same
+    /// name, `stat != OK` as the failure inside a 200 with `message` as the
+    /// text, the free credential check as the probe, and no default base URL
+    /// because every tenant has its own hostname.
     #[test]
     fn duo_ships_as_the_signed_authentication_log_event_window() {
         use dfe_fetcher_core::UnitShape;

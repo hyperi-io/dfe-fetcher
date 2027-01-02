@@ -538,13 +538,16 @@ fn arrays_match_the_reference_framer_on_generated_bodies() {
             continue;
         }
         if old.1 {
-            assert!(new.1, "case {case}: refused before, framed now: {shown}");
+            assert!(
+                new.1,
+                "case {case}: the reference refuses, the framer does not: {shown}"
+            );
         }
         if new != old {
             assert!(new.1, "case {case}: {shown}");
             assert!(
                 old.1 || old.0.iter().any(|row| !valid(row)),
-                "case {case}: framed before with every element JSON: {shown}"
+                "case {case}: differs where every reference element is JSON: {shown}"
             );
             refused_garbage += 1;
         }

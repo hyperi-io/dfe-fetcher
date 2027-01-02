@@ -70,17 +70,20 @@ impl CursorValue {
         if self.version < CHECKPOINT_CURSOR_VERSION {
             return Ok(None);
         }
-        self.api_cursor
+        let unreadable = |why: &dyn std::fmt::Display| {
+            Error::Cursor(format!(
+                "the checkpoint of '{}' cannot be read: {why}. Put a good copy of its cursor \
+                 back, or delete it to start the unit over",
+                self.cursor_key
+            ))
+        };
+        let stored = self
+            .api_cursor
             .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|e| {
-                Error::Cursor(format!(
-                    "the checkpoint of '{}' cannot be read: {e}. Put a good copy of its cursor \
-                     back, or delete it to start the unit over",
-                    self.cursor_key
-                ))
-            })
+            .ok_or_else(|| unreadable(&"it has no `api_cursor`"))?;
+        serde_json::from_str(stored)
+            .map(Some)
+            .map_err(|e| unreadable(&e))
     }
 }
 
@@ -428,17 +431,19 @@ mod tests {
 
     #[test]
     fn a_v2_cursor_with_unreadable_api_cursor_is_an_error_naming_its_key() {
-        let cursor = CursorValue {
-            cursor_key: "inst.rest.dump".into(),
-            last_fetch_end: at(1),
-            last_fetch_records: 0,
-            updated_at: at(1),
-            api_cursor: Some("not json".into()),
-            units: std::collections::BTreeMap::new(),
-            version: 2,
-        };
-        let refused = cursor.checkpoint().unwrap_err().to_string();
-        assert!(refused.contains("inst.rest.dump"), "{refused}");
+        for api_cursor in [Some("not json".to_owned()), None] {
+            let cursor = CursorValue {
+                cursor_key: "inst.rest.dump".into(),
+                last_fetch_end: at(1),
+                last_fetch_records: 0,
+                updated_at: at(1),
+                api_cursor,
+                units: std::collections::BTreeMap::new(),
+                version: 2,
+            };
+            let refused = cursor.checkpoint().unwrap_err().to_string();
+            assert!(refused.contains("inst.rest.dump"), "{refused}");
+        }
     }
 
     #[test]

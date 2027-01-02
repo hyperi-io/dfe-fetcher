@@ -78,7 +78,7 @@ mistake - `ListBucket` then silently fails.
 | `s3:GetObject` | `arn:aws:s3:::aws-waf-logs-example/*` | Download each object body |
 | `kms:Decrypt` | the export's KMS key | Objects encrypted with your key, as every GuardDuty export is |
 
-All actions are read-only. For cross-account delivery buckets, the bucket policy on the
+All actions are read-only: dfe-fetcher never writes or deletes objects. For cross-account delivery buckets, the bucket policy on the
 target bucket must also allow the fetcher principal.
 
 ### Multipart Uploads
